@@ -68,8 +68,8 @@ export default function DataPage() {
 
   return (
     <>
-      <PageTitle title="Data"
-        sub="Every input table of the model. Load an Excel or CSV file for any table: it is checked and you see exactly what changes before it is saved. Who can load each table, and when, follows the cycle stage."
+      <PageTitle title="Calculation inputs"
+        sub="The tables the forecast and bridge calculate from today (made-up demo data: forecast volume, cost models, commodity prices, FX by currency, limits). They will be replaced by the tables on the Data screen as the calculation moves onto your data."
         right={source.kind === "api" ? <div className="flex flex-wrap gap-2">
           <DownloadMenu url="/api/download/all" label="Download everything" csv={false} />
           <Button icon={<FileUp className="size-4" />} onClick={() => setZip(true)}>Replace everything</Button>

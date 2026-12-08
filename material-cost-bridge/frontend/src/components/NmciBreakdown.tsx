@@ -59,14 +59,14 @@ export function NmciBreakdown({ lines, mode, sign, baseSpend }: { lines: Line[];
             <p className="mt-2 text-ink-2">{NMCI_HELP[focus]}</p>
             {mode === "qoq" && focus === "feedstock_override" && (
               <p className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-[12px] text-warn-text">
-                Open question for the model owner: in the Anaplan 07.03 formula the −1 covers the whole IF, so this part equals
+                Open question for the model owner: in the QOQ formula the −1 covers the whole IF, so this part equals
                 −2 × previous price × feedstock index × volume even with no override. Others offsets it, so NMCI is unaffected.
               </p>
             )}
           </>
         ) : <p className="text-muted">NMCI is zero in this selection.</p>}
         <p className="mt-3 border-t border-line pt-3 text-[12px] text-muted">
-          Parts follow the Anaplan {MODULE[mode]} impact module and always add up to NMCI; "Others" is what the named parts don't cover. Hover a row to read what it means.
+          Parts follow the {MODULE[mode]} impact rules and always add up to NMCI; "Others" is what the named parts don't cover. Hover a row to read what it means.
         </p>
       </aside>
     </div>

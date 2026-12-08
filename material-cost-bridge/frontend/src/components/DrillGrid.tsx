@@ -98,7 +98,7 @@ export function DrillGrid({ lines, grouping, onGrouping, sign, onOpenKey, subtit
           money("embedded_fx", "Embedded FX", true),
         ],
       },
-      money("unexplained", "Unexplained", true, { headerTooltip: "Spend change the Anaplan rules leave unallocated" }),
+      money("unexplained", "Unexplained", true, { headerTooltip: "Spend change the rules leave unallocated" }),
       money("cur_spend", "Current spend", false),
       money("change", "Change", true),
       money("changePct", "Change %", false, { minWidth: 86 }),

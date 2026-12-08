@@ -47,7 +47,7 @@ export default function PriceChecksPage() {
             <th className="px-4 py-2.5 font-medium">Key</th><th className="px-2 py-2.5 font-medium">Quarter</th>
             <th className="px-2 py-2.5 text-right font-medium">Previous cycle → forecast</th>
             <th className="px-2 py-2.5 text-right font-medium">Cycle-on-cycle %</th>
-            <th className="px-4 py-2.5 text-right font-medium" title="Anaplan sign: saving positive">NMCI (saving +)</th>
+            <th className="px-4 py-2.5 text-right font-medium" title="Saving shown as positive">NMCI (saving +)</th>
           </tr></thead>
           <tbody>
             {!data && <tr><td colSpan={5}><div className="skeleton m-4 h-24" /></td></tr>}

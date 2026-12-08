@@ -16,20 +16,21 @@ const AuditPage = lazy(() => import("./pages/Audit"));
 const MasterDataPage = lazy(() => import("./pages/MasterData"));
 
 const TABS = [
-  { id: "master", label: "Master data" },
+  { id: "master", label: "Data" },
   { id: "cycles", label: "Cycles" },
-  { id: "data", label: "Model inputs" },
   { id: "input", label: "Buyer input" },
   { id: "prices", label: "Price validation" },
   { id: "bridge", label: "Bridge" },
   { id: "audit", label: "Audit log" },
 ] as const;
-type Tab = (typeof TABS)[number]["id"];
+// reachable by link only: the inputs the calculation still uses (demo data) until it reads the Data screen's tables
+const HIDDEN = [{ id: "data", label: "Calculation inputs" }] as const;
+type Tab = (typeof TABS)[number]["id"] | (typeof HIDDEN)[number]["id"];
 const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
-  return (TABS.find((t) => t.id === h)?.id ?? (DEMO ? "cycles" : "master")) as Tab;
+  return ([...TABS, ...HIDDEN].find((t) => t.id === h)?.id ?? (DEMO ? "cycles" : "master")) as Tab;
 };
 // No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {

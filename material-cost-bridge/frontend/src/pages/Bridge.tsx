@@ -199,7 +199,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
                   right={<>
                     <Legend />
                     <Segmented size="sm" label="Sign convention" value={st.sign} onChange={(sign) => set({ sign })}
-                      options={[{ value: "spend", label: "Effect on spend", title: "Cost increase shown as +" }, { value: "anaplan", label: "Anaplan sign", title: "Saving shown as + (as in Anaplan)" }]} />
+                      options={[{ value: "spend", label: "Effect on spend", title: "Cost increase shown as +" }, { value: "anaplan", label: "Saving +", title: "Saving shown as +" }]} />
                   </>} />
                 <div className="flex-1 px-3 pb-4 pt-2 sm:px-5">
                   {ready ? <Waterfall sums={sums} baseName={baseName} curName={curName} sign={st.sign} focus={st.focus} onFocus={(focus) => set({ focus })} />
@@ -242,7 +242,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
               </div>
 
               <div className="card flex flex-col overflow-hidden">
-                <CardHeader title="Checks" subtitle="Reconciliation and Anaplan rule effects" />
+                <CardHeader title="Checks" subtitle="Reconciliation and rule effects" />
                 <div className="flex-1 space-y-2.5 px-5 pb-5 pt-3">
                   <div className="flex items-start gap-2.5 rounded-xl bg-surface-2 px-3.5 py-3">
                     <CircleCheck className={cx("mt-0.5 size-4 shrink-0", Math.abs(residual) < 1 ? "text-fav-text" : "text-adv-text")} />
@@ -299,11 +299,11 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
 
             {ready ? (
               <DrillGrid lines={gridLines} grouping={st.grouping} onGrouping={(grouping) => set({ grouping })} sign={st.sign}
-                onOpenKey={setOpenKey} subtitle={`${gridLines.length.toLocaleString()} key-quarters · ${st.sign === "spend" ? "cost increase +, saving −" : "Anaplan sign: saving +"} · click a key for detail`} />
+                onOpenKey={setOpenKey} subtitle={`${gridLines.length.toLocaleString()} key-quarters · ${st.sign === "spend" ? "cost increase +, saving −" : "saving +"} · click a key for detail`} />
             ) : <div className="card skeleton h-[600px]" />}
 
             <footer className="flex flex-wrap items-center justify-between gap-3 px-1 pb-6 pt-2 text-[12px] text-muted">
-              <span>{meta?.model_run ? "Forecast Engine (04.02), price validation and impact modules (07.01–07.03) run in this app" : "Impacts replicate the Anaplan COC / YOY / QOQ impact modules"} · all values in EUR</span>
+              <span>{meta?.model_run ? "Forecast, price validation and impacts are calculated in this app" : "Impacts follow the COC / YOY / QOQ rules"} · all values in EUR</span>
               <span>{meta ? `${meta.source} · ${meta.key_count} keys · ${meta.row_count.toLocaleString()} rows` : ""}</span>
             </footer>
           </>
@@ -326,7 +326,7 @@ function driverSentence(ranked: { d: string; v: number }[], sign: SignMode, excl
   let out = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
   out = out.replace(/^./, (c) => c.toUpperCase()) + ".";
   if (excluded >= 0.5) out += ` ${eur(excluded)} of forecast spend is left out by price validation (${mode === "qoq" ? "it shows as Unexplained" : "part of the volume figure"}).`;
-  return out + (sign === "anaplan" ? " (Anaplan reports savings as positive.)" : "");
+  return out + (sign === "anaplan" ? " (savings shown as positive.)" : "");
 }
 
 

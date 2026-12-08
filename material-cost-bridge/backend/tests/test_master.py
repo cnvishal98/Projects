@@ -66,71 +66,130 @@ def db(tmp_path):
     return m.MasterDB(path=tmp_path / "master.sqlite")
 
 
-def load(db, tmp_path, name, raw):
+def load(db, tmp_path, name, raw, mode="full", cycle=None):
     p = tmp_path / name
     p.write_bytes(raw)
-    return m.import_file(db, name, p, lambda _: None)
+    return m.load_file(db, name, p, mode, cycle, lambda _: None)
+
+
+def five_key_rows(*rows):
+    head = ["5 Key", "Network", "PT", "PC", "UOM", "Incoterm", "Buyer", "GLI Code", "Description",
+            "Net Productivity Level 1", "Net Productivity Level 2", "BU", "Country", "Site", "Site Code", "Supplier",
+            "GLI Classification", "Incoterm Code", "OC", "Check"]
+    return book({"5 Key - New": [head, *rows]})
 
 
 def test_five_key_workbook(db, tmp_path):
-    assert load(db, tmp_path, "5key.xlsx", FIVE_KEY) == ["five_key", "gli"]       # Sheet 1 and Mapping are skipped
+    assert load(db, tmp_path, "5key.xlsx", FIVE_KEY) == ["gli", "five_key"]       # Sheet 1 and Mapping are skipped
     p = db.page("five_key")
-    assert p["total"] == 2
+    assert p["total"] == 2                                                         # the 'All' total row is skipped
     r = p["rows"][0]
     assert r["key"] == K1 and r["gli_code"] == "100001_S" and r["site_code"] == "STX001" and r["oc"] == "EUR"
     assert r["net_productivity_l1"] == "Region A" and r["net_productivity_l2"] == "Cluster A1"
     assert {x["buyer"] for x in p["rows"]} == {"Buyer 1", "Buyer 2"}               # no e-mail addresses stored
-    assert db.page("gli")["rows"][0]["interspec_code"] == "100000000001"
     assert db.page("five_key", q="palm")["total"] == 1
 
 
-def test_site_actuals_cpe(db, tmp_path):
-    load(db, tmp_path, "site.xlsx", SITE)
-    load(db, tmp_path, "actual.xlsx", ACTUAL)
-    load(db, tmp_path, "cpe.xlsx", CPE)
-    assert db.page("site")["total"] == 2
-    a = db.page("actuals")["rows"]
-    assert a == [{"key": K1, "quarter": "FY25-Q1", "volume": 2.0, "oc_price": 10.0, "oc_spend": 20.0,
-                  "eur_price": 10.0, "eur_spend": 20.0}]                            # all-zero rows are not stored
-    c = db.page("cpe")["rows"]
-    assert {(x["cycle"], x["key"], x["quarter"], x["cpe_price_oc"]) for x in c} == {
-        ("Oct-26", K1, "FY26-Q4", 11.5), ("Oct-26", K2, "FY27-Q1", 3.25)}
-    t = {x["name"]: x["rows"] for x in db.tables()}
-    assert t["site"] == 2 and t["actuals"] == 1 and t["cpe"] == 2
-    # next cycle's CPE file adds that cycle; reloading a cycle replaces only that cycle
-    load(db, tmp_path, "cpe-dec.xlsx", book({"Sheet 1": [
-        ["Dec 26 Cycle", "OC Price", None, None, None, None, None, None],
-        ["", "Network", "PT", "PC", "Description", "Country", "Q1 FY27", "Q2 FY27"],
-        [K1, "Dairy", "Milk", "Skim - EU", "skim powder", "Country A", 12.0, 12.5]]}))
-    assert {x["name"]: x["rows"] for x in db.tables()}["cpe"] == 4
-    load(db, tmp_path, "cpe2.xlsx", CPE)
-    cyc = [x["cycle"] for x in db.page("cpe")["rows"]]
-    assert sorted(cyc) == ["Dec-26", "Dec-26", "Oct-26", "Oct-26"]
+def test_five_key_creates_missing_masters_but_never_overwrites(db, tmp_path):
+    load(db, tmp_path, "site.xlsx", SITE)                       # STX001 / STX002 with their proper names
+    load(db, tmp_path, "5key.xlsx", FIVE_KEY)                   # GLI 100002_S is not in its GLI Master sheet
+    gli = {r["gli_code"]: r for r in db.page("gli")["rows"]}
+    assert gli["100001_S"]["interspec_code"] == "100000000001"   # from the GLI Master sheet
+    assert gli["100002_S"]["network"] == "Fats" and gli["100002_S"]["pc"] == "Palm - EU"   # created from the 5 Key rows
+    new = five_key_rows(["300003_S-STX009-Tonnes-DDP-EUR", "Dairy", "Milk", "Whey - EU", "Tonnes", "DDP", "b@example.com",
+                         "300003_S", "whey", "Region C", "Cluster C1", "Region C", "Country C", "Site 9", "STX009", None,
+                         "TOP GLI", "DDP", "EUR", None],
+                        [K1, "Dairy", "Milk", "Skim - EU", "Tonnes", "DDP", "a@example.com", "100001_S", "skim powder",
+                         "Region A", "Cluster A1", "Region A", "Country A", "Renamed site", "STX001", None, "TOP GLI", "DDP", "EUR", None])
+    load(db, tmp_path, "5key-inc.xlsx", new, mode="incremental")
+    sites = {r["site_code"]: r for r in db.page("site")["rows"]}
+    assert sites["STX009"]["name"] == "Site 9" and sites["STX009"]["country"] == "Country C"     # added
+    assert sites["STX001"]["name"] == "Site 1"                                                  # not overwritten
+    assert db.page("five_key")["total"] == 3                    # incremental: K2 kept, K1 updated, one key added
+    assert db.page("gli", q="300003_S")["total"] == 1
 
 
-def test_fx_stores_each_rate_pattern_once(db, tmp_path):
-    load(db, tmp_path, "fx.xlsx", FX)
-    assert db.page("fx_key")["total"] == 2
-    rows = db.page("fx_key")["rows"]                     # expanded again: one row per key and rate type
+def test_full_load_replaces_master(db, tmp_path):
+    load(db, tmp_path, "5key.xlsx", FIVE_KEY)
+    one = five_key_rows([K1, "Dairy", "Milk", "Skim - EU", "Tonnes", "DDP", "a@example.com", "100001_S", "skim powder",
+                         "Region A", "Cluster A1", "Region A", "Country A", "Site 1", "STX001", None, "TOP GLI", "DDP", "EUR", None])
+    load(db, tmp_path, "5key-full.xlsx", one, mode="full")
+    assert db.page("five_key")["total"] == 1
+
+
+def test_transaction_data_is_loaded_per_cycle(db, tmp_path):
+    with pytest.raises(m.LoadError, match="pick the cycle"):
+        load(db, tmp_path, "actual.xlsx", ACTUAL)
+    load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Oct-26")
+    load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Aug-26")
+    a = db.page("actuals", cycle="Oct-26")["rows"]
+    assert a == [{"cycle": "Oct-26", "key": K1, "quarter": "FY25-Q1", "volume": 2.0, "oc_price": 10.0, "oc_spend": 20.0,
+                  "eur_price": 10.0, "eur_spend": 20.0}]                              # all-zero rows are not stored
+    t = {x["name"]: x for x in db.tables()}
+    assert t["actuals"]["rows"] == 2 and t["actuals"]["by_cycle"] == {"Aug-26": 1, "Oct-26": 1}
+    # CPE names its cycle in the file: it must match the cycle picked
+    with pytest.raises(m.LoadError, match="Pick Oct-26"):
+        load(db, tmp_path, "cpe.xlsx", CPE, cycle="Aug-26")
+    load(db, tmp_path, "cpe.xlsx", CPE, cycle="Oct-26")
+    assert {(x["key"], x["quarter"], x["cpe_price_oc"]) for x in db.page("cpe")["rows"]} == {
+        (K1, "FY26-Q4", 11.5), (K2, "FY27-Q1", 3.25)}
+
+
+def test_incremental_transaction_load(db, tmp_path):
+    load(db, tmp_path, "cpe.xlsx", CPE, cycle="Oct-26")
+    upd = book({"Sheet 1": [["Oct 26 Cycle", "OC Price", None, None, None, None, None, None],
+                            ["", "Network", "PT", "PC", "Description", "Country", "Q4 FY26", "Q1 FY27"],
+                            [K1, "Dairy", "Milk", "Skim - EU", "skim powder", "Country A", 0, 12.0]]})
+    load(db, tmp_path, "cpe-upd.xlsx", upd, mode="incremental", cycle="Oct-26")
+    rows = {(x["key"], x["quarter"]): x["cpe_price_oc"] for x in db.page("cpe")["rows"]}
+    assert rows == {(K1, "FY27-Q1"): 12.0, (K2, "FY27-Q1"): 3.25}        # K1 replaced as a whole, K2 kept
+    load(db, tmp_path, "cpe-full.xlsx", upd, mode="full", cycle="Oct-26")
+    assert db.page("cpe")["total"] == 1
+
+
+def test_fx_reads_only_the_chosen_cycle(db, tmp_path):
+    with pytest.raises(m.LoadError, match="pick the cycle"):
+        load(db, tmp_path, "fx.xlsx", FX)
+    with pytest.raises(m.LoadError, match="no Dec-26 cycle"):
+        load(db, tmp_path, "fx.xlsx", FX, cycle="Dec-26")
+    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")
+    rows = db.page("fx_key")["rows"]                     # one row per key and rate type
     assert len(rows) == 8
     k2 = next(r for r in rows if r["key"] == K2 and r["rate_type"] == "oc_to_eur")
-    assert k2["Aug-26 FY25-Q1"] == 0.9 and k2["Oct-26 FY25-Q2"] == 0.93
-    assert len(db._x("SELECT DISTINCT rate_set FROM md_fx_rates").fetchall()) == 8   # 2 patterns × 4 rate types
-    csv = m.to_csv_bytes(db, "fx_key").decode("utf-8-sig").splitlines()
-    assert csv[0] == "key,rate_type,Aug-26 FY25-Q1,Aug-26 FY25-Q2,Oct-26 FY25-Q1,Oct-26 FY25-Q2" and len(csv) == 9
+    assert k2["FY25-Q1"] == 0.92 and k2["FY25-Q2"] == 0.93 and k2["cycle"] == "Oct-26"
+    assert len(db._q("SELECT DISTINCT rate_set FROM md_fx_rates")) == 8      # 2 patterns × 4 rate types
+    load(db, tmp_path, "fx.xlsx", FX, cycle="Aug-26")
+    assert {x["name"]: x for x in db.tables()}["fx_key"]["by_cycle"] == {"Aug-26": 2, "Oct-26": 2}
+    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")                         # reloading reuses the stored patterns
+    assert len(db._q("SELECT DISTINCT rate_set FROM md_fx_rates")) == 16
+    csv = m.to_csv_bytes(db, "fx_key", "Oct-26").decode("utf-8-sig").splitlines()
+    assert csv[0] == "cycle,key,rate_type,FY25-Q1,FY25-Q2" and len(csv) == 9
 
 
 def test_unknown_workbook_is_refused(db, tmp_path):
-    with pytest.raises(m.ImportError_, match="no sheet looks like"):
+    with pytest.raises(m.LoadError, match="no sheet looks like"):
         load(db, tmp_path, "x.xlsx", book({"Sheet": [["a", "b"], [1, 2]]}))
 
 
-def test_import_through_the_api():
+def test_old_layout_is_rebuilt(tmp_path):
+    import sqlite3
+    con = sqlite3.connect(tmp_path / "old.sqlite")
+    con.execute("CREATE TABLE md_meta (version integer)")
+    con.execute("INSERT INTO md_meta VALUES (1)")
+    con.execute("CREATE TABLE md_actuals (key text)")
+    con.commit()
+    con.close()
+    db = m.MasterDB(path=tmp_path / "old.sqlite")
+    assert "cycle" in [r[1] for r in db._q("PRAGMA table_info(md_actuals)")]
+
+
+def test_load_through_the_api():
     os.environ["MCB_STORE"] = "memory"
     from fastapi.testclient import TestClient
     from app.main import app
     c = TestClient(app)
-    r = c.post("/api/master/import", files=[("files", ("site.xlsx", SITE)), ("files", ("cpe.xlsx", CPE))])
+    r = c.post("/api/master/import", files=[("files", ("site.xlsx", SITE)), ("files", ("cpe.xlsx", CPE))],
+               data={"mode": "full", "cycle": "Oct-26"})
     assert r.status_code == 200, r.text
     for _ in range(100):
         j = c.get("/api/master/job").json()
@@ -138,9 +197,11 @@ def test_import_through_the_api():
             break
         time.sleep(0.1)
     assert j["error"] is None, j
-    t = {x["name"]: x["rows"] for x in c.get("/api/master").json()["tables"]}
-    assert t["site"] == 2 and t["cpe"] == 2
-    assert c.get("/api/master/cpe?limit=1").json()["total"] == 2
+    ov = c.get("/api/master").json()
+    t = {x["name"]: x["rows"] for x in ov["tables"]}
+    assert t["site"] == 2 and t["cpe"] == 2 and "Oct-26" in ov["cycles"]
+    assert c.get("/api/master/cpe?limit=1&cycle=Oct-26").json()["total"] == 2
+    assert c.get("/api/master/cpe?cycle=Aug-26").json()["total"] == 0
     assert c.get("/api/master/fx_rates").status_code == 404
     d = c.get("/api/download/master/site?format=xlsx")
     assert d.status_code == 200 and d.content[:2] == b"PK"

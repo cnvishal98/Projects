@@ -9,7 +9,7 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 
 | Screen | Who | What |
 |---|---|---|
-| **Master data** | Data maintainer | Load the Anaplan page exports (Site, GLI / FG, 5 Key, actuals, CPE, exchange rates at 5 Key level); checks before the cycle (sites, GLIs, keys and rates that do not match); search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time |
+| **Data** | Data maintainer | One screen for master data (Site, GLI / FG, 5 Key) and transaction data by cycle (Actuals, CPE, exchange rates at 5 Key level). Load workbooks as a full or an incremental load; transaction data for a chosen cycle; a 5 Key file also adds the sites and GLIs it uses that are missing. Checks before the cycle; search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time. The old model input tables are under 'Calculation inputs' (linked from this screen) until the calculation reads these tables |
 | **Cycles** | FP&A | Open → Locked → Closed (Locked can be unlocked); start a new cycle (copies settings and planning input); data checklist; history |
 | **Data** | Model owner, data integration, analysts | Every input table; load a CSV, see the checks and every added / changed / removed row before accepting; copy or download |
 | **Buyer input** | Buyers, analysts | Quarter-on-quarter % for commodities without a market price, override prices, index overrides; reason required |

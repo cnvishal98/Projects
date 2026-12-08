@@ -136,7 +136,7 @@ export function Waterfall({ sums, baseName, curName, sign, focus, onFocus }: {
           ) : (
             <>
               <TipRow label="Effect on spend" value={eur(hs.v, true)} strong={sign === "spend"} />
-              <TipRow label="Anaplan sign (saving +)" value={eur(-hs.v, true)} strong={sign === "anaplan"} />
+              <TipRow label="Saving shown as +" value={eur(-hs.v, true)} strong={sign === "anaplan"} />
               {change !== 0 && <TipRow label="Share of total change" value={pct(hs.v / change, false)} />}
               <p className="mt-1.5 max-w-[16rem] text-[11.5px] leading-snug text-muted">{METRIC_HELP[hs.id as Metric | "unexplained"]}</p>
               {hs.id !== "unexplained" && <p className={cx("mt-1 text-[11px] font-medium text-ink-2")}>Click to break this down</p>}

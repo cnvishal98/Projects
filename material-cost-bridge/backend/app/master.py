@@ -1,58 +1,76 @@
-"""Master and transaction data at 5 Key level, kept in a database (not in memory, not on screen in full).
+"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
 
-Reads the planning-model exports as they come out of Anaplan (one workbook per page) and stores clean tables:
+Tables:
 
-    site        02.01 Site master                 site_code, name, country, bu
-    gli         02.02 GLI / FG master             gli_code, description, network, pt, pc, market, category, ...
-    five_key    02.03 5 Key master                key (GLI-Site-UOM-Incoterm-OC) and its attributes
-    actuals     03.01 Actuals                     key, quarter, volume, OC / EUR price and spend (non-zero rows only)
-    cpe         03.03 CPE                         cycle, key, quarter, cpe_price_oc (non-zero rows only)
-    fx_key      03.05 Exchange rate at 5 Key      key -> one rate set per rate type
-    fx_rates                                     rate_set, rate_type, cycle, quarter, rate
+    site        Site master             site_code, name, country, bu
+    gli         GLI / FG master         gli_code, description, network, pt, pc, market, category, ...
+    five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
+    actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
+    cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
+    fx_key      Exchange rates          cycle, key -> one rate set per rate type
+    fx_rates                            rate_set, rate_type, cycle, quarter, rate
 
-Exchange rates at 5 Key level repeat a few dozen distinct patterns across 100k+ keys, so each pattern is stored once
-(fx_rates) and every key points at its patterns (fx_key); the per-key view is rebuilt on read.
+Loading (`load_file`):
+- each workbook is recognised from its sheets and headers;
+- **full** load: master tables are replaced; transaction tables replace the chosen cycle only;
+- **incremental** load: the rows in the file are added or updated (by site code, GLI code or 5 Key; transaction data by
+  5 Key within the chosen cycle) and everything else is kept;
+- transaction data is loaded for one cycle, chosen on the screen (a CPE file names its cycle and must match; an
+  exchange-rate file may hold several cycles, and only the chosen one is read);
+- a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing
+  master rows are never overwritten by it).
+
+Exchange rates at 5 Key level repeat a few hundred patterns across 100k+ keys, so each pattern is stored once
+(fx_rates) and every key points at its patterns (fx_key).
+
+Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of
+the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....
 
 Storage: SQLite at backend/.workspace/master.sqlite (nothing to install), or PostgreSQL when MCB_DATABASE_URL is set.
-
-Not imported on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1'
-of the 5 Key workbook that still uses the original codes. Buyer e-mail addresses become 'Buyer 1', 'Buyer 2', ...
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+SCHEMA_VERSION = 2
 SCHEMA = {
-    "site": ("02.01 Site master", "master", ["site_code", "name", "country", "bu"]),
-    "gli": ("02.02 GLI / FG master", "master",
+    "site": ("Site master", "master", ["site_code", "name", "country", "bu"]),
+    "gli": ("GLI / FG master", "master",
             ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",
              "interspec_description"]),
-    "five_key": ("02.03 5 Key master", "master",
+    "five_key": ("5 Key master", "master",
                  ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description", "network", "pt", "pc",
                   "incoterm", "buyer", "net_productivity_l1", "net_productivity_l2", "bu", "country", "site", "supplier",
                   "gli_classification"]),
-    "actuals": ("03.01 Actuals", "transaction",
-                ["key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
-    "cpe": ("03.03 CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
-    "fx_key": ("03.05 Exchange rate at 5 Key level", "transaction",
-               ["key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
+    "actuals": ("Actuals", "transaction",
+                ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
+    "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
+    "fx_key": ("Exchange rates (5 Key level)", "transaction",
+               ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key"}
 NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
 SKIPPED_SHEETS = {"mapping", "sheet 1"}
+MODES = ("full", "incremental")
 
 
-class ImportError_(Exception):
+class LoadError(Exception):
     pass
+
+
+ImportError_ = LoadError   # older name
 
 
 # ---------- helpers ----------
@@ -79,7 +97,7 @@ def _num(v) -> float:
 
 
 def _is_total(v) -> bool:
-    """Anaplan exports carry a top-level total row ('All'); it is not a real key."""
+    """Exports carry a top-level total row ('All'); it is not a real key."""
     return _txt(v).lower() in {"all", "total"}
 
 
@@ -93,78 +111,215 @@ def quarter(label) -> str:
     return f"FY{m.group(2)}-Q{m.group(1)}" if m else _txt(label)
 
 
-def cycle(label) -> str:
-    """'Oct 26 Cycle' -> 'Oct-26'."""
-    m = re.match(r"([A-Za-z]{3})\s*(\d{2})", _txt(label))
+def cycle_name(label) -> str:
+    """'Oct 26 Cycle' or 'oct-26' -> 'Oct-26'."""
+    m = re.match(r"\s*([A-Za-z]{3})[\s\-_]*(\d{2})", _txt(label))
     return f"{m.group(1).title()}-{m.group(2)}" if m else _txt(label)
 
 
+def _qkey(q: str):
+    m = re.match(r"FY(\d{2})-Q(\d)", q or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _ckey(c: str):
+    mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    m = re.match(r"([A-Za-z]{3})-(\d{2})", c or "")
+    return (int(m.group(2)), mon.index(m.group(1).lower())) if m and m.group(1).lower() in mon else (0, 0)
+
+
 # ---------- database ----------
+class _Sql:
+    def __init__(self, cur, kind: str):
+        self.cur, self.kind = cur, kind
+
+    def ex(self, sql: str, args=()):
+        self.cur.execute(sql.replace("?", "%s") if self.kind == "postgres" else sql, args)
+        return self.cur
+
+    def insert(self, table: str, cols: list[str], rows: list[tuple]) -> None:
+        if not rows:
+            return
+        if self.kind == "sqlite":
+            self.cur.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", rows)
+        else:
+            with self.cur.copy(f"COPY {table} ({', '.join(cols)}) FROM STDIN") as cp:
+                for r in rows:
+                    cp.write_row(r)
+
+
 class MasterDB:
     def __init__(self, path: Path | None = None, url: str | None = None):
-        self.url, self.lock = url, threading.RLock()
+        self.lock = threading.RLock()
         if url:
             import psycopg
             self.conn = psycopg.connect(url, autocommit=True)
-            self.ph, self.kind = "%s", "postgres"
+            self.kind = "postgres"
         else:
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
             self.conn.execute("PRAGMA journal_mode=WAL")
-            self.ph, self.kind = "?", "sqlite"
+            self.kind = "sqlite"
         self._ddl()
 
-    def _x(self, sql: str, args=()):
-        return self.conn.execute(sql.replace("?", self.ph), args)
-
-    def _ddl(self) -> None:
-        with self.lock:
-            self._x("CREATE TABLE IF NOT EXISTS md_tables (name text PRIMARY KEY, rows integer, source text, loaded_at text)")
-            for name, (_, _, cols) in SCHEMA.items():
-                coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
-                self._x(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
-            for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
-                         ("gli", "gli_code"), ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"), ("fx_rates", "rate_set")]:
-                self._x(f"CREATE INDEX IF NOT EXISTS md_{t}_{c} ON md_{t} ({c})")
-            if self.kind == "sqlite":
-                self.conn.commit()
-
-    def replace(self, name: str, rows: list[tuple], source: str, cycle: str | None = None) -> int:
-        """Replaces the table, or with `cycle` only that cycle's rows (CPE is loaded one cycle at a time)."""
-        cols = SCHEMA[name][2]
-        where, args = (" WHERE cycle = ?", (cycle,)) if cycle else ("", ())
+    @contextmanager
+    def tx(self):
         with self.lock:
             if self.kind == "sqlite":
                 with self.conn:
-                    self.conn.execute(f"DELETE FROM md_{name}{where}", args)
-                    self.conn.executemany(f"INSERT INTO md_{name} VALUES ({', '.join('?' * len(cols))})", rows)
-                    total = self.conn.execute(f"SELECT COUNT(*) FROM md_{name}").fetchone()[0]
-                    self.conn.execute("INSERT OR REPLACE INTO md_tables VALUES (?, ?, ?, ?)", (name, total, source, now()))
+                    yield _Sql(self.conn.cursor(), "sqlite")
             else:
                 with self.conn.transaction(), self.conn.cursor() as cur:
-                    cur.execute(f"DELETE FROM md_{name}{where.replace('?', '%s')}", args)
-                    with cur.copy(f"COPY md_{name} ({', '.join(cols)}) FROM STDIN") as cp:
-                        for r in rows:
-                            cp.write_row(r)
-                    cur.execute(f"SELECT COUNT(*) FROM md_{name}")
-                    total = cur.fetchone()[0]
-                    cur.execute("""INSERT INTO md_tables VALUES (%s, %s, %s, %s) ON CONFLICT (name) DO UPDATE
-                                   SET rows = EXCLUDED.rows, source = EXCLUDED.source, loaded_at = EXCLUDED.loaded_at""",
-                                (name, total, source, now()))
+                    yield _Sql(cur, "postgres")
+
+    def _q(self, sql: str, args=()) -> list[tuple]:
+        with self.tx() as s:
+            return s.ex(sql, args).fetchall()
+
+    def _ddl(self) -> None:
+        with self.tx() as s:
+            s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")
+            v = s.ex("SELECT version FROM md_meta").fetchone()
+            if v is not None and v[0] != SCHEMA_VERSION:       # an older layout: start again (data is reloaded from files)
+                for name in [*SCHEMA, "tables"]:
+                    s.ex(f"DROP TABLE IF EXISTS md_{name}")
+                s.ex("DELETE FROM md_meta")
+                v = None
+            if v is None:
+                s.ex("INSERT INTO md_meta VALUES (?)", (SCHEMA_VERSION,))
+            s.ex("CREATE TABLE IF NOT EXISTS md_tables (name text PRIMARY KEY, rows integer, source text, loaded_at text, mode text)")
+            for name, (_, _, cols) in SCHEMA.items():
+                coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
+                s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
+            for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
+                         ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
+                         ("fx_rates", "rate_set")]:
+                s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
+
+    # ----- writing -----
+    def write(self, name: str, rows: list[tuple], source: str, mode: str, cycle: str | None = None) -> int:
+        """Full: replace the table (transaction tables: the cycle). Incremental: replace only the rows for the
+        site codes / GLI codes / 5 Keys in the file (transaction tables: within the cycle), keep the rest."""
+        if mode not in MODES:
+            raise LoadError(f"Unknown load type '{mode}'.")
+        cols = SCHEMA[name][2]
+        scoped = "cycle" in cols
+        if scoped and not cycle:
+            raise LoadError(f"{SCHEMA[name][0]} is loaded for one cycle: pick the cycle first.")
+        where, args = (" WHERE cycle = ?", (cycle,)) if scoped else ("", ())
+        with self.tx() as s:
+            if mode == "full":
+                s.ex(f"DELETE FROM md_{name}{where}", args)
+            else:
+                k = cols.index(NK[name])
+                s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")
+                s.ex("DELETE FROM md_inc")
+                s.insert("md_inc", ["k"], [(x,) for x in {r[k] for r in rows}])
+                s.ex(f"DELETE FROM md_{name} WHERE {NK[name]} IN (SELECT k FROM md_inc)"
+                     + (" AND cycle = ?" if scoped else ""), args)
+            s.insert(f"md_{name}", cols, rows)
+            self._count(s, name, source, mode)
         return len(rows)
 
+    def add_missing(self, name: str, rows: list[tuple], source: str) -> int:
+        """Adds rows whose code is not in the table yet; never changes an existing row."""
+        k = SCHEMA[name][2].index(NK[name])
+        with self.tx() as s:
+            have = {r[0] for r in s.ex(f"SELECT {NK[name]} FROM md_{name}").fetchall()}
+            new, seen = [], set()
+            for r in rows:
+                if r[k] and r[k] not in have and r[k] not in seen:
+                    seen.add(r[k])
+                    new.append(r)
+            s.insert(f"md_{name}", SCHEMA[name][2], new)
+            if new:
+                self._count(s, name, source, "added from 5 Key")
+        return len(new)
+
+    def add_rate_sets(self, rows: list[tuple]) -> None:
+        with self.tx() as s:
+            have = {r[0] for r in s.ex("SELECT DISTINCT rate_set FROM md_fx_rates").fetchall()}
+            s.insert("md_fx_rates", SCHEMA["fx_rates"][2], [r for r in rows if r[0] not in have])
+
+    def _count(self, s: _Sql, name: str, source: str, mode: str) -> None:
+        total = s.ex(f"SELECT COUNT(*) FROM md_{name}").fetchone()[0]
+        s.ex("DELETE FROM md_tables WHERE name = ?", (name,))
+        s.ex("INSERT INTO md_tables VALUES (?, ?, ?, ?, ?)", (name, total, source, now(), mode))
+
+    # ----- reading -----
+    def cycles(self) -> list[str]:
+        out: set[str] = set()
+        for t in ("actuals", "cpe", "fx_key"):
+            out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
+        return sorted(out, key=_ckey)
+
     def tables(self) -> list[dict]:
-        with self.lock:
-            info = {r[0]: r for r in self._x("SELECT name, rows, source, loaded_at FROM md_tables").fetchall()}
+        info = {r[0]: r for r in self._q("SELECT name, rows, source, loaded_at, mode FROM md_tables")}
         out = []
         for name, (label, section, cols) in SCHEMA.items():
             if section == "hidden":
                 continue
             r = info.get(name)
-            out.append({"name": name, "label": label, "section": section, "columns": view_columns(name),
-                        "rows": int(r[1]) if r else 0, "source": r[2] if r else None, "loaded_at": r[3] if r else None})
+            by_cycle = ({c: int(n) for c, n in self._q(f"SELECT cycle, COUNT(*) FROM md_{name} GROUP BY cycle")}
+                        if "cycle" in cols else None)
+            out.append({"name": name, "label": label, "section": section, "rows": int(r[1]) if r else 0,
+                        "source": r[2] if r else None, "loaded_at": r[3] if r else None, "mode": r[4] if r else None,
+                        "by_cycle": by_cycle})
         return out
+
+    def _where(self, name: str, q: str, cycle: str | None) -> tuple[str, list]:
+        parts, args = [], []
+        if cycle and "cycle" in SCHEMA[name][2]:
+            parts.append("cycle = ?")
+            args.append(cycle)
+        cols = ["key"] if name == "fx_key" else [c for c in SCHEMA[name][2] if c not in NUMERIC and c != "cycle"]
+        like = "ILIKE" if self.kind == "postgres" else "LIKE"
+        for t in [t for t in (q or "").split() if t][:5]:
+            parts.append("(" + " OR ".join(f"{c} {like} ?" for c in cols) + ")")
+            args += [f"%{t}%"] * len(cols)
+        return (" WHERE " + " AND ".join(parts) if parts else ""), args
+
+    def page(self, name: str, q: str = "", offset: int = 0, limit: int = 100, cycle: str | None = None) -> dict:
+        if name not in SCHEMA or SCHEMA[name][1] == "hidden":
+            raise KeyError(name)
+        limit = max(1, min(int(limit), 500))
+        where, args = self._where(name, q, cycle)
+        total = self._q(f"SELECT COUNT(*) FROM md_{name}{where}", args)[0][0]
+        rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {limit} OFFSET {max(0, int(offset))}", args)
+        recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]
+        if name == "fx_key":
+            recs = self._fx_view(recs)
+        return {"name": name, "total": int(total), "offset": offset, "rows": recs}
+
+    def _fx_view(self, recs: list[dict]) -> list[dict]:
+        types = list(FX_TYPES.values())
+        ids = {r[t] for r in recs for t in types if r[t]}
+        sets: dict[str, dict[str, float]] = {}
+        if ids:
+            marks = ", ".join("?" * len(ids))
+            for sid, _, _, qtr, v in self._q(f"SELECT * FROM md_fx_rates WHERE rate_set IN ({marks})", list(ids)):
+                sets.setdefault(sid, {})[qtr] = v
+        return [{"cycle": r["cycle"], "key": r["key"], "rate_type": t,
+                 **dict(sorted(sets.get(r[t], {}).items(), key=lambda kv: _qkey(kv[0])))} for r in recs for t in types]
+
+    def iter_rows(self, name: str, cycle: str | None = None, batch: int = 20000):
+        where, args = self._where(name, "", cycle)
+        off = 0
+        while True:
+            rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {batch} OFFSET {off}", args)
+            if not rows:
+                return
+            recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]
+            yield from (self._fx_view(recs) if name == "fx_key" else recs)
+            off += batch
+
+    def columns(self, name: str, cycle: str | None = None) -> list[str]:
+        if name != "fx_key":
+            return SCHEMA[name][2]
+        where, args = (" WHERE cycle = ?", [cycle]) if cycle else ("", [])
+        qs = sorted({r[0] for r in self._q(f"SELECT DISTINCT quarter FROM md_fx_rates{where}", args)}, key=_qkey)
+        return ["cycle", "key", "rate_type", *qs]
 
     # ----- checks before a cycle -----
     def checks(self) -> list[dict]:
@@ -172,23 +327,22 @@ class MasterDB:
         loaded = {t["name"]: t["rows"] for t in self.tables()}
         out = []
 
-        def check(title: str, needs: list[str], sql_from: str, example_col: str, why: str) -> None:
+        def check(title: str, needs: list[str], sql_from: str, col: str, why: str) -> None:
             if not all(loaded.get(n) for n in needs):
                 out.append({"title": title, "status": "waiting", "count": None, "examples": [], "why": why,
                             "needs": [SCHEMA[n][0] for n in needs if not loaded.get(n)]})
                 return
-            with self.lock:
-                n = self._x(f"SELECT COUNT(*) FROM (SELECT DISTINCT {example_col} {sql_from}) t").fetchone()[0]
-                ex = [r[0] for r in self._x(f"SELECT DISTINCT {example_col} {sql_from} LIMIT 5").fetchall()]
+            n = self._q(f"SELECT COUNT(*) FROM (SELECT DISTINCT {col} {sql_from}) t")[0][0]
+            ex = [r[0] for r in self._q(f"SELECT DISTINCT {col} {sql_from} LIMIT 5")]
             out.append({"title": title, "status": "ok" if n == 0 else "issue", "count": int(n), "examples": ex, "why": why,
                         "needs": []})
 
         check("Every 5 Key's site is in the Site master", ["five_key", "site"],
               "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_site s WHERE s.site_code = k.site_code)", "k.site_code",
-              "Sites missing from 02.01 get no country or BU in reports.")
+              "Sites missing from the Site master get no country or BU in reports.")
         check("Every 5 Key's GLI is in the GLI / FG master", ["five_key", "gli"],
               "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_gli g WHERE g.gli_code = k.gli_code)", "k.gli_code",
-              "GLIs missing from 02.02 get no network, PT or PC.")
+              "GLIs missing from the GLI / FG master get no network, PT or PC.")
         check("Every key with actuals is in the 5 Key master", ["actuals", "five_key"],
               "FROM md_actuals a WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = a.key)", "a.key",
               "Actuals on unknown keys are left out of every report.")
@@ -208,108 +362,22 @@ class MasterDB:
         return out
 
     def summary(self) -> dict:
-        """Headline counts for the cycle setup screen."""
-        with self.lock:
-            one = lambda sql: self._x(sql).fetchone()[0]  # noqa: E731
-            if not one("SELECT COUNT(*) FROM md_five_key"):
-                return {}
-            return {
-                "keys": int(one("SELECT COUNT(*) FROM md_five_key")),
-                "keys_with_actuals": int(one("SELECT COUNT(DISTINCT key) FROM md_actuals")),
-                "keys_with_cpe": int(one("SELECT COUNT(DISTINCT key) FROM md_cpe")),
-                "buyers": int(one("SELECT COUNT(DISTINCT buyer) FROM md_five_key")),
-                "currencies": int(one("SELECT COUNT(DISTINCT oc) FROM md_five_key")),
-                "sites": int(one("SELECT COUNT(DISTINCT site_code) FROM md_five_key")),
-                "cpe_cycles": [r[0] for r in self._x("SELECT DISTINCT cycle FROM md_cpe").fetchall()],
-                "actual_quarters": sorted(r[0] for r in self._x("SELECT DISTINCT quarter FROM md_actuals").fetchall()),
-            }
-
-    # ----- reading -----
-    def _where(self, name: str, q: str) -> tuple[str, list]:
-        if not q:
-            return "", []
-        cols = [c for c in SCHEMA["five_key" if name == "fx_key" else name][2] if c not in NUMERIC][:20]
-        if name == "fx_key":
-            cols = ["key"]
-        like = "ILIKE" if self.kind == "postgres" else "LIKE"
-        terms = [t for t in q.split() if t][:5]
-        parts, args = [], []
-        for t in terms:
-            parts.append("(" + " OR ".join(f"{c} {like} ?" for c in cols) + ")")
-            args += [f"%{t}%"] * len(cols)
-        return " WHERE " + " AND ".join(parts), args
-
-    def page(self, name: str, q: str = "", offset: int = 0, limit: int = 100) -> dict:
-        if name not in SCHEMA or SCHEMA[name][1] == "hidden":
-            raise KeyError(name)
-        limit = max(1, min(int(limit), 500))
-        where, args = self._where(name, q)
-        with self.lock:
-            total = self._x(f"SELECT COUNT(*) FROM md_{name}{where}", args).fetchone()[0]
-            rows = self._x(f"SELECT * FROM md_{name}{where} LIMIT {limit} OFFSET {max(0, int(offset))}", args).fetchall()
-        cols = SCHEMA[name][2]
-        recs = [dict(zip(cols, r)) for r in rows]
-        if name == "fx_key":
-            recs = self._fx_view(recs)
-        return {"name": name, "columns": view_columns(name), "total": int(total), "offset": offset, "rows": recs}
-
-    def _rate_sets(self, ids: set[str]) -> dict[str, dict[tuple[str, str], float]]:
-        if not ids:
+        one = lambda sql: self._q(sql)[0][0]  # noqa: E731
+        if not one("SELECT COUNT(*) FROM md_five_key"):
             return {}
-        out: dict[str, dict] = {}
-        with self.lock:
-            marks = ", ".join("?" * len(ids))
-            for s, _, c, qtr, v in self._x(f"SELECT * FROM md_fx_rates WHERE rate_set IN ({marks})", list(ids)).fetchall():
-                out.setdefault(s, {})[(c, qtr)] = v
-        return out
-
-    def _fx_view(self, recs: list[dict]) -> list[dict]:
-        types = list(FX_TYPES.values())
-        sets = self._rate_sets({r[t] for r in recs for t in types if r[t]})
-        out = []
-        for r in recs:
-            for t in types:
-                vals = sets.get(r[t], {})
-                out.append({"key": r["key"], "rate_type": t, **{f"{c} {q}": v for (c, q), v in sorted(vals.items(), key=_cq)}})
-        return out
-
-    def iter_rows(self, name: str, batch: int = 20000):
-        """Every row of a table as dicts (exchange rates expanded per key), in batches; for downloads."""
-        off = 0
-        while True:
-            p = self.page_all(name, off, batch)
-            if not p:
-                return
-            yield from p
-            off += batch
-
-    def page_all(self, name: str, offset: int, limit: int) -> list[dict]:
-        with self.lock:
-            rows = self._x(f"SELECT * FROM md_{name} LIMIT {limit} OFFSET {offset}").fetchall()
-        recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]
-        return self._fx_view(recs) if name == "fx_key" and recs else recs
-
-    def fx_columns(self) -> list[str]:
-        with self.lock:
-            cq = self._x("SELECT DISTINCT cycle, quarter FROM md_fx_rates").fetchall()
-        return [f"{c} {q}" for c, q in sorted(cq, key=_cq)]
+        return {
+            "keys": int(one("SELECT COUNT(*) FROM md_five_key")),
+            "keys_with_actuals": int(one("SELECT COUNT(DISTINCT key) FROM md_actuals")),
+            "keys_with_cpe": int(one("SELECT COUNT(DISTINCT key) FROM md_cpe")),
+            "buyers": int(one("SELECT COUNT(DISTINCT buyer) FROM md_five_key")),
+            "currencies": int(one("SELECT COUNT(DISTINCT oc) FROM md_five_key")),
+            "sites": int(one("SELECT COUNT(DISTINCT site_code) FROM md_five_key")),
+        }
 
 
-def _cq(item):
-    c, q = item[0] if isinstance(item[0], tuple) else tuple(item)[:2]     # ((cycle, quarter), value) or (cycle, quarter)
-    mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    cm = re.match(r"([A-Za-z]{3})-(\d{2})", c or "")
-    qm = re.match(r"FY(\d{2})-Q(\d)", q or "")
-    return ((int(cm.group(2)), mon.index(cm.group(1).lower())) if cm else (0, 0), (int(qm.group(1)), int(qm.group(2))) if qm else (0, 0))
-
-
-def view_columns(name: str) -> list[str]:
-    return ["key", "rate_type", "(cycle quarter …)"] if name == "fx_key" else SCHEMA[name][2]
-
-
-# ---------- reading the Anaplan exports ----------
+# ---------- loading files ----------
 class Job:
-    """One import at a time, in the background; the screen polls `status()`."""
+    """One load at a time, in the background; the screen polls `status()`."""
 
     def __init__(self):
         self.state: dict = {"running": False, "log": [], "error": None, "finished": None}
@@ -317,28 +385,30 @@ class Job:
 
     def status(self) -> dict:
         with self.lock:
-            return {**self.state, "log": list(self.state["log"][-30:])}
+            return {**self.state, "log": list(self.state["log"][-40:])}
 
     def say(self, msg: str) -> None:
         with self.lock:
             self.state["log"].append({"time": now(), "msg": msg})
 
-    def start(self, db: MasterDB, files: list[tuple[str, Path]]) -> dict:
+    def start(self, db: MasterDB, files: list[tuple[str, Path]], mode: str, cycle: str | None) -> dict:
+        if mode not in MODES:
+            raise LoadError("Pick a full or an incremental load.")
         with self.lock:
             if self.state["running"]:
-                raise ImportError_("An import is already running. Wait for it to finish.")
+                raise LoadError("A load is already running. Wait for it to finish.")
             self.state = {"running": True, "log": [], "error": None, "finished": None}
-        threading.Thread(target=self._run, args=(db, files), daemon=True).start()
+        threading.Thread(target=self._run, args=(db, files, mode, cycle), daemon=True).start()
         return self.status()
 
-    def _run(self, db: MasterDB, files: list[tuple[str, Path]]) -> None:
+    def _run(self, db, files, mode, cycle) -> None:
         try:
             for name, path in files:
-                import_file(db, name, path, self.say)
+                load_file(db, name, path, mode, cycle, self.say)
             self.say("Done.")
         except Exception as e:  # noqa: BLE001
             with self.lock:
-                self.state["error"] = str(e) if isinstance(e, ImportError_) else f"{type(e).__name__}: {e}"
+                self.state["error"] = str(e) if isinstance(e, LoadError) else f"{type(e).__name__}: {e}"
         finally:
             for _, p in files:
                 p.unlink(missing_ok=True)
@@ -351,33 +421,41 @@ def _open(path: Path):
     try:
         return load_workbook(str(path), read_only=True, data_only=True)
     except Exception as e:  # noqa: BLE001
-        raise ImportError_(f"Could not open as an Excel workbook ({type(e).__name__}).") from e
+        raise LoadError(f"Could not open as an Excel workbook ({type(e).__name__}).") from e
 
 
-def import_file(db: MasterDB, filename: str, path: Path, say=print) -> list[str]:
-    """Works out what the workbook is from its sheets and headers and loads it. Returns the tables written."""
+def load_file(db: MasterDB, filename: str, path: Path, mode: str = "full", cycle: str | None = None, say=print) -> list[str]:
+    """Works out what each sheet is from its headers and loads it. Returns the tables written."""
+    cycle = cycle_name(cycle) if cycle else None
     wb = _open(path)
     done: list[str] = []
     sheets = {s.lower(): s for s in wb.sheetnames}
+    how = "full load" if mode == "full" else "incremental load"
+    found = []
     for low, real in sheets.items():
         if low in SKIPPED_SHEETS and "5 key - new" in sheets:
             say(f"{filename}: skipped sheet '{real}' (original codes / code mapping, not needed).")
             continue
-        ws = wb[real]
-        rows = ws.iter_rows(values_only=True)
-        head = [next(rows, ()) for _ in range(2)]
-        kind = _detect(low, head)
+        it = wb[real].iter_rows(values_only=True)
+        kind = _detect(low, [next(it, ()) for _ in range(2)])
         if kind is None:
             say(f"{filename}: sheet '{real}' not recognised, skipped.")
-            continue
-        say(f"{filename}: reading '{real}' as {SCHEMA[kind if kind != 'fx' else 'fx_key'][0]}…")
+        else:
+            found.append((ORDER.index(kind), real, kind))
+    # site and GLI masters first, so a 5 Key sheet in the same workbook only fills the gaps they leave
+    for _, real, kind in sorted(found):
+        rows = wb[real].iter_rows(values_only=True)
+        head = [next(rows, ()) for _ in range(2)]
+        table = "fx_key" if kind == "fx" else kind
+        scoped = "cycle" in SCHEMA[table][2]
+        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]} ({how}{f', cycle {cycle}' if scoped and cycle else ''})…")
         t0 = time.time()
-        n = READERS[kind](db, head, rows, filename, say)
-        say(f"{filename}: {n:,} rows stored ({time.time() - t0:.0f} s).")
-        done.append(kind)
+        n = READERS[kind](db, head, rows, filename, mode, cycle, say)
+        say(f"{filename}: {n:,} rows {'loaded' if mode == 'full' else 'added or updated'} ({time.time() - t0:.0f} s).")
+        done.append(table)
     wb.close()
     if not done:
-        raise ImportError_(f"{filename}: no sheet looks like a Site, GLI, 5 Key, Actuals, CPE or Exchange rate export.")
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE or Exchange rate file.")
     return done
 
 
@@ -406,25 +484,32 @@ def _cols(header: tuple) -> dict[str, list[int]]:
     return out
 
 
-def _read_site(db, head, rows, src, say):
+def _need_cycle(cycle, what):
+    if not cycle:
+        raise LoadError(f"{what} is loaded for one cycle: pick the cycle on the load screen.")
+    return cycle
+
+
+def _read_site(db, head, rows, src, mode, cycle, say):
     c = _cols(head[0])
     get = lambda r, k: _txt(r[c[k][0]]) if k in c and c[k][0] < len(r) else ""  # noqa: E731
     out, seen = [], set()
     for r in [head[1], *rows]:
-        if not r or not get(r, "site code") or get(r, "site code") in seen or _is_total(r[0]):
+        code = get(r, "site code") if r else ""
+        if not code or code in seen or _is_total(r[0]):
             continue
-        seen.add(get(r, "site code"))
-        out.append((get(r, "site code"), get(r, "name"), get(r, "country"), get(r, "bu")))
-    return db.replace("site", out, src)
+        seen.add(code)
+        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu")))
+    return db.write("site", out, src, mode)
 
 
-def _read_gli(db, head, rows, src, say):
+def _read_gli(db, head, rows, src, mode, cycle, say):
     c = _cols(head[0])
     names = {"gli_code": "code", "description": "description", "network": "network", "pt": "pt", "pc": "pc",
              "market": "market", "category": "category", "interspec_code": "interspec code",
              "interspec_description": "interspec description"}
     idx = {k: c.get(v, [None])[0] for k, v in names.items()}
-    if idx["interspec_description"] is None:        # long header names may be cut short in the export
+    if idx["interspec_description"] is None:        # long headers may be cut short
         idx["interspec_description"] = next((c[k][0] for k in c if k.startswith("interspec desc")), None)
     out = []
     for r in [head[1], *rows]:
@@ -433,39 +518,47 @@ def _read_gli(db, head, rows, src, say):
         rec = tuple(_txt(r[i]) if i is not None and i < len(r) else "" for i in idx.values())
         if rec[0] and not _is_total(rec[0]):
             out.append(rec)
-    return db.replace("gli", out, src)
+    return db.write("gli", out, src, mode)
 
 
-def _read_five_key(db, head, rows, src, say):
+def _read_five_key(db, head, rows, src, mode, cycle, say):
     c = _cols(head[0])
+    col = lambda k: c.get(k, [None])[0]  # noqa: E731
     npl = [i for k, v in c.items() if k.startswith("net productivity") for i in v]
-    pick = {"key": c.get("5 key", [0])[0], "gli_code": c.get("gli code", [None])[0], "site_code": c.get("site code", [None])[0],
-            "uom": c.get("uom", [None])[0], "incoterm_code": c.get("incoterm code", [None])[0], "oc": c.get("oc", [None])[0],
-            "description": c.get("description", [None])[0], "network": c.get("network", [None])[0],
-            "pt": c.get("pt", [None])[0], "pc": c.get("pc", [None])[0], "incoterm": c.get("incoterm", [None])[0],
-            "buyer": c.get("buyer", [None])[0], "net_productivity_l1": npl[0] if npl else None,
-            "net_productivity_l2": npl[1] if len(npl) > 1 else None, "bu": c.get("bu", [None])[0],
-            "country": c.get("country", [None])[0], "site": c.get("site", [None])[0],
-            "supplier": c.get("supplier", [None])[0], "gli_classification": c.get("gli classification", [None])[0]}
+    pick = {"key": col("5 key") if col("5 key") is not None else 0, "gli_code": col("gli code"), "site_code": col("site code"),
+            "uom": col("uom"), "incoterm_code": col("incoterm code"), "oc": col("oc"), "description": col("description"),
+            "network": col("network"), "pt": col("pt"), "pc": col("pc"), "incoterm": col("incoterm"), "buyer": col("buyer"),
+            "net_productivity_l1": npl[0] if npl else None, "net_productivity_l2": npl[1] if len(npl) > 1 else None,
+            "bu": col("bu"), "country": col("country"), "site": col("site"), "supplier": col("supplier"),
+            "gli_classification": col("gli classification")}
     buyers: dict[str, str] = {}
     out = []
-    bi = list(pick).index("buyer")
+    names = list(pick)
+    bi = names.index("buyer")
     for r in [head[1], *rows]:
         if not r:
             continue
         rec = [_txt(r[i]) if i is not None and i < len(r) else "" for i in pick.values()]
         if not rec[0] or _is_total(rec[0]):
             continue
-        b = rec[bi]
-        if b:   # people's e-mail addresses are not stored: a stable label per buyer instead
-            rec[bi] = buyers.setdefault(b, f"Buyer {len(buyers) + 1}")
+        if rec[bi]:   # people's e-mail addresses are not stored: a stable label per buyer instead
+            rec[bi] = buyers.setdefault(rec[bi], f"Buyer {len(buyers) + 1}")
         out.append(tuple(rec))
     if buyers:
         say(f"{src}: {len(buyers)} buyers stored as 'Buyer 1' … 'Buyer {len(buyers)}' (no e-mail addresses kept).")
-    return db.replace("five_key", out, src)
+    n = db.write("five_key", out, src, mode)
+    # the masters this file implies: add the sites and GLIs that are not there yet
+    f = {k: names.index(k) for k in names}
+    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]]) for r in out]
+    glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]
+    ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)
+    if ns or ng:
+        say(f"{src}: added {ns:,} new sites to the Site master and {ng:,} new GLIs to the GLI / FG master.")
+    return n
 
 
-def _read_actuals(db, head, rows, src, say):
+def _read_actuals(db, head, rows, src, mode, cycle, say):
+    cycle = _need_cycle(cycle, "Actuals")
     measures = {"volume": "volume", "oc price": "oc_price", "oc spend": "oc_spend", "eur price": "eur_price",
                 "eur spend": "eur_spend"}
     cur, cols = "", []
@@ -473,11 +566,13 @@ def _read_actuals(db, head, rows, src, say):
         cur = _norm(m) or cur
         if i and cur in measures:
             cols.append((i, measures[cur], quarter(q)))
-    qs = sorted({q for _, _, q in cols})
-    out = []
+    qs = sorted({q for _, _, q in cols}, key=_qkey)
+    out, seen = [], set()
     for r in rows:
         if not r or not _txt(r[0]) or _is_total(r[0]):
             continue
+        k = _txt(r[0])
+        seen.add(k)
         by_q: dict[str, dict] = {}
         for i, m, q in cols:
             v = _num(r[i]) if i < len(r) else 0.0
@@ -486,79 +581,109 @@ def _read_actuals(db, head, rows, src, say):
         for q in qs:
             d = by_q.get(q)
             if d:
-                out.append((_txt(r[0]), q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),
+                out.append((cycle, k, q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),
                             d.get("eur_price", 0.0), d.get("eur_spend", 0.0)))
-    return db.replace("actuals", out, src)
+    if mode == "incremental":   # keys in the file with only zeros still clear their old values
+        _clear_keys(db, "actuals", cycle, seen - {r[1] for r in out})
+    return db.write("actuals", out, src, mode, cycle)
 
 
-def _read_cpe(db, head, rows, src, say):
-    cyc = cycle(head[0][0])
+def _clear_keys(db: MasterDB, name: str, cycle: str, keys: set[str]) -> None:
+    if not keys:
+        return
+    with db.tx() as s:
+        s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")
+        s.ex("DELETE FROM md_inc")
+        s.insert("md_inc", ["k"], [(k,) for k in keys])
+        s.ex(f"DELETE FROM md_{name} WHERE cycle = ? AND key IN (SELECT k FROM md_inc)", (cycle,))
+
+
+def _read_cpe(db, head, rows, src, mode, cycle, say):
+    in_file = cycle_name(head[0][0]) if head[0] and _txt(head[0][0]) else None
+    if cycle and in_file and in_file != cycle:
+        raise LoadError(f"{src} holds CPE prices for the {in_file} cycle, but {cycle} was picked. Pick {in_file}, or load the right file.")
+    cycle = _need_cycle(cycle or in_file, "CPE")
     cols = [(i, quarter(q)) for i, q in enumerate(head[1]) if re.fullmatch(r"q[1-4] fy\d\d", _norm(q))]
-    out = []
+    out, seen = [], set()
     for r in rows:
         if not r or not _txt(r[0]) or _is_total(r[0]):
             continue
+        seen.add(_txt(r[0]))
         for i, q in cols:
             v = _num(r[i]) if i < len(r) else 0.0
             if v:
-                out.append((cyc, _txt(r[0]), q, v))
-    say(f"{src}: CPE prices for the {cyc} cycle (other cycles' CPE prices are kept).")
-    db.replace("cpe", out, src, cycle=cyc)
-    return len(out)
+                out.append((cycle, _txt(r[0]), q, v))
+    if mode == "incremental":
+        _clear_keys(db, "cpe", cycle, seen - {r[1] for r in out})
+    return db.write("cpe", out, src, mode, cycle)
 
 
-def _read_fx(db, head, rows, src, say):
-    cyc, cols = "", []
+def _read_fx(db, head, rows, src, mode, cycle, say):
+    cyc, cols, found = "", [], []
     for i, (cl, q) in enumerate(zip(head[0], head[1])):
-        cyc = cycle(cl) if _txt(cl) else cyc
+        if _txt(cl):
+            cyc = cycle_name(cl)
+            if cyc not in found:
+                found.append(cyc)
         if i >= 2 and re.fullmatch(r"q[1-4] fy\d\d", _norm(q)):
             cols.append((i, cyc, quarter(q)))
+    if not cycle:
+        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}: pick the cycle to load.")
+    if cycle not in found:
+        raise LoadError(f"{src} has no {cycle} cycle (it holds {', '.join(found)}).")
+    cols = [(i, q) for i, c, q in cols if c == cycle]
     sets: dict[tuple, str] = {}
     rates: list[tuple] = []
     per_key: dict[str, dict[str, str]] = {}
-    for n, r in enumerate(rows):
+    for n, r in enumerate(rows, 1):
         if not r or not _txt(r[0]) or _is_total(r[0]):
             continue
         col = FX_TYPES.get(_txt(r[1]))
         if col is None:
             continue
-        vec = tuple(_num(r[i]) if i < len(r) else 0.0 for i, _, _ in cols)
+        vec = tuple(_num(r[i]) if i < len(r) else 0.0 for i, _ in cols)
         sid = sets.get((col, vec))
-        if sid is None:
-            sid = sets[(col, vec)] = f"{col}:{len(sets) + 1}"
-            rates += [(sid, col, c, q, v) for (_, c, q), v in zip(cols, vec)]
+        if sid is None:     # the same rates always get the same id, so later loads reuse stored patterns
+            sid = f"{cycle}:{col}:{hashlib.sha1(repr(vec).encode()).hexdigest()[:12]}"
+            sets[(col, vec)] = sid
+            rates += [(sid, col, cycle, q, v) for (_, q), v in zip(cols, vec)]
         per_key.setdefault(_txt(r[0]), {})[col] = sid
-        if n and n % 100000 == 0:
+        if n % 200000 == 0:
             say(f"{src}: {n:,} rows read…")
-    keys = [(k, d.get("oc_to_eur", ""), d.get("oc_to_eur_no_triangulation", ""), d.get("lc_to_eur", ""),
+    keys = [(cycle, k, d.get("oc_to_eur", ""), d.get("oc_to_eur_no_triangulation", ""), d.get("lc_to_eur", ""),
              d.get("end_rate_to_lc", "")) for k, d in per_key.items()]
-    db.replace("fx_rates", rates, src)
-    say(f"{src}: {len(sets)} distinct rate patterns across {len(keys):,} keys.")
-    return db.replace("fx_key", keys, src)
+    db.add_rate_sets(rates)
+    say(f"{src}: {len(sets)} distinct rate patterns across {len(keys):,} keys for {cycle}.")
+    return db.write("fx_key", keys, src, mode, cycle)
 
 
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
            "cpe": _read_cpe, "fx": _read_fx}
 
 
-def to_csv_bytes(db: MasterDB, name: str) -> bytes:
+def import_file(db, filename, path, say=print, mode="full", cycle=None):   # older call shape
+    return load_file(db, filename, path, mode, cycle, say)
+
+
+# ---------- downloads ----------
+def to_csv_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     import csv
     buf = io.StringIO()
-    cols = (["key", "rate_type", *db.fx_columns()] if name == "fx_key" else SCHEMA[name][2])
-    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\n")
+    w = csv.DictWriter(buf, fieldnames=db.columns(name, cycle), extrasaction="ignore", lineterminator="\n")
     w.writeheader()
-    for r in db.iter_rows(name):
+    for r in db.iter_rows(name, cycle):
         w.writerow(r)
     return ("﻿" + buf.getvalue()).encode("utf-8")
 
 
-def to_xlsx_bytes(db: MasterDB, name: str) -> bytes:
+def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     from openpyxl import Workbook
     wb = Workbook(write_only=True)
     ws = wb.create_sheet(name)
-    cols = (["key", "rate_type", *db.fx_columns()] if name == "fx_key" else SCHEMA[name][2])
+    cols = db.columns(name, cycle)
     ws.append(cols)
-    for r in db.iter_rows(name):
+    for r in db.iter_rows(name, cycle):
         ws.append([r.get(c) for c in cols])
     buf = io.BytesIO()
     wb.save(buf)

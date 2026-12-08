@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
@@ -368,7 +368,9 @@ def _master_open(m):
 @app.get("/api/master")
 def master_tables():
     db, job = master()
-    return {"tables": db.tables(), "job": job.status(), "checks": db.checks(), "summary": db.summary()}
+    planning = [c["cycle"] for c in ws().info()["cycles"]]
+    return {"tables": db.tables(), "job": job.status(), "checks": db.checks(), "summary": db.summary(),
+            "cycles": sorted(set(planning) | set(db.cycles()), key=__import__("app.master", fromlist=["_ckey"])._ckey)}
 
 
 @app.get("/api/master/job")
@@ -377,8 +379,9 @@ def master_job():
 
 
 @app.post("/api/master/import")
-async def master_import(files: list[UploadFile] = File(...)):
-    """Anaplan page exports (.xlsx). Saved to temporary files, then read in the background; poll /api/master/job."""
+async def master_import(files: list[UploadFile] = File(...), mode: str = Form("full"), cycle: str = Form("")):
+    """Workbooks (.xlsx); `mode` full or incremental, `cycle` for transaction data. Saved to temporary files, then read
+    in the background; poll /api/master/job."""
     import tempfile
     from app import master as m
     db, job = master()
@@ -397,7 +400,7 @@ async def master_import(files: list[UploadFile] = File(...)):
                         raise HTTPException(413, f"{name} is larger than 400 MB.")
                     out.write(chunk)
             saved.append((name, Path(tmp)))
-        return job.start(db, saved)
+        return job.start(db, saved, mode, cycle.strip() or None)
     except (HTTPException, m.ImportError_) as e:
         for _, p in saved:
             p.unlink(missing_ok=True)
@@ -407,24 +410,24 @@ async def master_import(files: list[UploadFile] = File(...)):
 
 
 @app.get("/api/master/{name}")
-def master_page(name: str, q: str = "", offset: int = 0, limit: int = 100):
+def master_page(name: str, q: str = "", offset: int = 0, limit: int = 100, cycle: str = ""):
     try:
-        return master()[0].page(name, q, offset, limit)
+        return master()[0].page(name, q, offset, limit, cycle or None)
     except KeyError:
         raise HTTPException(404, f"No table '{name}'.") from None
 
 
 @app.get("/api/download/master/{name}")
-def master_download(name: str, format: Literal["xlsx", "csv"] = "csv"):
+def master_download(name: str, format: Literal["xlsx", "csv"] = "csv", cycle: str = ""):
     from app import master as m
     if name not in m.SCHEMA or m.SCHEMA[name][1] == "hidden":
         raise HTTPException(404, f"No table '{name}'.")
     db = master()[0]
     if format == "csv":
-        return Response(m.to_csv_bytes(db, name), media_type="text/csv",
-                        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
-    return Response(m.to_xlsx_bytes(db, name), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'})
+        return Response(m.to_csv_bytes(db, name, cycle or None), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{name}{"-" + cycle if cycle else ""}.csv"'})
+    return Response(m.to_xlsx_bytes(db, name, cycle or None), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{name}{"-" + cycle if cycle else ""}.xlsx"'})
 
 
 @app.get("/api/download/audit")
