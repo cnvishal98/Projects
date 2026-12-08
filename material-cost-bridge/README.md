@@ -24,7 +24,18 @@ There is **no sign-in yet**: pick who you are acting as at the top right (the ro
 **no database yet**: the workspace is kept in files in `backend/.workspace/` (git-ignored) behind a `Store`
 interface (`backend/app/workspace.py`), so PostgreSQL can replace it without changing the rules or screens.
 
-## Run it locally
+## Run it on your computer (no coding)
+
+1. Install Python 3.12 or newer from python.org (on Windows, tick "Add python.exe to PATH").
+2. Download this folder (on GitHub: Code, then Download ZIP) and unzip it.
+3. Double-click `start.bat` (Windows) or `start.command` (Mac; the first time, right-click it and choose Open).
+   The first start installs pandas and the web server from pypi.org (a few minutes); later starts take seconds.
+4. The app opens at http://127.0.0.1:8000. Keep the black window open while you use it; close it to stop.
+
+Your changes are kept in `backend/.workspace/` between starts. The screens it serves are a build kept in
+`backend/app/web/`: after changing the frontend, rebuild them with `npm run build:local` in `frontend/`.
+
+## Run it locally (development)
 
 Backend (Python 3.12+):
 
@@ -61,7 +72,8 @@ cd frontend && npm test                             # aggregation + formatting
 
 ## Static demo build
 
-`npm run build:demo` builds `frontend/dist-demo/`, which needs no server: the backend's own Python (engine, workspace,
+`npm run build:demo` builds `frontend/dist-demo/`, which needs no server (but saving does not work inside the Claude
+page viewer, which blocks the downloads the in-browser engine needs; use the local app for that): the backend's own Python (engine, workspace,
 `app/rpc.py`) runs in the browser with Pyodide (loaded from the jsDelivr CDN, about 10–30 s on first open). Until it has
 started, every screen opens from bundled results (`src/demo/demo-data.json`, `src/demo/plan-snapshot.json`) and a change
 you save waits for it; if it cannot start within 150 s (for example a network that blocks the CDN), a banner says so.

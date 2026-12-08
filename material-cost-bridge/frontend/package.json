@@ -9,7 +9,8 @@
     "build:demo": "tsc -b && vite build --mode demo",
     "preview": "vite preview",
     "test": "vitest run",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "build:local": "tsc -b && vite build --outDir ../backend/app/web --emptyOutDir"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.1",

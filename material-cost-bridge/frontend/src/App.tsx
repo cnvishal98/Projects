@@ -147,7 +147,7 @@ function EngineBanner({ s }: { s: EngineStatus }) {
       <div className="mx-auto flex max-w-[1440px] items-center gap-2.5 px-4 py-2 text-[13px] sm:px-6">
         {s.state === "failed" ? <Cpu className="size-4 shrink-0" /> : <Loader2 className="size-4 shrink-0 animate-spin" />}
         {s.state === "failed"
-          ? <span>The calculation engine couldn't start in this browser ({s.error}). You can still look at every screen; saving changes needs the engine.</span>
+          ? <span>This preview can show every screen but can't save changes: the page it runs in blocks the calculation engine. To save and recalculate, run the app on your computer: double-click <b>start.bat</b> (Windows) or <b>start.command</b> (Mac) in the project folder.</span>
           : <span><b className="font-semibold">All screens are open.</b> The calculation engine is starting in your browser ({(s.stage ?? "starting").toLowerCase()}…); a change you save waits until it is ready, usually under a minute the first time.</span>}
       </div>
     </div>

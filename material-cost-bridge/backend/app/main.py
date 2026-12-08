@@ -2,6 +2,9 @@
 
     uvicorn app.main:app --reload       (from backend/)
 
+It also serves the built screens from backend/app/web/ (npm run build:local in frontend/), so start.bat /
+start.command at the project root run the whole app on one address, http://127.0.0.1:8000.
+
 The workspace is kept in backend/.workspace/ (files, git-ignored) until the database is set up; set
 MCB_STORE=memory to keep it in memory only (tests). Who is acting comes from the X-User and X-Role headers:
 there is no sign-in yet, so the role is trusted as given.
@@ -16,6 +19,7 @@ from typing import Any, Literal
 from fastapi import Body, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
 
 from app import service
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
@@ -193,3 +197,8 @@ def new_cycle(body: dict = Body(...), x_user: str = Header("unknown"), x_role: s
 @app.get("/api/audit")
 def audit(limit: int = 500, table: str | None = None, cycle: str | None = None):
     return ws().audit(limit, table, cycle)
+
+
+WEB = Path(__file__).resolve().parent / "web"
+if (WEB / "index.html").exists():  # mounted last, so every /api route above wins
+    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
