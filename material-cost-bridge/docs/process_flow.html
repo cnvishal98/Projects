@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Material Cost Cycle Flow</title>
+<meta name="claude:search" content="End-to-end process flow for a material cost forecast cycle, drawn as a metro-style swimlane: master data, transaction loads, market data, buyer input, validation, approvals, overlays, reporting and cycle close. Each step shows who does it, which data enters, and what the app does today versus what it will do. Includes the cycle status workflow and a data input register.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a process document for finance and procurement colleagues
+   IDEA a metro map: one cycle line runs through stations, lanes are the people who own them
+   PICTURE swimlane metro diagram, stations coloured by what the app does today
+   COLOUR white / near-black, line blue, built green, partly built amber, red for the send-back loop
+   TYPE Figtree 800 for titles, Figtree 400/600 for text
+   LAYOUT title and three figures across the top, the map full width beneath; then stations, workflow, data register, decisions */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#111418,#eef1f5);--mute:light-dark(#5a6270,#9aa3b2);--rule:light-dark(#e3e6ea,#262c36);--zone:light-dark(#f4f6f9,#151a22);--blue:#0a5cff;--green:#00a05a;--amber:#ffb400;--red:#e6261f}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Figtree,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:800;font-size:clamp(32px,4.4vw,48px);line-height:1.05;letter-spacing:-.02em;margin:0 0 12px;text-wrap:balance}
+h2{font-weight:800;font-size:clamp(24px,2.6vw,30px);line-height:1.1;letter-spacing:-.01em;margin:0 0 10px;text-wrap:balance}
+h3{font-size:17px;margin:0 0 4px}
+p{margin:0 0 12px;max-width:70ch}
+.lede{font-size:18px;color:var(--ink)}
+.top{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:32px;align-items:end}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.fg{border-top:4px solid var(--c);padding-top:8px}
+.fg b{display:block;font-size:clamp(28px,3vw,40px);font-weight:800;line-height:1}
+.fg span{font-size:14px;color:var(--mute)}
+.mapbox{margin-top:28px;border:1px solid var(--rule);border-radius:10px;background:var(--bg)}
+.scroll{overflow-x:auto}
+.map{display:block;width:100%;min-width:980px;height:auto}
+.map text{font-family:Figtree,system-ui,sans-serif;fill:var(--ink)}
+.legend{display:flex;flex-wrap:wrap;gap:8px 22px;padding:12px 16px;border-top:1px solid var(--rule);font-size:14px;color:var(--mute)}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:50%;vertical-align:-2px;margin-right:6px;border:3px solid var(--c);background:var(--f,var(--bg))}
+figcaption{padding:0 16px 14px;font-size:14px;color:var(--mute)}
+.zone{background:var(--zone)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px;margin-top:20px}
+.st{background:var(--bg);border:1px solid var(--rule);border-radius:10px;padding:16px 18px}
+.st .hd{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}
+.no{flex:none;width:28px;height:28px;border-radius:50%;border:4px solid var(--c);background:var(--f,var(--bg));display:inline-grid;place-items:center;font-size:12px;font-weight:800;color:var(--ink)}
+.who{font-size:14px;color:var(--mute)}
+.st dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:8px 0 0;font-size:15px}
+.st dt{color:var(--mute)}
+.st dd{margin:0}
+.flow{display:flex;flex-wrap:wrap;gap:6px;margin:18px 0 10px;padding:0;list-style:none}
+.flow li{flex:1 1 130px;padding:12px 14px;border-radius:8px;background:var(--bg);border:1px solid var(--rule);font-size:14px}
+.flow li b{display:block;font-size:16px}
+.flow li.on{border-color:var(--blue);box-shadow:inset 0 4px 0 var(--blue)}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:14px}
+tr.grp td{background:var(--zone);font-weight:800;padding-top:14px}
+.tag{display:inline-block;white-space:nowrap;font-size:13px;padding:1px 8px;border-radius:99px;border:1px solid var(--c);color:var(--ink)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:24px;margin-top:16px}
+ol.plain{margin:8px 0 0;padding-left:20px}
+ol.plain li{margin-bottom:6px}
+.note{font-size:14px;color:var(--mute)}
+@media(max-width:820px){.top{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute)}.stack td:empty{display:none}.stack tr.grp td{padding-inline-start:0}.stack tr.grp td::before{content:none}}
+@media(prefers-reduced-motion:no-preference){.tok{animation:ride 14s linear infinite}}
+@keyframes ride{from{offset-distance:0%}to{offset-distance:100%}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<section class="band"><div class="wrap">
+  <div class="top">
+    <div>
+      <h1>The app runs two of the cycle's eleven steps. The other nine need input screens, data feeds and a workflow.</h1>
+      <p class="lede">Today someone prepares every file by hand, zips them and uploads once; the app calculates and shows the bridge. A full replacement has to let each team put its own data in, check it, approve exceptions and lock the cycle.</p>
+    </div>
+    <div class="figs">
+      <div class="fg" style="--c:var(--green)"><b>2</b><span>steps built</span></div>
+      <div class="fg" style="--c:var(--amber)"><b>3</b><span>partly built (one zip upload)</span></div>
+      <div class="fg" style="--c:var(--ink)"><b>6</b><span>not built yet</span></div>
+    </div>
+  </div>
+
+  <figure class="mapbox" style="margin-inline:0">
+    <div class="scroll"><svg class="map" id="map" role="img" aria-label="Swimlane metro map of one forecast cycle: eleven stations from master data to cycle close across seven lanes of owners, with a send-back loop from validation to buyer input"></svg></div>
+    <div class="legend">
+      <span><i style="--c:var(--green);--f:var(--green)"></i>Built today</span>
+      <span><i style="--c:var(--amber);--f:var(--amber)"></i>Partly built: data arrives only as a CSV in the upload zip</span>
+      <span><i style="--c:var(--ink)"></i>Not built yet</span>
+      <span><svg width="30" height="10" aria-hidden="true"><line x1="0" y1="5" x2="30" y2="5" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/></svg> Sent back for correction</span>
+    </div>
+    <figcaption>One forecast cycle (for example Oct-26) runs left to right. Each station sits in the lane of the team that owns it. The numbers match the station cards below.</figcaption>
+  </figure>
+</div></section>
+
+<section class="band zone"><div class="wrap">
+  <h2>Each station: who does it, what goes in, and what changes in the app</h2>
+  <p>Data comes in three kinds. <b>Master data</b> changes slowly and is kept up all year. <b>Transaction and market data</b> is loaded every cycle from other systems. <b>Planner input</b> is typed in by buyers and analysts during the input window.</p>
+  <div class="steps" id="steps"></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>A cycle moves through seven states, and each state decides who can change what</h2>
+  <p>This replaces the cycle switches and locks that are set by hand today. Moving forward is a button for the cycle owner; the app records who pressed it and when.</p>
+  <ol class="flow" id="flow"></ol>
+  <div class="cols">
+    <div>
+      <h3>How a file load works in the target app</h3>
+      <ol class="plain">
+        <li>A scheduled feed drops the extract, or a user uploads a CSV or Excel file on the data screen.</li>
+        <li>The app checks it: required columns, known keys, quarters, currencies, no duplicates, values in range.</li>
+        <li>It shows a preview: rows added, changed and removed against the last load, with errors listed by row.</li>
+        <li>The data owner accepts it. The load is stored in the database against the cycle, with a load id, the user and the time.</li>
+        <li>The app recalculates and the cycle status page shows the load as done.</li>
+      </ol>
+    </div>
+    <div>
+      <h3>How buyer input works in the target app</h3>
+      <ol class="plain">
+        <li>When the cycle opens for input, each buyer sees only their categories and keys.</li>
+        <li>The grid shows the calculated forecast price next to editable cells: quarter-on-quarter %, override price, conversion and index overrides.</li>
+        <li>Every change needs a reason, and the old value, new value, user and time are kept.</li>
+        <li>The price recalculates straight away and lines over the limits are flagged.</li>
+        <li>The buyer submits; flagged lines go to an approver, who accepts them or sends them back with a comment.</li>
+      </ol>
+    </div>
+  </div>
+</div></section>
+
+<section class="band zone"><div class="wrap">
+  <h2>Data register: every input, where it comes from, and how it gets in</h2>
+  <p class="note">Module numbers refer to the current planning model, for traceability only.</p>
+  <div class="scroll" style="margin-top:12px"><table class="stack">
+    <thead><tr><th>Data</th><th>Owner</th><th>Source</th><th>How often</th><th>Module</th><th>Today</th><th>Target</th></tr></thead>
+    <tbody id="reg"></tbody>
+  </table></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>Order of build</h2>
+  <div class="cols">
+    <div><h3>Phase 1: database and cycles</h3><p>PostgreSQL holds every table by cycle. Cycle states and the file-load screen with checks and preview. Replaces the single zip upload.</p></div>
+    <div><h3>Phase 2: planning screens</h3><p>Buyer input grid, overrides, validation flags, approval queue, and master data screens for cost models and thresholds.</p></div>
+    <div><h3>Phase 3: users and access</h3><p>Company sign-in, roles (admin, data owner, buyer, approver, FP&amp;A, viewer), access by category, full audit log.</p></div>
+    <div><h3>Phase 4: the rest of the model</h3><p>Manual adjustment overlays, FAFB, landed cost, scheduled feeds from ERP, treasury and market data, exports to Power BI.</p></div>
+    <div><h3>Phase 5: parallel run</h3><p>Run one cycle in both tools and reconcile key by key before switching over.</p></div>
+  </div>
+  <h2 style="margin-top:32px">Decisions needed from you before Phase 1</h2>
+  <ol class="plain">
+    <li>Where the code is kept: a GitHub account or organisation, so the work is saved outside this temporary workspace.</li>
+    <li>Hosting: whether company IT can provide a cloud server and a managed PostgreSQL database.</li>
+    <li>Sign-in: whether users log in with the company account (Microsoft Entra ID).</li>
+    <li>Which systems can send feeds (ERP, datalake, treasury, market data) and in what format, or whether uploads come first.</li>
+  </ol>
+</div></section>
+
+<script>
+{
+const C={b:'var(--green)',p:'var(--amber)',n:'var(--ink)'};
+const lanes=['Model owner','Data integration','Commodity analyst','App (automatic)','Buyers','Approvers','FP&A'];
+const S=[
+ {t:'Master data',l:0,s:'p',who:'Model owner, with commodity analysts for cost models',in:'Material keys and attributes, sites, countries, markets, profit centres, cost models and recipes, price indices, embedded exposure, thresholds, currencies',today:'CSV files in the upload zip, replaced in full each time',tgt:'Screens to view and edit each list, with history. Keys and attributes fed nightly from ERP; app-only attributes edited in the app'},
+ {t:'Open cycle',l:6,s:'n',who:'FP&A cycle owner',in:'Current and previous cycle, actualised quarters, heavy or light cycle, model logic, churn and price validation switches',today:'A row in cycles.csv',tgt:'A "New cycle" screen that copies the previous settings, rolls the quarters forward and sets status to Setup'},
+ {t:'Load transactions',l:1,s:'p',who:'Data integration team',in:'Actual purchases (volume, spend), forecast volume, contract prices (CPE), FX rates',today:'CSV files in the upload zip',tgt:'Scheduled feeds or file upload with checks and preview; status shows each load as done'},
+ {t:'Load market data',l:2,s:'p',who:'Commodity analysts',in:'Monthly commodity prices (gross and net), CPI and PPI, logistics rates',today:'Commodity prices as a CSV in the zip; CPI, PPI and logistics not built',tgt:'Upload or feed from the market data provider, with a chart to spot gaps and jumps before accepting'},
+ {t:'Calculate',l:3,s:'b',who:'The app, after every accepted load or edit',in:'Everything above',tgt:'Same engine, triggered automatically and stored per cycle in the database',today:'Built: FX, GLI Top/Tail, index, embedded factors, WAP, forecast price'},
+ {t:'Buyer input',l:4,s:'n',who:'Buyers, for their own categories',in:'Quarter-on-quarter % for non-index items, override prices, quarter overrides, conversion and index overrides, GLI class overrides',today:'Typed into CSV files (buyer input, overrides) outside the app',tgt:'Editable grid with reasons, live recalculation, submit button'},
+ {t:'Validate',l:3,s:'n',who:'The app',in:'Cycle-on-cycle % and NMCI limits by category',today:'Limits applied in the engine, but no flags, list or send-back',tgt:'Flags each line over the limit and routes it to an approver; clean lines pass'},
+ {t:'Approve exceptions',l:5,s:'n',who:'Category leads or procurement managers',in:'Flagged price deviations with the buyer\'s reason',today:'An approvals.csv file',tgt:'Approval queue: accept, or send back to the buyer with a comment'},
+ {t:'Overlays',l:6,s:'n',who:'FP&A',in:'Manual adjustments, FAFB entries',today:'Not built',tgt:'Adjustment screen by key and quarter with reason and approval; shown as its own bar in the bridge'},
+ {t:'Review the bridge',l:6,s:'b',who:'FP&A, procurement leadership',in:'Calculated impacts',today:'Built: COC, YOY, QOQ bridge, NMCI breakdown, drill-down to key',tgt:'Same, plus saved views, exports and a Power BI feed'},
+ {t:'Lock and close',l:6,s:'n',who:'FP&A cycle owner',in:'Final numbers',today:'Not built; old cycles are recalculated rather than frozen',tgt:'Lock stores a snapshot that never changes; it becomes the base for the next cycle-on-cycle'}
+];
+const map=document.getElementById('map');
+const W=1300,LW=150,TOP=58,LH=58,H=TOP+lanes.length*LH+20,cw=(W-LW-30)/S.length;
+const X=i=>LW+cw*(i+.5),Y=l=>TOP+l*LH+LH/2;
+let g=`<rect width="${W}" height="${H}" fill="var(--bg)"/>`;
+lanes.forEach((n,i)=>{g+=`<rect x="0" y="${TOP+i*LH}" width="${W}" height="${LH}" fill="${i%2?'var(--zone)':'var(--bg)'}"/><text x="14" y="${Y(i)+5}" font-size="14" font-weight="600">${n}</text>`});
+g+=`<line x1="${LW-10}" y1="${TOP}" x2="${LW-10}" y2="${H-20}" stroke="var(--rule)"/>`;
+let d=`M${X(0)},${Y(S[0].l)}`;
+for(let i=1;i<S.length;i++){const x1=X(i-1),y1=Y(S[i-1].l),x2=X(i),y2=Y(S[i].l);if(y1===y2){d+=` L${x2},${y2}`;continue}const xm=(x1+x2)/2,r=12,sy=y2>y1?1:-1;d+=` L${xm-r},${y1} Q${xm},${y1} ${xm},${y1+sy*r} L${xm},${y2-sy*r} Q${xm},${y2} ${xm+r},${y2} L${x2},${y2}`}
+g+=`<path id="line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>`;
+const v=6,b=5,lx=X(v),bx=X(b),ly=Y(S[v].l),by=Y(S[b].l);
+g+=`<path d="M${lx-9},${ly+10} C${lx-30},${ly+30} ${bx+30},${by-30} ${bx+11},${by-9}" fill="none" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/><polygon points="${bx+9},${by-7} ${bx+12},${by-19} ${bx+20},${by-10}" fill="var(--red)"/><text x="${bx+62}" y="${by+18}" font-size="12" style="fill:var(--red)">over limit</text>`;
+const ax=X(7),ay=Y(S[7].l);
+g+=`<path d="M${ax-6},${ay+12} C${ax-40},${ay+70} ${bx+40},${by+40} ${bx+12},${by+10}" fill="none" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/><polygon points="${bx+10},${by+8} ${bx+22},${by+12} ${bx+14},${by+22}" fill="var(--red)"/><text x="${(ax+bx)/2-10}" y="${by+46}" font-size="12" style="fill:var(--red)">sent back</text>`;
+S.forEach((s,i)=>{const x=X(i),y=Y(s.l),f=s.s==='n'?'var(--bg)':C[s.s];g+=`<circle cx="${x}" cy="${y}" r="13" fill="${f}" stroke="${s.s==='n'?'var(--ink)':C[s.s]}" stroke-width="4"/><text x="${x}" y="${y+4}" font-size="11" font-weight="800" text-anchor="middle" style="fill:${s.s==='n'?'var(--ink)':'#111418'}">${i+1}</text><text x="${x}" y="${i%2?TOP-30:TOP-12}" font-size="13" font-weight="600" text-anchor="middle">${s.t}</text><line x1="${x}" y1="${i%2?TOP-24:TOP-6}" x2="${x}" y2="${TOP+2}" stroke="var(--rule)"/>`});
+g+=`<circle class="tok" r="5" fill="var(--bg)" stroke="var(--blue)" stroke-width="3" style="offset-path:path('${d}')"/>`;
+map.setAttribute('viewBox',`0 0 ${W} ${H}`);map.innerHTML=g;
+
+document.getElementById('steps').innerHTML=S.map((s,i)=>`<article class="st"><div class="hd"><span class="no" style="--c:${C[s.s]};--f:${s.s==='n'?'var(--bg)':C[s.s]};color:${s.s==='n'?'var(--ink)':'#111418'}">${i+1}</span><h3>${s.t}</h3><span class="who">${s.who}</span></div><dl><dt>Goes in</dt><dd>${s.in}</dd><dt>Today</dt><dd>${s.today}</dd><dt>Target</dt><dd>${s.tgt}</dd></dl></article>`).join('');
+
+const F=[['Setup','Cycle owner sets parameters; master data editable'],['Loading','Feeds and uploads accepted; buyers read only'],['Calculated','First forecast ready; everyone can view'],['Buyer input','Buyers edit their categories'],['Validation','Approvers clear flagged lines'],['Locked','No edits; FP&A reviews and adds overlays'],['Closed','Snapshot frozen; base for next cycle']];
+document.getElementById('flow').innerHTML=F.map(([a,b],i)=>`<li class="${i===3?'on':''}"><b>${a}</b>${b}</li>`).join('');
+
+const T=(s)=>`<span class="tag" style="--c:${C[s[0]]}">${s.slice(2)}</span>`;
+const R=[
+ ['Master data (kept up all year)'],
+ ['Material keys and attributes','Model owner','ERP material master','Nightly','00.01, 02.01','p CSV in zip','Feed + edit screen'],
+ ['Sites, countries, markets, profit centres','Model owner','ERP / finance master','On change','02.04–02.11','p CSV in zip','Edit screen'],
+ ['Cost models, recipes, conversion weights','Commodity analyst','Analyst','On change','14.01–14.05, 14.13','p CSV in zip','Edit screen with history'],
+ ['Price indices and model mapping','Commodity analyst','Analyst','On change','14.19–14.25','p CSV in zip','Edit screen'],
+ ['Embedded currency exposure','Commodity analyst','Analyst','Yearly','06.01–06.02','p CSV in zip','Edit screen'],
+ ['Thresholds, GLI parameters, validation limits','Model owner','Policy','Yearly','03.xx','p CSV in zip','Edit screen, approval to change'],
+ ['Currencies, EU / non-EU','Model owner','Treasury','Rarely','Currency list','p CSV in zip','Edit screen'],
+ ['Transaction and market data (every cycle)'],
+ ['Actual purchases','Data integration','ERP / datalake','Monthly','00.03','p CSV in zip','Scheduled feed, checks, preview'],
+ ['Forecast volume','Data integration','Demand planning','Each cycle','00.04','p CSV in zip','Feed or upload'],
+ ['Contract prices (CPE)','Buyers','Contract system','Each cycle','00.02','p CSV in zip','Upload or edit in grid'],
+ ['FX rates','Data integration','Treasury','Each cycle','00.05','p CSV in zip','Feed from treasury'],
+ ['Commodity prices, gross and net','Commodity analyst','Market data provider','Monthly','13.02–13.03','p CSV in zip','Feed or upload, gap chart'],
+ ['CPI and PPI','Commodity analyst','Statistics offices','Monthly','13.01','n Not built','Upload'],
+ ['Logistics rates','Commodity analyst','Freight provider','Monthly','13.04','n Not built','Upload'],
+ ['Datalake cost (MCAS)','Data integration','Datalake','Monthly','04.06–04.09','n Not built','Feed'],
+ ['Planner input (during the input window)'],
+ ['Quarter-on-quarter % for non-index items','Buyers','Typed in','Each cycle','14.07','p CSV in zip','Input grid'],
+ ['Override price, quarter overrides','Buyers','Typed in','Each cycle','04.02, 14.09','p CSV in zip','Input grid with reason'],
+ ['Conversion and index overrides','Commodity analyst','Typed in','Each cycle','14.15, 14.18','p CSV in zip','Input grid with reason'],
+ ['GLI class override','Buyers','Typed in','Each cycle','04.03','n Not built','Input grid'],
+ ['Price deviation approval','Approvers','Typed in','Each cycle','Validation','p CSV in zip','Approval queue'],
+ ['Manual adjustments','FP&A','Typed in','Each cycle','08.01','n Not built','Adjustment screen'],
+ ['FAFB','FP&A','Typed in','Each cycle','10.xx','n Not built','Input screen']
+];
+document.getElementById('reg').innerHTML=R.map(r=>r.length===1?`<tr class="grp"><td colspan="7">${r[0]}</td></tr>`:`<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td style="white-space:nowrap">${r[4]}</td><td>${T(r[5])}</td><td>${r[6]}</td></tr>`).join('');
+}
+</script>
+</body>
+</html>

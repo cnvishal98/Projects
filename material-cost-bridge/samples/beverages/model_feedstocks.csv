@@ -1,0 +1,38 @@
+model,feedstock,weightage,lag,currency
+AL-DE,Aluminium,0.55,One Quarter,USD
+AL-GB,Aluminium,0.55,One Quarter,USD
+AL-MX,Aluminium,0.55,One Quarter,USD
+AL-NL,Aluminium,0.55,One Quarter,USD
+AL-PL,Aluminium,0.55,One Quarter,USD
+AL-TR,Aluminium,0.55,One Quarter,USD
+CO2-DE,Industrial CO2,0.3,No Lag,EUR
+CO2-GB,Industrial CO2,0.3,No Lag,EUR
+CO2-NL,Industrial CO2,0.3,No Lag,EUR
+CO2-PL,Industrial CO2,0.3,No Lag,EUR
+CORN-GB,Corn,0.5,Quarter+2,USD
+CORN-NL,Corn,0.5,Quarter+2,USD
+CORN-TR,Corn,0.5,Quarter+2,USD
+GLASS-DE,Glass energy,0.3,One Quarter,EUR
+GLASS-GB,Glass energy,0.3,One Quarter,EUR
+GLASS-NL,Glass energy,0.3,One Quarter,EUR
+OJ-NL,Orange juice,0.8,One Quarter,USD
+OJ-TR,Orange juice,0.8,One Quarter,USD
+PAPER-DE,Containerboard,0.4,Two Quarters,EUR
+PAPER-NL,Containerboard,0.4,Two Quarters,EUR
+PAPER-PL,Containerboard,0.4,Two Quarters,EUR
+PAPER-TR,Containerboard,0.4,Two Quarters,EUR
+PE-GB,Polyethylene,0.5,One Quarter,USD
+PE-MX,Polyethylene,0.5,One Quarter,USD
+PE-NL,Polyethylene,0.5,One Quarter,USD
+PE-PL,Polyethylene,0.5,One Quarter,USD
+PE-TR,Polyethylene,0.5,One Quarter,USD
+PET-DE,PET resin,0.6,Quarter+1,USD
+PET-GB,PET resin,0.6,Quarter+1,USD
+PET-MX,PET resin,0.6,Quarter+1,USD
+PET-NL,PET resin,0.6,Quarter+1,USD
+PET-PL,PET resin,0.6,Quarter+1,USD
+PET-TR,PET resin,0.6,Quarter+1,USD
+SUGAR-DE,Raw sugar,0.7,No Lag,USD
+SUGAR-GB,Raw sugar,0.7,No Lag,USD
+SUGAR-NL,Raw sugar,0.7,No Lag,USD
+SUGAR-TR,Raw sugar,0.7,No Lag,USD

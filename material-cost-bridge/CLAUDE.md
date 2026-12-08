@@ -1,0 +1,100 @@
+# Material Cost Bridge
+
+A web app that explains the change in material cost between two datasets by splitting it into
+**Volume, Price, NMCI (net material cost impact), Embedded currency and Direct currency** effects.
+It supports three comparisons: **cycle on cycle** (forecast cycle vs previous cycle), **year on year**
+and **quarter on quarter**.
+
+The owner is an FP&A / Anaplan solution architect. Users are finance and procurement analysts, so
+the app should follow FP&A habits: versions, period rollups, drill-down, and impacts that reconcile exactly.
+
+## Current state
+
+**Update:** the owner asked for the engine to replicate the Anaplan model's logic. `backend/engine/impacts.py`
+implements the Anaplan COC / YOY / QOQ impact modules (saving = positive), documented in `docs/anaplan_logic.md`,
+with open decisions listed there. That supersedes the prototype method below for the production engine,
+pending the owner's answers on the listed issues. The prototype section is kept for reference.
+The Forecast Engine (04.02) and every upstream module (00.05 FX, 04.03 GLI Top/Tail, 14.xx index, 06.03 embedded factors,
+16.01/05.03 WAP) and the NMCI breakdown (`engine/nmci_breakdown.py`) are built from raw data (`engine/*.py`, chained in `engine/pipeline.py`); nothing is pulled from Anaplan.
+Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Jan–Dec. Demo cycles: Feb-26, Aug-26, Oct-26
+(current), plus a Nov-25 snapshot; all heavy. Demo data is a made-up soft drinks dataset in `samples/beverages/`.
+The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
+material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
+
+`prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
+agreed bridge logic (`agg()` and `bridge()` functions), a waterfall chart, a drill-down table and CSV
+upload. Treat it as the **reference implementation**: the production engine must give identical
+results on the same input.
+
+## Target architecture
+
+- `backend/`: Python 3.12, FastAPI, pandas (move to DuckDB/Polars if volumes are large), pytest
+- `frontend/`: React + Vite + TypeScript, Tailwind, AG Grid (drill-down), Recharts or a custom SVG waterfall
+- Database: Postgres. Each forecast cycle is stored as a version, so cycle on cycle = version N vs N-1
+- Uploads: Excel/CSV extracts for volume and cost, commodity indices, index linkage and FX rates
+
+## Bridge methodology (do not change without asking)
+
+Cost bridge in reporting currency (RC), which is **EUR** (confirmed by the owner). The calculation runs per entity × material line, aggregated
+over the selected months.
+
+Aggregation per line: V = Σ volume; P = Σ(V·price)/V (transaction currency, TC);
+F = cost_RC / cost_TC; I, E, L = cost_TC-weighted averages of index, fx_index and link.
+
+Sequential order: volume, then price (in TC at base FX), then translation.
+
+```
+Volume        = (V1 − V0) × P0 × F0
+Embedded FX   = V1 × P0 × L0 × (E1/E0 − 1) × F0
+NMCI          = V1 × P0 × L0 × (E1/E0) × (I1/I0 − 1) × F0
+Price         = V1 × (P1 − P0) × F0 − Embedded FX − NMCI
+Direct FX     = V1 × P1 × (F1 − F0)
+Check         = V0·P0·F0 + Σ impacts == V1·P1·F1   (must hold for every line)
+```
+
+Symbols: V volume, P price in TC, F RC per TC, I commodity index (index currency, usually USD),
+E TC per index currency, L share of price linked to the index. 0 = base, 1 = current.
+
+- NMCI = commodity-index-driven impact (the owner's definition: "net material cost impact", from the commodity index)
+- Embedded currency = from the commodity index currency (TC per USD move on the index-linked share)
+- New or discontinued lines (present on one side only) go 100% to Volume
+- Base selection: cycle on cycle = same months in the base cycle; year on year = same months one year earlier,
+  same cycle; quarter on quarter = previous quarter, same cycle
+
+## Input data spec
+
+Flat schema (one row per cycle × month × entity × material):
+`cycle, period (YYYY-MM), entity, material, currency, volume, price, index, link, fx_index, fx_reporting`
+
+Real data is expected as separate extracts that the backend must join:
+1. Volume and cost by cycle × month × entity × material (price per unit or total spend, in TC)
+2. Commodity index per material per month per cycle, plus the material → index mapping
+3. Index linkage % per material (possibly per supplier/contract)
+4. FX per month per cycle: TC → RC, and TC → index currency
+
+## Open questions (confirm with the owner before building those parts)
+
+1. Is linkage % fixed per material or contract-specific?
+2. Does NMCI include the non-indexed price change, or only the commodity-index effect?
+3. Should new or discontinued lines go to Volume or to a separate "Mix / new-lost" bar?
+4. Data volume per cycle (decides whether pandas is enough or DuckDB is needed)
+
+## Working rules
+
+- Port the engine first, with pytest tests that (a) reproduce the prototype's numbers on its sample data and
+  (b) assert reconciliation (residual < 0.01) for every line in every comparison mode
+- Keep the engine a pure function of (current rows, base rows) with no I/O, so it can be tested and reused
+- Follow the data handling rules below
+- All money is shown in reporting currency (EUR, formatted as €); cost increases are adverse (red), decreases favourable
+
+## Data handling (client data)
+
+Real client data (purchase volumes, prices, supplier terms) is commercially sensitive and may be under NDA.
+
+- Real extracts go in `data/` only. `data/` is git-ignored: never commit, move or copy client files elsewhere in the repo
+- Before reading anything in `data/` for the first time in a session, confirm with the owner that the client allows its data to be processed by AI tools
+- Tests, fixtures and demos use masked sample data only, in `samples/` (e.g. "Material A", "Entity 1", values scaled by a constant)
+- Never put real values, names or file contents in code, comments, test fixtures, commit messages, logs or docs
+- Don't print large slices of client data to the terminal; work with summaries and row counts
+- If client data is ever staged or committed by mistake, stop and tell the owner straight away (it stays in git history)
+- In production, data lives in Postgres with access controls, not in files; connection strings and secrets go in `.env`, which is also git-ignored

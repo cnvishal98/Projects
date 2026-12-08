@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[project]
+name = "material-cost-bridge"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pandas>=2.2", "numpy", "fastapi", "uvicorn", "python-multipart"]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]

@@ -1,0 +1,27 @@
+# Client data: never commit
+data/
+*.xlsx
+*.xlsm
+*.xls
+!samples/**
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+frontend/dist-demo/

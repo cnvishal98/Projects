@@ -1,0 +1,50 @@
+import type { Line, Meta, Mode } from "./types";
+
+export interface DataSource {
+  kind: "api" | "demo";
+  meta(): Promise<Meta>;
+  lines(mode: Mode, current: string, base: string | null): Promise<Line[]>;
+  upload?(file: File): Promise<Meta>;
+  reset?(): Promise<Meta>;
+  templateUrl?: string;
+}
+
+async function json<T>(r: Response): Promise<T> {
+  if (!r.ok) {
+    let msg = `${r.status} ${r.statusText}`;
+    try { const b = await r.json(); if (b?.detail) msg = typeof b.detail === "string" ? b.detail : JSON.stringify(b.detail); } catch { /* not json */ }
+    throw new Error(msg);
+  }
+  return r.json() as Promise<T>;
+}
+
+export const apiSource: DataSource = {
+  kind: "api",
+  meta: () => fetch("/api/meta").then((r) => json<Meta>(r)),
+  lines: (mode, current, base) => {
+    const q = new URLSearchParams({ mode, current });
+    if (mode === "coc" && base) q.set("base", base);
+    return fetch(`/api/lines?${q}`).then((r) => json<{ lines: Line[] }>(r)).then((b) => b.lines);
+  },
+  upload: (file) => { const fd = new FormData(); fd.append("file", file); return fetch("/api/upload", { method: "POST", body: fd }).then((r) => json<Meta>(r)); },
+  reset: () => fetch("/api/reset", { method: "POST" }).then((r) => json<Meta>(r)),
+  templateUrl: "/api/template.zip",
+};
+
+interface DemoBundle { meta: Meta; sets: Record<string, { cols: string[]; rows: unknown[][] }> }
+let bundle: Promise<DemoBundle> | null = null;
+const loadBundle = () => (bundle ??= import("../demo/demo-data.json").then((m) => m.default as unknown as DemoBundle));
+
+/** Static demo: engine results precomputed by the Python backend (backend/scripts/export_demo.py). */
+export const demoSource: DataSource = {
+  kind: "demo",
+  meta: () => loadBundle().then((b) => b.meta),
+  lines: async (mode, current, base) => {
+    const b = await loadBundle();
+    const set = b.sets[`${mode}|${current}|${mode === "coc" ? base : ""}`];
+    if (!set) throw new Error("This comparison isn't included in the demo data. Pick an earlier base cycle.");
+    return set.rows.map((r) => Object.fromEntries(set.cols.map((c, i) => [c, r[i]])) as unknown as Line);
+  },
+};
+
+export const source: DataSource = import.meta.env.MODE === "demo" ? demoSource : apiSource;

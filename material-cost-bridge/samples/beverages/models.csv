@@ -1,0 +1,38 @@
+model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index
+AL-DE,Germany,EUR,True,True,True,False,False
+AL-GB,United Kingdom,GBP,True,True,True,False,False
+AL-MX,Mexico,MXN,True,True,True,False,False
+AL-NL,Netherlands,EUR,True,True,True,False,False
+AL-PL,Poland,PLN,True,True,True,False,False
+AL-TR,Türkiye,TRY,True,True,True,False,False
+CO2-DE,Germany,EUR,True,True,True,False,False
+CO2-GB,United Kingdom,GBP,True,True,True,False,False
+CO2-NL,Netherlands,EUR,True,True,True,False,False
+CO2-PL,Poland,PLN,True,True,True,False,False
+CORN-GB,United Kingdom,GBP,True,True,True,False,False
+CORN-NL,Netherlands,EUR,True,True,True,False,False
+CORN-TR,Türkiye,TRY,True,True,True,False,False
+GLASS-DE,Germany,EUR,True,True,True,False,True
+GLASS-GB,United Kingdom,GBP,True,True,True,False,True
+GLASS-NL,Netherlands,EUR,True,True,True,False,True
+OJ-NL,Netherlands,EUR,True,True,True,False,False
+OJ-TR,Türkiye,TRY,True,True,True,False,False
+PAPER-DE,Germany,EUR,True,True,True,False,True
+PAPER-NL,Netherlands,EUR,True,True,True,False,True
+PAPER-PL,Poland,PLN,True,True,True,False,True
+PAPER-TR,Türkiye,TRY,True,True,True,False,True
+PE-GB,United Kingdom,GBP,True,True,True,False,False
+PE-MX,Mexico,MXN,True,True,True,False,False
+PE-NL,Netherlands,EUR,True,True,True,False,False
+PE-PL,Poland,PLN,True,True,True,False,False
+PE-TR,Türkiye,TRY,True,True,True,False,False
+PET-DE,Germany,EUR,True,True,True,False,False
+PET-GB,United Kingdom,GBP,True,True,True,False,False
+PET-MX,Mexico,MXN,True,True,True,False,False
+PET-NL,Netherlands,EUR,True,True,True,False,False
+PET-PL,Poland,PLN,True,True,True,False,False
+PET-TR,Türkiye,TRY,True,True,True,False,False
+SUGAR-DE,Germany,EUR,True,True,True,False,False
+SUGAR-GB,United Kingdom,GBP,True,True,True,False,False
+SUGAR-NL,Netherlands,EUR,True,True,True,False,False
+SUGAR-TR,Türkiye,TRY,True,True,True,False,False

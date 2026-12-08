@@ -1,0 +1,31 @@
+table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable
+03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True
+03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,Germany,F&F,-0.12,0.12,-60000,60000,True
+03.12,Germany,Retail,-0.1,0.1,-50000,50000,True
+03.12,Germany,On-trade,-0.1,0.1,-50000,50000,True
+03.11,Mexico,Packaging,-0.12,0.12,-60000,60000,True
+03.11,Mexico,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,Mexico,F&F,-0.12,0.12,-60000,60000,True
+03.12,Mexico,Retail,-0.1,0.1,-50000,50000,True
+03.12,Mexico,On-trade,-0.1,0.1,-50000,50000,True
+03.11,Netherlands,Packaging,-0.12,0.12,-60000,60000,True
+03.11,Netherlands,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,Netherlands,F&F,-0.12,0.12,-60000,60000,True
+03.12,Netherlands,Retail,-0.1,0.1,-50000,50000,True
+03.12,Netherlands,On-trade,-0.1,0.1,-50000,50000,True
+03.11,Poland,Packaging,-0.12,0.12,-60000,60000,True
+03.11,Poland,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,Poland,F&F,-0.12,0.12,-60000,60000,True
+03.12,Poland,Retail,-0.1,0.1,-50000,50000,True
+03.12,Poland,On-trade,-0.1,0.1,-50000,50000,True
+03.11,Türkiye,Packaging,-0.12,0.12,-60000,60000,True
+03.11,Türkiye,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,Türkiye,F&F,-0.12,0.12,-60000,60000,True
+03.12,Türkiye,Retail,-0.1,0.1,-50000,50000,True
+03.12,Türkiye,On-trade,-0.1,0.1,-50000,50000,True
+03.11,United Kingdom,Packaging,-0.12,0.12,-60000,60000,True
+03.11,United Kingdom,Food Ingredients,-0.12,0.12,-60000,60000,True
+03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True
+03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True
+03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True

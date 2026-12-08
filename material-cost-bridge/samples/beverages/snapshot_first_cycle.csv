@@ -1,0 +1,937 @@
+key,quarter,price_oc,volume,source,gli_type
+PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY25-Q4,81.050025,9475.72,PQ Actualized Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY26-Q1,83.849527,10668.35,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY26-Q2,77.856019,12752.38,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY26-Q3,85.013597,14626.75,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY26-Q4,85.313322,9480.46,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY27-Q1,89.001113,10088.42,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY27-Q2,85.539923,12882.68,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY27-Q3,87.698535,14309.51,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-GB03-TH-N90-GBP,FY27-Q4,88.136166,9339.68,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY25-Q1,3258.726668,6274.87,Actualized Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY25-Q2,3685.216922,8065.17,Actualized Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY25-Q3,4121.395411,8387.94,Actualized Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY25-Q4,4374.928614,5758.17,PQ Actualized Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY26-Q1,4876.527799,6557.1,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY26-Q2,5259.478528,8051.09,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY26-Q3,5396.852225,8412.18,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY26-Q4,5832.694826,5561.07,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY27-Q1,6369.103619,6600.94,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY27-Q2,6557.137757,8737.65,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY27-Q3,6894.948932,9658.76,Index Applied on Pre. Quarter Price,Existing
+PKG-1001-TR05-TH-N60-TRY,FY27-Q4,7288.971589,5861.13,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY25-Q1,30.79792,12217.88,Actualized Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY25-Q2,29.531408,14695.79,Actualized Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY25-Q3,29.921298,16550.2,Actualized Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY25-Q4,31.577406,11482.74,PQ Actualized Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY26-Q1,32.389236,11679.48,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY26-Q2,30.848592,15184.04,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY26-Q3,30.806857,18419.53,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY26-Q4,32.223398,11178.7,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY27-Q1,32.20564,13124.95,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY27-Q2,31.597992,16748.48,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY27-Q3,31.024764,18897.84,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-DE01-TH-N30-EUR,FY27-Q4,33.166614,11839.96,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY25-Q1,32.314702,14514.2,Actualized Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY25-Q2,32.671843,19345.55,Actualized Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY25-Q3,34.568395,21916.75,Actualized Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY25-Q4,35.457196,12882.82,PQ Actualized Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY26-Q1,37.271047,15528.61,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY26-Q2,37.018105,18693.05,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY26-Q3,36.882638,21808.3,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY26-Q4,38.390549,14903.05,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY27-Q1,38.907978,16563.5,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY27-Q2,40.172574,18876.67,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY27-Q3,38.95777,23459.95,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-PL04-TH-N90-USD,FY27-Q4,38.874402,14731.37,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY25-Q1,29.207074,15277.52,Actualized Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY25-Q2,29.488078,18246.6,Actualized Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY25-Q3,31.155664,19079.59,Actualized Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY25-Q4,33.352844,14161.0,PQ Actualized Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY26-Q1,33.051355,14849.78,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY26-Q2,32.04716,20166.84,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY26-Q3,33.104215,22488.39,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY26-Q4,33.586341,14046.92,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY27-Q1,33.717205,15507.04,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY27-Q2,33.442409,21137.7,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY27-Q3,35.712776,22232.4,Index Applied on Pre. Quarter Price,Existing
+PKG-1002-GB03-TH-N90-USD,FY27-Q4,35.088859,13893.3,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY25-Q1,194.222074,15466.15,Actualized Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY25-Q2,188.348042,20743.89,Actualized Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY25-Q3,184.708604,23756.9,Actualized Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY25-Q4,176.005737,14961.65,PQ Actualized Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY26-Q1,187.75741,15979.23,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY26-Q2,190.945627,21754.86,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY26-Q3,193.613632,24786.12,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY26-Q4,195.219236,15100.98,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY27-Q1,204.53348,17322.51,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY27-Q2,195.110203,22341.35,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY27-Q3,196.213934,23938.21,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-PL04-TH-N90-PLN,FY27-Q4,199.801384,15745.09,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY25-Q1,1654.249487,11647.97,Actualized Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY25-Q2,1898.054395,15425.17,Actualized Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY25-Q3,2026.191624,16697.15,Actualized Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2051.371806,11214.09,PQ Actualized Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY26-Q1,2209.822248,13306.02,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY26-Q2,2511.824467,16984.22,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY26-Q3,2550.406139,19424.9,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY26-Q4,2803.072096,12324.62,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY27-Q1,2794.910964,12874.95,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY27-Q2,3038.425214,17162.43,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY27-Q3,3227.683565,18304.46,Index Applied on Pre. Quarter Price,Existing
+PKG-1003-TR05-TH-N30-TRY,FY27-Q4,3468.083378,12992.78,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY25-Q1,263.790642,10442.0,Actualized Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY25-Q2,257.989412,13271.82,Actualized Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY25-Q3,255.157228,14264.47,Actualized Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY25-Q4,248.425201,9587.96,PQ Actualized Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY26-Q1,262.028293,10870.14,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY26-Q2,280.850197,13816.03,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY26-Q3,285.024593,13854.93,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY26-Q4,276.310594,9587.77,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY27-Q1,292.096878,10077.76,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY27-Q2,300.856719,13972.47,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY27-Q3,289.429322,14523.85,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-PL04-TH-N30-PLN,FY27-Q4,294.202309,9665.29,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY25-Q1,65.633343,6427.13,Actualized Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY25-Q2,64.431979,8265.48,Actualized Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY25-Q3,62.879637,8487.53,Actualized Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY25-Q4,60.571836,5977.6,PQ Actualized Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY26-Q1,63.333535,6251.09,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY26-Q2,63.780249,8254.83,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY26-Q3,67.06497,8930.6,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY26-Q4,66.819259,5805.42,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY27-Q1,67.091647,6417.46,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY27-Q2,68.038215,9452.75,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY27-Q3,70.323903,9502.14,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-NL02-TH-N90-EUR,FY27-Q4,70.306241,5881.37,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY25-Q1,1203.137529,8532.41,Actualized Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY25-Q2,1178.50137,12092.89,Actualized Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY25-Q3,1162.618326,13370.41,Actualized Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY25-Q4,1119.880403,7903.46,PQ Actualized Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY26-Q1,1145.003279,8816.53,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY26-Q2,1277.054534,12460.15,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY26-Q3,1210.148455,13748.23,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY26-Q4,1223.239844,7982.71,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY27-Q1,1237.853856,10053.69,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY27-Q2,1316.215974,13125.74,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY27-Q3,1295.392149,13763.11,Index Applied on Pre. Quarter Price,Existing
+PKG-1004-MX06-TH-N60-MXN,FY27-Q4,1378.942305,9205.86,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY25-Q1,364.141021,14679.93,Actualized Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY25-Q2,420.308913,20297.13,Actualized Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY25-Q3,454.000031,22139.74,Actualized Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY25-Q4,495.806459,14524.75,PQ Actualized Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY26-Q1,526.702619,14223.88,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY26-Q2,553.313522,19041.38,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY26-Q3,560.36846,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY26-Q4,569.125608,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY27-Q1,599.462383,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY27-Q2,638.237984,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY27-Q3,656.587479,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-TR05-TH-N30-TRY,FY27-Q4,721.203117,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY25-Q1,43.688047,7942.8,Actualized Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY25-Q2,42.972639,10781.56,Actualized Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY25-Q3,42.994113,11396.44,Actualized Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY25-Q4,41.583829,7317.12,PQ Actualized Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY26-Q1,43.3276,8093.73,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY26-Q2,43.406206,9826.04,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY26-Q3,46.332366,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY26-Q4,44.812536,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY27-Q1,46.162327,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY27-Q2,45.583263,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY27-Q3,48.363889,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-PL04-TH-N90-PLN,FY27-Q4,48.277376,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY25-Q1,7.772934,8004.46,Actualized Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY25-Q2,7.751078,9996.86,Actualized Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY25-Q3,7.79568,11116.47,Actualized Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY25-Q4,7.965383,7589.25,PQ Actualized Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY26-Q1,8.325034,7900.24,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY26-Q2,8.242049,10689.42,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY26-Q3,7.972067,11275.81,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY26-Q4,8.183731,7276.46,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY27-Q1,8.418423,7959.61,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY27-Q2,8.200254,10753.72,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY27-Q3,8.394295,12390.33,Index Applied on Pre. Quarter Price,Existing
+PKG-1005-GB03-TH-N90-GBP,FY27-Q4,8.526821,7445.93,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY25-Q1,164.780995,483.81,Actualized Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY25-Q2,168.528458,616.67,Actualized Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY25-Q3,170.779365,644.16,Actualized Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY25-Q4,165.751451,435.0,PQ Actualized Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY26-Q1,175.473292,469.06,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY26-Q2,181.137811,568.63,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY26-Q3,181.043559,709.3,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY26-Q4,181.66554,431.67,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY27-Q1,187.567353,487.57,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY27-Q2,188.254531,630.19,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY27-Q3,176.729707,671.45,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-GB03-TH-N90-GBP,FY27-Q4,188.119859,464.62,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY25-Q1,164.931269,494.54,Actualized Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY25-Q2,167.550725,612.6,Actualized Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY25-Q3,167.196267,667.95,Actualized Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY25-Q4,174.934965,465.39,PQ Actualized Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY26-Q1,172.463671,507.63,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY26-Q2,171.695666,657.87,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY26-Q3,180.155161,697.76,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY26-Q4,172.188652,481.9,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY27-Q1,173.21188,524.11,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY27-Q2,181.236745,649.79,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY27-Q3,174.219694,731.33,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-DE01-TH-N90-EUR,FY27-Q4,184.788138,511.27,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY25-Q1,172.474417,1062.55,Actualized Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY25-Q2,175.914544,1394.25,Actualized Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY25-Q3,176.244576,1407.52,Actualized Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY25-Q4,181.837341,948.03,PQ Actualized Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY26-Q1,186.959059,1040.8,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY26-Q2,186.537071,1364.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY26-Q3,196.571796,1558.17,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY26-Q4,185.22002,1015.26,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY27-Q1,195.278045,1046.91,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY27-Q2,197.920758,1512.26,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY27-Q3,198.319892,1561.75,Index Applied on Pre. Quarter Price,Existing
+PKG-1006-NL02-TH-N60-EUR,FY27-Q4,192.133614,969.83,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY25-Q1,42.048417,25939.34,Actualized Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY25-Q2,41.300015,35627.8,Actualized Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY25-Q3,41.092929,39130.97,Actualized Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY25-Q4,41.692363,25346.48,PQ Actualized Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY26-Q1,41.997658,26380.09,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY26-Q2,44.206855,33720.31,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY26-Q3,42.218287,35989.44,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY26-Q4,41.448054,25963.38,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY27-Q1,43.65284,28776.45,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY27-Q2,42.708994,37717.68,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY27-Q3,41.054023,39106.35,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-MX06-KG-N60-MXN,FY27-Q4,42.652496,27333.1,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY25-Q1,2.10163,41095.22,Actualized Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY25-Q2,2.075496,49394.68,Actualized Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY25-Q3,2.049479,57794.16,Actualized Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY25-Q4,1.983075,36815.21,PQ Actualized Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY26-Q1,2.174633,40232.32,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY26-Q2,2.076966,57433.93,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY26-Q3,2.109997,57441.52,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY26-Q4,2.152705,37100.43,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY27-Q1,2.085715,42630.88,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY27-Q2,2.122597,51861.05,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY27-Q3,2.10064,61427.9,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-NL02-KG-N90-EUR,FY27-Q4,2.086088,37919.43,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY25-Q1,65.816298,36685.51,Actualized Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY25-Q2,75.857982,50656.18,Actualized Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY25-Q3,81.81961,53610.67,Actualized Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY25-Q4,83.431917,33571.74,PQ Actualized Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY26-Q1,94.073769,37044.67,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY26-Q2,96.394031,50420.42,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY26-Q3,96.92542,55524.83,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY26-Q4,109.00851,37521.14,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY27-Q1,111.052744,40970.27,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY27-Q2,113.907959,55546.02,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY27-Q3,117.531725,61453.01,Index Applied on Pre. Quarter Price,Existing
+PKG-1007-TR05-KG-N30-TRY,FY27-Q4,123.549065,36788.14,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY25-Q1,276.94288,233.44,Actualized Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY25-Q2,278.890832,297.41,Actualized Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY25-Q3,280.847955,316.92,Actualized Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY25-Q4,293.97499,203.95,PQ Actualized Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY26-Q1,306.008444,232.69,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY26-Q2,298.456189,323.62,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY26-Q3,296.449464,347.42,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY26-Q4,300.713951,214.88,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY27-Q1,321.451905,254.17,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY27-Q2,318.109364,331.08,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY27-Q3,322.935022,320.49,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-DE01-TH-N60-EUR,FY27-Q4,320.243364,216.68,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY25-Q1,10706.65855,336.31,Actualized Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY25-Q2,12411.183312,457.14,Actualized Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY25-Q3,13464.741657,495.33,Actualized Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY25-Q4,14702.680747,306.25,PQ Actualized Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY26-Q1,14727.688048,342.68,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY26-Q2,15709.054603,447.71,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY26-Q3,16312.011181,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY26-Q4,17410.325709,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY27-Q1,17354.019411,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY27-Q2,18902.828542,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY27-Q3,19071.196192,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1008-TR05-TH-N90-TRY,FY27-Q4,20028.770997,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY25-Q1,6.221077,14010.6,Actualized Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY25-Q2,6.209407,18222.12,Actualized Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY25-Q3,6.19766,19016.1,Actualized Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY25-Q4,6.397645,12067.62,PQ Actualized Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY26-Q1,6.251634,13847.7,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY26-Q2,6.588109,18771.59,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY26-Q3,6.396568,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY26-Q4,6.67842,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY27-Q1,6.658127,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY27-Q2,6.326043,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY27-Q3,6.586011,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-NL02-TH-N30-EUR,FY27-Q4,6.882315,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY25-Q1,6.400728,4209.04,Actualized Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY25-Q2,6.410964,6105.94,Actualized Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY25-Q3,6.421113,6307.39,Actualized Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY25-Q4,6.303669,3926.49,PQ Actualized Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY26-Q1,6.840038,4363.52,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY26-Q2,6.671197,6272.92,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY26-Q3,6.662232,6963.52,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY26-Q4,6.778835,4222.95,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY27-Q1,6.95663,5018.1,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY27-Q2,6.845866,5798.11,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY27-Q3,6.925717,6873.45,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-DE01-TH-N90-EUR,FY27-Q4,7.124643,4345.61,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY25-Q1,27.488626,6711.7,Actualized Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY25-Q2,26.999709,7675.82,Actualized Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY25-Q3,26.976773,9216.51,Actualized Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY25-Q4,26.581525,5765.94,PQ Actualized Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY26-Q1,27.114387,6077.4,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY26-Q2,27.859748,8451.67,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY26-Q3,28.479109,8982.9,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY26-Q4,27.171627,6317.05,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY27-Q1,28.543142,6751.88,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY27-Q2,28.054977,9022.15,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY27-Q3,27.32815,9122.98,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-PL04-TH-N30-PLN,FY27-Q4,27.890981,6453.34,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY25-Q1,218.488453,9001.45,Actualized Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY25-Q2,252.939651,11058.46,Actualized Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY25-Q3,274.050714,12124.2,Actualized Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY25-Q4,294.28725,8138.96,PQ Actualized Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY26-Q1,315.60942,8688.98,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY26-Q2,323.47272,12205.92,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY26-Q3,346.235453,13074.22,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY26-Q4,350.013893,7922.7,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY27-Q1,362.847381,9070.37,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY27-Q2,386.308191,11168.57,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY27-Q3,384.806132,13214.44,Index Applied on Pre. Quarter Price,Existing
+PKG-1009-TR05-TH-N90-TRY,FY27-Q4,408.428599,8566.93,Index Applied on Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY25-Q1,6.189466,27909.99,Actualized Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY25-Q2,6.161417,39383.36,Actualized Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY25-Q3,6.239359,43261.08,Actualized Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY25-Q4,6.393557,26530.62,PQ Actualized Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY26-Q1,6.577819,29688.83,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY26-Q2,6.532394,37552.56,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY26-Q3,6.33349,40526.08,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY26-Q4,6.48261,27940.21,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY27-Q1,6.599039,29787.27,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY27-Q2,6.889579,38684.85,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY27-Q3,6.707486,45788.38,Pre. Quarter Price,Existing
+PKG-1010-PL04-EA-N30-PLN,FY27-Q4,6.517077,28900.76,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY25-Q1,1.445549,26242.54,Actualized Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY25-Q2,1.465995,33068.75,Actualized Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY25-Q3,1.499655,35776.82,Actualized Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY25-Q4,1.512025,23447.82,PQ Actualized Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY26-Q1,1.605846,26177.08,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY26-Q2,1.518058,34832.17,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY26-Q3,1.634637,36755.23,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY26-Q4,1.553625,24198.47,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY27-Q1,1.637831,26635.32,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY27-Q2,1.645176,34193.73,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY27-Q3,1.600382,38482.45,Pre. Quarter Price,Existing
+PKG-1010-GB03-EA-N30-GBP,FY27-Q4,1.680124,24810.54,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY25-Q1,32.935109,12484.63,Actualized Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY25-Q2,32.927508,17168.64,Actualized Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY25-Q3,33.351799,18980.5,Actualized Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY25-Q4,33.668511,11042.11,PQ Actualized Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY26-Q1,34.160724,12489.51,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY26-Q2,34.256738,17686.27,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY26-Q3,34.279471,17052.05,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY26-Q4,35.845522,11309.01,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY27-Q1,36.23702,12694.9,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY27-Q2,36.268037,17823.13,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY27-Q3,36.825496,20012.39,Pre. Quarter Price,Existing
+PKG-1010-MX06-EA-N60-MXN,FY27-Q4,36.209531,13167.66,Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY25-Q1,22.021072,1422009.29,Actualized Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY25-Q2,24.238411,1870695.65,Actualized Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY25-Q3,24.79979,2039093.35,Actualized Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY25-Q4,25.822957,1243310.59,PQ Actualized Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY26-Q1,25.916801,1378379.5,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY26-Q2,28.083395,2005241.09,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY26-Q3,29.305653,1942438.67,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY26-Q4,30.006267,1399540.86,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY27-Q1,31.339763,1475524.07,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY27-Q2,32.741003,1852953.38,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY27-Q3,35.081381,2266458.7,Index Applied on Pre. Quarter Price,Existing
+ING-2001-TR05-KG-N90-TRY,FY27-Q4,35.966313,1406490.84,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY25-Q1,0.566242,546630.01,Actualized Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY25-Q2,0.542325,739984.16,Actualized Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY25-Q3,0.515896,837420.89,Actualized Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY25-Q4,0.509385,540314.57,PQ Actualized Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY26-Q1,0.493182,596022.45,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY26-Q2,0.513835,800953.11,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY26-Q3,0.533483,815609.38,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY26-Q4,0.545799,525699.89,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY27-Q1,0.560903,616748.96,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY27-Q2,0.566945,816874.89,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY27-Q3,0.59525,920287.67,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N60-EUR,FY27-Q4,0.611496,572725.65,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY25-Q1,0.600768,737537.67,Actualized Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY25-Q2,0.567809,914521.68,Actualized Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY25-Q3,0.533019,1069315.65,Actualized Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY25-Q4,0.511091,651562.36,PQ Actualized Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY26-Q1,0.495712,747964.41,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY26-Q2,0.51084,946570.62,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY26-Q3,0.540163,1085622.36,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY26-Q4,0.541934,654926.79,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY27-Q1,0.539935,763568.47,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY27-Q2,0.535931,939966.89,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY27-Q3,0.55501,1071713.42,Index Applied on Pre. Quarter Price,Existing
+ING-2001-NL02-KG-N90-EUR,FY27-Q4,0.534349,671168.38,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY25-Q1,0.67619,910481.4,Actualized Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY25-Q2,0.641325,1135384.96,Actualized Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY25-Q3,0.604134,1160455.97,Actualized Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY25-Q4,0.613386,746979.46,PQ Actualized Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY26-Q1,0.564997,829351.02,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY26-Q2,0.58656,1172593.0,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY26-Q3,0.63065,1217717.97,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY26-Q4,0.6204,774511.81,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY27-Q1,0.636926,858365.36,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY27-Q2,0.632919,1184132.78,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY27-Q3,0.635102,1313312.25,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N60-EUR,FY27-Q4,0.656747,826771.57,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY25-Q1,0.571156,324883.48,Actualized Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY25-Q2,0.540398,399878.62,Actualized Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY25-Q3,0.50783,483194.35,Actualized Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY25-Q4,0.502969,315653.75,PQ Actualized Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY26-Q1,0.499812,336260.24,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY26-Q2,0.514542,459508.94,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY26-Q3,0.489782,501039.46,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY26-Q4,0.522064,326244.56,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY27-Q1,0.538829,350606.48,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY27-Q2,0.506649,441404.77,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY27-Q3,0.543958,511090.26,Index Applied on Pre. Quarter Price,Existing
+ING-2001-DE01-KG-N90-EUR,FY27-Q4,0.537955,334933.54,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY25-Q1,0.538512,1378895.94,Actualized Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY25-Q2,0.518399,1990702.47,Actualized Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY25-Q3,0.499963,2117861.14,Actualized Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY25-Q4,0.491442,1277350.98,PQ Actualized Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY26-Q1,0.495397,1560363.77,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY26-Q2,0.49068,1894386.53,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY26-Q3,0.51573,2257806.39,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY26-Q4,0.524634,1453644.78,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY27-Q1,0.551404,1628152.53,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY27-Q2,0.534595,1942525.32,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY27-Q3,0.58278,2159884.61,Index Applied on Pre. Quarter Price,Existing
+ING-2001-GB03-KG-N90-GBP,FY27-Q4,0.569589,1504587.0,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY25-Q1,0.485252,754899.23,Actualized Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY25-Q2,0.475264,896515.88,Actualized Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY25-Q3,0.472799,1004553.31,Actualized Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY25-Q4,0.48397,669918.86,PQ Actualized Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY26-Q1,0.49418,812127.3,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY26-Q2,0.489807,1016621.5,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY26-Q3,0.512574,1097193.99,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY26-Q4,0.50202,741913.62,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY27-Q1,0.545778,791600.57,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY27-Q2,0.525266,1018996.32,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY27-Q3,0.517624,1139983.17,Index Applied on Pre. Quarter Price,Existing
+ING-2002-GB03-KG-N90-GBP,FY27-Q4,0.541588,748017.31,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY25-Q1,19.814678,318285.0,Actualized Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY25-Q2,22.548799,464678.76,Actualized Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY25-Q3,24.182894,510469.51,Actualized Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY25-Q4,26.90755,316501.58,PQ Actualized Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY26-Q1,29.477174,351058.03,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY26-Q2,29.595128,463506.67,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY26-Q3,31.198532,515345.45,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY26-Q4,33.549536,344578.6,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY27-Q1,35.437168,336879.89,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY27-Q2,37.422583,474511.86,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY27-Q3,39.354278,507886.1,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N60-TRY,FY27-Q4,41.503289,351537.68,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY25-Q1,21.774633,194939.06,Actualized Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY25-Q2,24.838416,269654.08,Actualized Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY25-Q3,26.702099,295364.77,Actualized Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY25-Q4,29.288192,175474.19,PQ Actualized Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY26-Q1,32.585311,193296.38,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY26-Q2,33.34152,261015.55,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY26-Q3,35.301268,270754.88,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY26-Q4,37.438454,188207.76,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY27-Q1,38.460572,203093.81,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY27-Q2,43.337042,266106.82,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY27-Q3,45.635217,306708.12,Index Applied on Pre. Quarter Price,Existing
+ING-2002-TR05-KG-N90-TRY,FY27-Q4,45.661236,196799.5,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY25-Q1,0.615654,303760.27,Actualized Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY25-Q2,0.59505,368382.33,Actualized Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY25-Q3,0.579144,408741.81,Actualized Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY25-Q4,0.580573,268228.82,PQ Actualized Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY26-Q1,0.618662,282451.01,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY26-Q2,0.60645,383065.02,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY26-Q3,0.623885,427718.07,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY26-Q4,0.595892,289218.55,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY27-Q1,0.616042,328161.16,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY27-Q2,0.62246,388249.44,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.642512,426316.19,Index Applied on Pre. Quarter Price,Existing
+ING-2002-NL02-KG-N90-EUR,FY27-Q4,0.61371,295491.35,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY25-Q1,3.287002,65188.81,Actualized Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY25-Q2,2.546178,86296.38,Actualized Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY25-Q3,2.204886,84417.84,Actualized Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY25-Q4,2.124735,56828.88,PQ Actualized Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY26-Q1,2.119458,62084.5,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY26-Q2,2.013471,81443.4,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY26-Q3,1.94948,91049.88,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY26-Q4,2.040929,56627.43,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY27-Q1,2.053882,64814.15,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY27-Q2,2.19009,92793.17,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY27-Q3,2.191772,100073.49,Index Applied on Pre. Quarter Price,Existing
+ING-2003-NL02-KG-N60-EUR,FY27-Q4,2.277207,60431.98,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY25-Q1,3.118286,100208.14,Actualized Price,Existing
+ING-2003-TR05-KG-N60-USD,FY25-Q2,2.531185,144878.51,Actualized Price,Existing
+ING-2003-TR05-KG-N60-USD,FY25-Q3,2.274779,147313.73,Actualized Price,Existing
+ING-2003-TR05-KG-N60-USD,FY25-Q4,2.195269,102477.39,PQ Actualized Price,Existing
+ING-2003-TR05-KG-N60-USD,FY26-Q1,2.245475,109640.74,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY26-Q2,2.157114,140948.32,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY26-Q3,2.09787,159336.69,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY26-Q4,2.07246,95491.31,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY27-Q1,2.264337,118426.07,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY27-Q2,2.299385,141525.15,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY27-Q3,2.239391,155917.67,Index Applied on Pre. Quarter Price,Existing
+ING-2003-TR05-KG-N60-USD,FY27-Q4,2.243187,105930.79,Index Applied on Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY25-Q1,7.020085,42317.53,Actualized Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY25-Q2,6.928148,57459.36,Actualized Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY25-Q3,6.955428,63153.58,Actualized Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY25-Q4,7.230096,40768.64,PQ Actualized Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY26-Q1,6.886595,44610.81,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY26-Q2,7.131309,58397.26,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY26-Q3,7.278725,65600.24,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY26-Q4,6.90132,39446.73,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY27-Q1,7.047387,47991.2,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY27-Q2,6.85255,59089.81,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY27-Q3,6.777046,62370.14,Pre. Quarter Price,Existing
+ING-2004-PL04-KG-N30-PLN,FY27-Q4,6.889579,45597.36,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY25-Q1,1.236594,93943.71,Actualized Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY25-Q2,1.258082,121342.19,Actualized Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY25-Q3,1.291072,132186.29,Actualized Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY25-Q4,1.323778,90588.21,PQ Actualized Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY26-Q1,1.406577,89096.76,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY26-Q2,1.347359,117562.62,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY26-Q3,1.356362,126552.37,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY26-Q4,1.370466,94048.33,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY27-Q1,1.372219,97187.96,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY27-Q2,1.450693,119554.45,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY27-Q3,1.443501,143872.27,Pre. Quarter Price,Existing
+ING-2004-GB03-KG-N90-GBP,FY27-Q4,1.455873,92329.72,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY25-Q1,1.692464,25603.08,Actualized Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY25-Q2,1.712107,31222.26,Actualized Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY25-Q3,1.731979,34827.6,Actualized Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY25-Q4,1.798681,25461.16,PQ Actualized Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY26-Q1,1.795189,27114.45,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY26-Q2,1.875594,32436.1,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY26-Q3,1.892587,38552.46,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY26-Q4,1.963032,25924.91,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY27-Q1,1.934254,26427.57,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY27-Q2,1.870677,34083.79,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY27-Q3,1.915132,36292.45,Pre. Quarter Price,Existing
+ING-2004-NL02-KG-N60-EUR,FY27-Q4,2.019741,23520.22,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY25-Q1,1.639272,33322.5,Actualized Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY25-Q2,1.651425,49375.66,Actualized Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY25-Q3,1.663668,49234.0,Actualized Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY25-Q4,1.672812,30881.53,PQ Actualized Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY26-Q1,1.780668,35033.28,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY26-Q2,1.805886,47476.97,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY26-Q3,1.828091,51626.64,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY26-Q4,1.804491,36138.7,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY27-Q1,1.773683,36115.21,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY27-Q2,1.823286,49883.53,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY27-Q3,1.850772,56759.77,Pre. Quarter Price,Existing
+ING-2004-DE01-KG-N60-EUR,FY27-Q4,1.857782,33119.91,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY25-Q1,29.473195,44028.85,Actualized Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY25-Q2,29.411225,50165.71,Actualized Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY25-Q3,29.734432,60694.43,Actualized Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY25-Q4,29.173374,40228.02,PQ Actualized Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY26-Q1,30.423343,39545.8,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY26-Q2,31.872846,55200.08,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY26-Q3,30.06408,60850.12,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY26-Q4,30.701572,37799.41,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY27-Q1,30.046633,45753.88,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY27-Q2,32.495812,53376.82,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY27-Q3,30.696322,65159.39,Pre. Quarter Price,Existing
+ING-2005-MX06-KG-N90-MXN,FY27-Q4,32.204754,38823.63,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY25-Q1,1.203921,24889.67,Actualized Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY25-Q2,1.226372,34680.05,Actualized Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY25-Q3,1.260102,33375.8,Actualized Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY25-Q4,1.243938,22752.46,PQ Actualized Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY26-Q1,1.322022,24357.31,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY26-Q2,1.306785,35191.8,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY26-Q3,1.383178,38527.84,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY26-Q4,1.345024,25297.85,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY27-Q1,1.387278,27026.21,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY27-Q2,1.401497,34260.69,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY27-Q3,1.470402,36637.72,Pre. Quarter Price,Existing
+ING-2005-GB03-KG-N60-GBP,FY27-Q4,1.45342,23746.0,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY25-Q1,1.436036,22900.37,Actualized Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY25-Q2,1.437056,27813.05,Actualized Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY25-Q3,1.438076,32106.55,Actualized Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY25-Q4,1.404276,20157.41,PQ Actualized Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY26-Q1,1.469246,22381.39,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY26-Q2,1.503087,30349.92,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY26-Q3,1.516754,30321.53,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY26-Q4,1.436186,19578.14,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY27-Q1,1.460996,22222.8,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY27-Q2,1.496859,29732.84,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY27-Q3,1.442667,34804.19,Pre. Quarter Price,Existing
+ING-2005-NL02-KG-N60-EUR,FY27-Q4,1.492433,21921.31,Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY25-Q1,0.13762,492767.93,Actualized Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY25-Q2,0.140136,605314.75,Actualized Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY25-Q3,0.143506,705532.47,Actualized Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY25-Q4,0.142374,466305.32,PQ Actualized Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY26-Q1,0.156446,472112.13,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY26-Q2,0.152947,658995.39,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY26-Q3,0.156318,749481.8,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY26-Q4,0.158878,475324.48,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY27-Q1,0.161742,524737.1,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY27-Q2,0.157312,629424.68,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY27-Q3,0.161255,744991.3,Index Applied on Pre. Quarter Price,Existing
+ING-2006-GB03-KG-N90-GBP,FY27-Q4,0.165329,450930.26,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY25-Q1,0.167619,444510.16,Actualized Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY25-Q2,0.169275,577302.46,Actualized Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY25-Q3,0.170434,636977.12,Actualized Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY25-Q4,0.172878,463576.7,PQ Actualized Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY26-Q1,0.180084,493404.55,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY26-Q2,0.185183,644022.11,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY26-Q3,0.176255,640468.51,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY26-Q4,0.180664,423730.33,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY27-Q1,0.186021,528780.88,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY27-Q2,0.17802,652736.02,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY27-Q3,0.182815,707760.14,Index Applied on Pre. Quarter Price,Existing
+ING-2006-NL02-KG-N90-EUR,FY27-Q4,0.181973,429037.12,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY25-Q1,0.197597,329967.15,Actualized Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY25-Q2,0.198612,479772.35,Actualized Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY25-Q3,0.199033,466924.0,Actualized Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY25-Q4,0.205922,329771.77,PQ Actualized Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY26-Q1,0.203421,342673.82,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY26-Q2,0.212647,492769.9,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY26-Q3,0.215103,540833.9,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY26-Q4,0.200656,332439.88,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY27-Q1,0.213957,392102.67,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY27-Q2,0.20364,501425.37,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY27-Q3,0.214526,554355.76,Index Applied on Pre. Quarter Price,Existing
+ING-2006-DE01-KG-N60-EUR,FY27-Q4,0.211872,338530.22,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY25-Q1,0.805779,621861.14,Actualized Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY25-Q2,0.804795,817467.27,Actualized Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY25-Q3,0.815233,931064.85,Actualized Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY25-Q4,0.855945,583758.38,PQ Actualized Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY26-Q1,0.881315,670512.32,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY26-Q2,0.847291,835287.81,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY26-Q3,0.87364,933198.19,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY26-Q4,0.897582,660898.11,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY27-Q1,0.912198,713197.33,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY27-Q2,0.907559,931572.06,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY27-Q3,0.875276,977344.59,Index Applied on Pre. Quarter Price,Existing
+ING-2006-PL04-KG-N30-PLN,FY27-Q4,0.925724,634062.43,Index Applied on Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY25-Q1,30.950134,1009.65,Actualized Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY25-Q2,31.041115,1367.14,Actualized Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY25-Q3,31.403001,1473.37,Actualized Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY25-Q4,30.954572,1042.24,PQ Actualized Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY26-Q1,31.197687,1038.82,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY26-Q2,31.684027,1525.29,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY26-Q3,32.089803,1489.92,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY26-Q4,32.848571,1018.56,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY27-Q1,31.715215,1061.47,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY27-Q2,31.316676,1515.51,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY27-Q3,30.656652,1686.33,Pre. Quarter Price,Existing
+ING-2007-GB03-KG-N90-GBP,FY27-Q4,30.256197,1046.76,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY25-Q1,1286.35924,1558.15,Actualized Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY25-Q2,1502.413044,1976.72,Actualized Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY25-Q3,1642.286877,1997.36,Actualized Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY25-Q4,1759.699483,1280.43,PQ Actualized Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY26-Q1,1794.436119,1479.92,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY26-Q2,1943.428839,1979.31,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY26-Q3,2035.398771,2152.79,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY26-Q4,2186.477683,1368.35,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY27-Q1,2301.203857,1490.56,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY27-Q2,2368.237155,1989.06,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY27-Q3,2450.755558,2060.29,Pre. Quarter Price,Existing
+ING-2007-TR05-KG-N30-TRY,FY27-Q4,2510.664578,1528.14,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY25-Q1,42.434878,1605.23,Actualized Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY25-Q2,42.847837,1929.9,Actualized Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY25-Q3,43.264814,2103.31,Actualized Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY25-Q4,42.530136,1381.86,PQ Actualized Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY26-Q1,47.093427,1468.14,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY26-Q2,46.240936,1927.08,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY26-Q3,46.607112,2310.89,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY26-Q4,47.498723,1548.77,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY27-Q1,47.578343,1556.89,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY27-Q2,47.308811,2109.04,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY27-Q3,49.899077,2390.9,Pre. Quarter Price,Existing
+ING-2007-NL02-KG-N90-EUR,FY27-Q4,47.223013,1415.75,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY25-Q1,41.697292,8412.13,Actualized Price,Existing
+FF-3001-DE01-L-N60-EUR,FY25-Q2,42.069048,11791.3,Actualized Price,Existing
+FF-3001-DE01-L-N60-EUR,FY25-Q3,42.444118,11956.03,Actualized Price,Existing
+FF-3001-DE01-L-N60-EUR,FY25-Q4,42.872002,8416.32,PQ Actualized Price,Existing
+FF-3001-DE01-L-N60-EUR,FY26-Q1,43.38212,8559.11,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY26-Q2,45.14379,11287.2,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY26-Q3,43.923947,12843.56,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY26-Q4,45.517367,8252.02,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY27-Q1,46.648156,9274.17,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY27-Q2,46.351924,12773.36,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY27-Q3,48.394949,13711.51,Pre. Quarter Price,Existing
+FF-3001-DE01-L-N60-EUR,FY27-Q4,48.219257,8597.04,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY25-Q1,207.812744,3921.83,Actualized Price,Existing
+FF-3001-PL04-L-N90-PLN,FY25-Q2,205.756139,4829.05,Actualized Price,Existing
+FF-3001-PL04-L-N90-PLN,FY25-Q3,207.236052,5386.25,Actualized Price,Existing
+FF-3001-PL04-L-N90-PLN,FY25-Q4,205.670011,3712.47,PQ Actualized Price,Existing
+FF-3001-PL04-L-N90-PLN,FY26-Q1,216.975769,4202.3,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY26-Q2,215.685139,5530.29,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY26-Q3,219.981461,6087.75,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY26-Q4,214.667626,3922.96,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY27-Q1,218.647631,4286.19,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY27-Q2,219.38747,5800.37,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY27-Q3,221.836685,6092.07,Pre. Quarter Price,Existing
+FF-3001-PL04-L-N90-PLN,FY27-Q4,210.517285,3919.07,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY25-Q1,37.632527,8249.34,Actualized Price,Existing
+FF-3001-GB03-L-N60-GBP,FY25-Q2,37.944178,10975.09,Actualized Price,Existing
+FF-3001-GB03-L-N60-GBP,FY25-Q3,38.590996,12678.03,Actualized Price,Existing
+FF-3001-GB03-L-N60-GBP,FY25-Q4,38.158052,7909.56,PQ Actualized Price,Existing
+FF-3001-GB03-L-N60-GBP,FY26-Q1,38.853948,8462.88,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY26-Q2,41.322328,11717.92,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY26-Q3,39.849014,12105.24,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY26-Q4,38.557567,8698.53,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY27-Q1,39.353517,8434.53,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY27-Q2,39.335261,11648.73,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY27-Q3,39.665732,12553.35,Pre. Quarter Price,Existing
+FF-3001-GB03-L-N60-GBP,FY27-Q4,41.558987,8145.84,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY25-Q1,1564.805863,10940.07,Actualized Price,Existing
+FF-3001-TR05-L-N90-TRY,FY25-Q2,1817.400805,14757.35,Actualized Price,Existing
+FF-3001-TR05-L-N90-TRY,FY25-Q3,1975.484241,16544.17,Actualized Price,Existing
+FF-3001-TR05-L-N90-TRY,FY25-Q4,2101.969357,10656.89,PQ Actualized Price,Existing
+FF-3001-TR05-L-N90-TRY,FY26-Q1,2200.39698,11086.4,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY26-Q2,2220.703493,16176.12,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY26-Q3,2331.238951,16065.78,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY26-Q4,2422.853521,11059.17,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY27-Q1,2495.614497,12587.71,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY27-Q2,2658.828343,14716.83,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY27-Q3,2833.82933,16508.4,Pre. Quarter Price,Existing
+FF-3001-TR05-L-N90-TRY,FY27-Q4,2854.154243,10722.2,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY25-Q1,30.619646,5826.33,Actualized Price,Existing
+FF-3002-GB03-L-N60-GBP,FY25-Q2,30.871742,8139.78,Actualized Price,Existing
+FF-3002-GB03-L-N60-GBP,FY25-Q3,31.396496,8874.86,Actualized Price,Existing
+FF-3002-GB03-L-N60-GBP,FY25-Q4,31.596688,5703.87,PQ Actualized Price,Existing
+FF-3002-GB03-L-N60-GBP,FY26-Q1,32.81039,6023.25,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY26-Q2,33.11076,8523.21,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY26-Q3,32.524692,8630.3,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY26-Q4,33.692082,5377.59,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY27-Q1,31.603135,6396.85,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY27-Q2,33.219869,7882.98,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY27-Q3,32.5385,9199.52,Pre. Quarter Price,Existing
+FF-3002-GB03-L-N60-GBP,FY27-Q4,31.889901,6221.06,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY25-Q1,803.774149,2589.24,Actualized Price,Existing
+FF-3002-MX06-L-N60-MXN,FY25-Q2,806.619814,3188.86,Actualized Price,Existing
+FF-3002-MX06-L-N60-MXN,FY25-Q3,820.095406,3652.79,Actualized Price,Existing
+FF-3002-MX06-L-N60-MXN,FY25-Q4,847.322716,2408.93,PQ Actualized Price,Existing
+FF-3002-MX06-L-N60-MXN,FY26-Q1,836.585757,2792.29,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY26-Q2,849.653116,3437.16,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY26-Q3,855.514937,3496.65,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY26-Q4,864.722233,2489.75,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY27-Q1,867.461245,2716.88,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY27-Q2,899.057717,3622.12,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY27-Q3,908.136053,3600.38,Pre. Quarter Price,Existing
+FF-3002-MX06-L-N60-MXN,FY27-Q4,901.238837,2618.38,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY25-Q1,148.196491,5973.44,Actualized Price,Existing
+FF-3002-PL04-L-N60-PLN,FY25-Q2,147.202069,6944.8,Actualized Price,Existing
+FF-3002-PL04-L-N60-PLN,FY25-Q3,148.737949,8621.74,Actualized Price,Existing
+FF-3002-PL04-L-N60-PLN,FY25-Q4,144.936801,5550.04,PQ Actualized Price,Existing
+FF-3002-PL04-L-N60-PLN,FY26-Q1,148.244413,5601.79,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY26-Q2,159.925864,7420.42,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY26-Q3,157.0612,8360.58,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY26-Q4,160.001887,5638.72,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY27-Q1,162.930862,6265.64,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY27-Q2,160.11755,8244.8,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY27-Q3,163.491228,8336.92,Pre. Quarter Price,Existing
+FF-3002-PL04-L-N60-PLN,FY27-Q4,156.90466,5458.86,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY25-Q1,1375.705974,1618.24,Actualized Price,Existing
+FF-3002-TR05-L-N60-TRY,FY25-Q2,1618.027387,2225.75,Actualized Price,Existing
+FF-3002-TR05-L-N60-TRY,FY25-Q3,1781.060678,2549.23,Actualized Price,Existing
+FF-3002-TR05-L-N60-TRY,FY25-Q4,1878.391102,1528.44,PQ Actualized Price,Existing
+FF-3002-TR05-L-N60-TRY,FY26-Q1,2052.263143,1758.56,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY26-Q2,2164.48847,2292.66,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY26-Q3,2181.67362,2372.26,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY26-Q4,2301.139654,1622.1,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY27-Q1,2509.233089,1943.5,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY27-Q2,2535.019506,2499.16,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY27-Q3,2865.201062,2686.29,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N60-TRY,FY27-Q4,2819.581423,1649.72,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY25-Q1,1349.354764,2642.84,Actualized Price,Existing
+FF-3002-TR05-L-N90-TRY,FY25-Q2,1564.639152,3702.27,Actualized Price,Existing
+FF-3002-TR05-L-N90-TRY,FY25-Q3,1697.988882,3585.74,Actualized Price,Existing
+FF-3002-TR05-L-N90-TRY,FY25-Q4,1808.749867,2364.83,PQ Actualized Price,Existing
+FF-3002-TR05-L-N90-TRY,FY26-Q1,1930.467079,2779.58,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY26-Q2,1902.037961,3428.98,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY26-Q3,2019.671218,3690.02,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY26-Q4,2075.804183,2515.78,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY27-Q1,2270.347717,2791.38,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY27-Q2,2337.271294,3724.64,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY27-Q3,2349.580546,4274.23,Pre. Quarter Price,Existing
+FF-3002-TR05-L-N90-TRY,FY27-Q4,2363.958946,2504.55,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY25-Q1,60.286054,20968.94,Actualized Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY25-Q2,60.378754,24946.66,Actualized Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY25-Q3,61.264949,27107.82,Actualized Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY25-Q4,59.895041,19266.35,PQ Actualized Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY26-Q1,64.856438,20258.33,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY26-Q2,63.3362,28605.4,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY26-Q3,66.475107,30286.28,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY26-Q4,65.027395,0.0,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY27-Q1,65.609292,0.0,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY27-Q2,67.11448,0.0,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY27-Q3,68.550376,0.0,Pre. Quarter Price,Existing
+FF-3003-MX06-KG-N60-MXN,FY27-Q4,65.238328,0.0,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY25-Q1,103.418741,16676.59,Actualized Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY25-Q2,120.985187,22810.27,Actualized Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY25-Q3,132.463966,24478.94,Actualized Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY25-Q4,138.511243,16471.44,PQ Actualized Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY26-Q1,154.869395,17045.6,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY26-Q2,154.73517,22592.96,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY26-Q3,170.587012,25373.34,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY26-Q4,166.532333,17292.26,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY27-Q1,175.13811,19615.59,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY27-Q2,189.194529,23391.83,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY27-Q3,193.062185,24539.36,Pre. Quarter Price,Existing
+FF-3003-TR05-KG-N60-TRY,FY27-Q4,210.091981,18159.15,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY25-Q1,11.982039,25150.01,Actualized Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY25-Q2,11.791281,37008.24,Actualized Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY25-Q3,11.803836,35439.27,Actualized Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY25-Q4,12.181895,24622.45,PQ Actualized Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY26-Q1,11.685086,28048.76,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY26-Q2,11.896277,37057.75,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY26-Q3,12.23892,36476.57,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY26-Q4,11.37772,26372.76,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY27-Q1,11.396541,27634.07,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY27-Q2,11.377473,38992.98,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY27-Q3,11.361159,40439.11,Pre. Quarter Price,Existing
+FF-3003-PL04-KG-N60-PLN,FY27-Q4,11.683914,28098.95,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY25-Q1,2.725038,20575.77,Actualized Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY25-Q2,2.712822,26607.86,Actualized Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY25-Q3,2.70066,30558.71,Actualized Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY25-Q4,2.757404,20758.66,PQ Actualized Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY26-Q1,2.731891,23457.09,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY26-Q2,2.729364,29234.92,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY26-Q3,2.656348,32279.47,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY26-Q4,2.61488,21660.83,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY27-Q1,2.670879,24451.61,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY27-Q2,2.660897,29705.43,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY27-Q3,2.697718,34639.4,Pre. Quarter Price,Existing
+FF-3003-NL02-KG-N30-EUR,FY27-Q4,2.729666,20000.02,Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY25-Q1,471.815675,773.78,Actualized Price,Existing
+FP-4001-MX06-TH-N60-USD,FY25-Q2,475.063805,1142.51,Actualized Price,Existing
+FP-4001-MX06-TH-N60-USD,FY25-Q3,500.568638,1204.08,Actualized Price,Existing
+FP-4001-MX06-TH-N60-USD,FY25-Q4,510.197117,813.89,PQ Actualized Price,Existing
+FP-4001-MX06-TH-N60-USD,FY26-Q1,528.710272,797.27,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY26-Q2,513.241464,1083.22,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY26-Q3,564.848251,1245.3,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY26-Q4,525.870055,804.39,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY27-Q1,556.205063,828.97,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY27-Q2,558.847655,1069.26,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY27-Q3,531.957934,1268.76,Index Applied on Pre. Quarter Price,Existing
+FP-4001-MX06-TH-N60-USD,FY27-Q4,548.096647,795.85,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY25-Q1,15676.905218,485.41,Actualized Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY25-Q2,17726.170483,656.88,Actualized Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY25-Q3,19821.458872,713.93,Actualized Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY25-Q4,21790.986386,468.46,PQ Actualized Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY26-Q1,22868.573251,495.3,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY26-Q2,25273.682045,666.12,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY26-Q3,26220.998775,712.43,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY26-Q4,28408.828973,433.13,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY27-Q1,29052.877732,495.09,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY27-Q2,29943.684949,637.54,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY27-Q3,33125.718151,735.45,Index Applied on Pre. Quarter Price,Existing
+FP-4001-TR05-TH-N60-TRY,FY27-Q4,34666.939011,455.02,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY25-Q1,425.335941,1284.11,Actualized Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY25-Q2,409.524445,1687.14,Actualized Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY25-Q3,416.640114,1980.34,Actualized Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY25-Q4,421.453971,1185.0,PQ Actualized Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY26-Q1,455.374494,1277.2,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY26-Q2,445.054907,1693.83,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY26-Q3,457.555734,1777.23,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY26-Q4,468.97747,1335.77,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY27-Q1,447.957044,1384.21,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY27-Q2,448.042186,1861.04,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY27-Q3,472.80438,1927.32,Index Applied on Pre. Quarter Price,Existing
+FP-4001-NL02-TH-N60-EUR,FY27-Q4,458.795424,1291.33,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY25-Q1,285.186988,907.7,Actualized Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY25-Q2,280.185769,1258.83,Actualized Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY25-Q3,273.649118,1282.92,Actualized Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY25-Q4,275.107371,840.67,PQ Actualized Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY26-Q1,280.10094,897.79,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY26-Q2,285.70482,1325.77,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY26-Q3,293.007736,1308.84,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY26-Q4,292.442157,875.32,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY27-Q1,292.669284,943.28,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY27-Q2,305.050336,1278.3,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY27-Q3,308.535926,1366.46,Index Applied on Pre. Quarter Price,Existing
+FP-4002-DE01-TH-N90-EUR,FY27-Q4,296.278345,902.25,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY25-Q1,1493.275855,1093.14,Actualized Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY25-Q2,1439.315807,1413.5,Actualized Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY25-Q3,1402.928839,1516.94,Actualized Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY25-Q4,1388.5718,962.35,PQ Actualized Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY26-Q1,1409.47669,1029.91,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY26-Q2,1382.614027,1508.31,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY26-Q3,1489.037675,1493.06,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY26-Q4,1399.884981,986.48,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY27-Q1,1417.577701,1119.33,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY27-Q2,1451.028886,1444.33,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY27-Q3,1498.892823,1637.69,Index Applied on Pre. Quarter Price,Existing
+FP-4002-PL04-TH-N60-PLN,FY27-Q4,1416.756,1089.86,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY25-Q1,7517.510371,356.28,Actualized Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY25-Q2,7316.56482,467.09,Actualized Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY25-Q3,7171.874281,490.54,Actualized Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY25-Q4,7242.377271,339.61,PQ Actualized Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY26-Q1,7431.051559,362.45,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY26-Q2,7299.90125,498.46,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY26-Q3,7628.271325,530.18,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY26-Q4,7363.213982,360.1,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY27-Q1,7531.7806,372.74,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY27-Q2,7592.312841,499.75,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY27-Q3,7429.848743,528.57,Index Applied on Pre. Quarter Price,Existing
+FP-4002-MX06-TH-N60-MXN,FY27-Q4,8003.71092,337.01,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY25-Q1,278.914728,1044.57,Actualized Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY25-Q2,274.433528,1290.44,Actualized Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY25-Q3,270.76565,1362.44,Actualized Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY25-Q4,266.491887,898.75,PQ Actualized Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY26-Q1,282.026017,1010.4,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY26-Q2,285.127735,1392.03,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY26-Q3,289.608822,1418.75,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY26-Q4,281.368563,0.0,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY27-Q1,289.177862,0.0,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY27-Q2,290.268866,0.0,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY27-Q3,287.292407,0.0,Index Applied on Pre. Quarter Price,Existing
+FP-4002-GB03-TH-N60-GBP,FY27-Q4,294.172881,0.0,Index Applied on Pre. Quarter Price,Existing
+PKG-5009-NL02-TH-N30-EUR,FY25-Q1,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY25-Q2,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY25-Q3,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY25-Q4,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY26-Q1,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY26-Q2,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY26-Q3,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY26-Q4,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY27-Q1,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY27-Q2,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY27-Q3,0,0,Missing Price,
+PKG-5009-NL02-TH-N30-EUR,FY27-Q4,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY25-Q1,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY25-Q2,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY25-Q3,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY25-Q4,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY26-Q1,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY26-Q2,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY26-Q3,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY26-Q4,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY27-Q1,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY27-Q2,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY27-Q3,0,0,Missing Price,
+PKG-5005-TR05-TH-N30-TRY,FY27-Q4,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY25-Q1,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY25-Q2,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY25-Q3,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY25-Q4,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY26-Q1,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY26-Q2,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY26-Q3,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY26-Q4,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY27-Q1,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY27-Q2,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY27-Q3,0,0,Missing Price,
+PKG-5005-PL04-TH-N90-PLN,FY27-Q4,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY25-Q1,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY25-Q2,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY25-Q3,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY25-Q4,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY26-Q1,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY26-Q2,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY26-Q3,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY26-Q4,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,
+PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,

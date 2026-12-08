@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Material Cost Bridge</title>
+<meta name="claude:search" content="An interactive material cost bridge tool that splits the change in material cost into volume, price, NMCI (net material cost impact), embedded currency and direct currency effects. Users compare forecast cycles, year on year or quarter on quarter, filter by entity and material, and read a waterfall chart and drill-down table. Styled like a Swiss timetable in black, white and signal red. Also called a price-volume-FX variance bridge or PVM waterfall.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: graphics-desk finance tool, exact and calm
+   IDEA: a Swiss timetable — the bridge is read left to right like stops on a line
+   PICTURE: a large waterfall from base cost to current cost
+   COLOUR and TYPE: white, black, signal red for adverse, grey for favourable; Archivo wide
+   LAYOUT: strict left edge, thick top rule, controls strip, chart, table, method, data */
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e0e0e);--ink:light-dark(#111,#f2f2f2);--mut:light-dark(#6b6b6b,#9a9a9a);--line:light-dark(#d9d9d9,#2c2c2c);--red:#e4002b;--fav:light-dark(#8a8a8a,#7d7d7d);--soft:light-dark(#f4f4f4,#1a1a1a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Archivo,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(24px,3.5vw,52px) max(5vw,16px)}.wrap{max-width:1240px;margin:0 auto}
+h1,h2{font-stretch:112%;font-weight:800;line-height:1.05;text-wrap:balance;margin:0}
+h2{font-size:clamp(24px,3vw,32px);margin-bottom:14px}
+.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+button,select,input,textarea{font:inherit;font-size:16px;color:inherit}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.fig{position:relative;min-height:360px}.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{border-top:10px solid var(--ink)}
+.top{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:end}
+.kick{font-weight:700;margin:0 0 10px}.kick b{color:var(--red)}
+#title{font-size:clamp(28px,4vw,46px);max-width:24ch}
+.ctl{display:flex;flex-wrap:wrap;gap:12px 18px;margin-top:26px;padding-top:16px;border-top:2px solid var(--ink);align-items:end}
+.ctl label{display:grid;gap:4px;font-size:13px;font-weight:700}
+select{min-height:44px;padding:0 34px 0 12px;border:1.5px solid var(--ink);border-radius:0;background:var(--bg);appearance:none;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 17px) 19px,calc(100% - 12px) 19px;background-size:5px 5px;background-repeat:no-repeat}
+.seg{display:flex;border:1.5px solid var(--ink)}.seg button{min-height:41px;padding:0 14px;border:0;background:none;cursor:pointer;font-weight:700}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin-top:26px;border-top:1px solid var(--line)}
+.kpi{padding:14px 16px 4px 0}.kpi span{font-size:13px;font-weight:700;color:var(--mut)}.kpi div{font-size:clamp(22px,2.6vw,34px);font-weight:800;font-stretch:112%}
+.kpi small{display:block;font-size:13px;color:var(--mut)}
+@media(max-width:700px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.top{grid-template-columns:1fr}}
+</style>
+<header class="band"><div class="wrap">
+ <div class="top"><div>
+  <p class="kick">Material cost bridge · <b id="cmpLabel">Year on year</b></p>
+  <h1 id="title">Material cost bridge</h1></div>
+  <p class="mut" id="dsLabel" style="margin:0;font-size:13px">Sample data</p>
+ </div>
+ <div class="ctl">
+  <label>Comparison<div class="seg" id="cmp" role="group">
+   <button data-v="coc">Cycle on cycle</button><button data-v="yoy">Year on year</button><button data-v="qoq">Quarter on quarter</button></div></label>
+  <label for="cur">Current cycle<select id="cur"></select></label>
+  <label for="base" id="baseWrap">Base cycle<select id="base"></select></label>
+  <label for="per">Period<select id="per"></select></label>
+  <label for="ent">Entity<select id="ent"></select></label>
+  <label for="mat">Material<select id="mat"></select></label>
+ </div>
+ <div class="kpis" id="kpis"></div>
+</div></header>
+
+<style>
+.wfhead{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:baseline}
+.legend{display:flex;gap:16px;font-size:13px;color:var(--mut)}.legend i{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-1px}
+#recon{font-size:13px;margin-top:8px}
+</style>
+<section class="band" style="padding-top:0"><div class="wrap">
+ <div class="wfhead"><h2 id="wfTitle" style="margin:0">Base to current</h2>
+  <div class="legend"><span><i style="background:var(--ink)"></i>Total</span><span><i style="background:var(--red)"></i>Cost up (adverse)</span><span><i style="background:var(--fav)"></i>Cost down (favourable)</span></div></div>
+ <div class="fig" id="wfBox"><svg id="wf" role="img" aria-label="Waterfall of material cost impacts"></svg></div>
+ <p id="recon" class="mut"></p>
+</div></section>
+
+<style>
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right}
+th{font-size:13px;border-bottom:2px solid var(--ink);vertical-align:bottom}
+th:first-child,td:first-child{text-align:left}
+tr.tot td{font-weight:800;border-top:2px solid var(--ink);border-bottom:0}
+td.up{color:var(--red)}
+.tblbar{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:end;margin-bottom:10px}
+.btn{min-height:44px;padding:0 16px;border:1.5px solid var(--ink);background:var(--bg);font-weight:700;cursor:pointer}
+.btn.pri{background:var(--ink);color:var(--bg)}
+</style>
+<section class="band" style="background:var(--soft)"><div class="wrap">
+ <div class="tblbar"><h2 style="margin:0">Drill-down</h2>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+   <label for="grp" style="display:grid;gap:4px;font-size:13px;font-weight:700">Group by<select id="grp"><option value="material">Material</option><option value="entity">Entity</option><option value="both">Entity × material</option></select></label>
+   <button class="btn" id="copyB">Copy table as CSV</button></div></div>
+ <div class="scroll"><table id="tbl"></table></div>
+ <p class="mut" style="font-size:13px;margin:10px 0 0">All values in reporting currency (AUD). Lines that exist on only one side (new or discontinued) go entirely to Volume.</p>
+</div></section>
+
+<style>
+.meth{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:22px 40px}
+.meth h3{font-size:17px;margin:0 0 4px;font-stretch:112%}.meth p{margin:0 0 6px}
+.f{font-family:ui-monospace,Menlo,monospace;font-size:14px;background:var(--soft);padding:8px 10px;display:block;overflow-x:auto;white-space:nowrap}
+.legendv{font-size:14px;margin-top:22px;border-top:1px solid var(--line);padding-top:14px}
+</style>
+<section class="band"><div class="wrap">
+ <h2>Method: sequential decomposition that always reconciles</h2>
+ <p class="mut" style="max-width:70ch;margin:0 0 22px">Each entity × material line is aggregated over the selected months: total volume, volume-weighted price, and cost-weighted index, FX and linkage. The line is then bridged in a fixed order: volume, then price in transaction currency at base FX, then translation. Embedded currency and NMCI are carved out of the price step using the commodity index. The impacts add up exactly to the change.</p>
+ <div class="meth">
+  <div><h3>Volume</h3><p>Change in quantity at base price and base translation rate.</p><code class="f">(V₁ − V₀) × P₀ × F₀</code></div>
+  <div><h3>Embedded currency</h3><p>Move in the index-currency rate (TC per USD) on the commodity-linked share of base price.</p><code class="f">V₁ × P₀ × L₀ × (E₁/E₀ − 1) × F₀</code></div>
+  <div><h3>NMCI: net material cost impact</h3><p>Move in the commodity index in its own currency (USD) on the linked share, after the FX move.</p><code class="f">V₁ × P₀ × L₀ × (E₁/E₀) × (I₁/I₀ − 1) × F₀</code></div>
+  <div><h3>Price</h3><p>The rest of the price change: negotiated, non-indexed or conversion cost movement.</p><code class="f">V₁ × (P₁ − P₀) × F₀ − Embedded − NMCI</code></div>
+  <div><h3>Direct currency</h3><p>Translation of current transaction-currency cost into reporting currency.</p><code class="f">V₁ × P₁ × (F₁ − F₀)</code></div>
+  <div><h3>Check</h3><p>Base + all five impacts = current, for every line.</p><code class="f">V₀P₀F₀ + Σ impacts = V₁P₁F₁</code></div>
+ </div>
+ <p class="legendv mut">V volume · P price in transaction currency (TC) · F reporting currency per TC · I commodity index (USD) · E TC per USD · L share of price linked to the index. 0 = base, 1 = current. Base is the prior cycle for cycle on cycle, the same period a year earlier for year on year, and the previous quarter for quarter on quarter.</p>
+</div></section>
+
+<style>
+.data{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+@media(max-width:800px){.data{grid-template-columns:1fr}}
+textarea{width:100%;min-height:170px;border:1.5px solid var(--ink);border-radius:0;padding:10px;background:var(--bg);font-family:ui-monospace,Menlo,monospace;font-size:13px}
+#msg{font-size:14px;min-height:1.5em}
+</style>
+<section class="band" style="background:var(--soft)"><div class="wrap">
+ <h2>Use your own data</h2>
+ <div class="data">
+  <div><p style="margin-top:0">One row per cycle × month × entity × material. Paste CSV or pick a file. Columns:</p>
+   <code class="f" id="cols"></code>
+   <p class="mut" style="font-size:14px">period as YYYY-MM · link as a fraction (0.6) · fx_index = transaction currency per USD · fx_reporting = reporting currency per transaction currency.</p>
+   <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" id="copyT">Copy template</button><button class="btn" id="reset">Reset to sample</button></div></div>
+  <div><label for="csv" style="font-weight:700;font-size:13px">CSV</label><textarea id="csv" spellcheck="false" placeholder="cycle,period,entity,material,currency,volume,price,index,link,fx_index,fx_reporting"></textarea>
+   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;align-items:center"><button class="btn pri" id="load">Load CSV</button><input type="file" id="file" accept=".csv,text/csv"></div>
+   <p id="msg" class="mut"></p></div>
+ </div>
+</div></section>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const COLS=['cycle','period','entity','material','currency','volume','price','index','link','fx_index','fx_reporting'];
+$('#cols').textContent=COLS.join(',');
+
+function rng(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function sample(){
+  const ENT=[['Australia','AUD'],['India','INR'],['United Kingdom','GBP']];
+  const MAT=[['Aluminium can stock',.70,2400,1.30],['PET resin',.60,1150,1.35],['Corrugated board',.40,620,1.6],['Tinplate steel',.55,900,1.4]];
+  const U0={AUD:1.52,INR:84,GBP:.78},DR={AUD:.002,INR:.003,GBP:-.001};
+  const VOL0={'Australia':[900,600,1400,500],'India':[1500,1800,2600,700],'United Kingdom':[700,500,1100,400]};
+  const MS=[];for(const y of [2025,2026])for(let m=1;m<=12;m++)MS.push(y+'-'+String(m).padStart(2,'0'));
+  const r=rng(7),n=()=>r()-.5;
+  const idx={},u={},vol={};
+  MAT.forEach(([k,,i0])=>{let v=i0;idx[k]=MS.map((m,j)=>v=j?v*(1+.006+n()*.07):v)});
+  Object.keys(U0).forEach(c=>{let v=U0[c];u[c]=MS.map((m,j)=>v=j?v*(1+DR[c]+n()*.03):v)});
+  ENT.forEach(([e])=>MAT.forEach(([k],i)=>{vol[e+k]=MS.map((m,j)=>VOL0[e][i]*(1+.08*Math.sin(j/12*6.283))*(m<'2026'?1:1.04)*(1+n()*.14))}));
+  const CYC=[['Nov-26 Fcst','2026-11',11],['Oct-26 Fcst','2026-10',22],['Sep-26 Fcst','2026-09',33]];
+  const out=[];
+  for(const [cy,cut,seed] of CYC){const q=rng(seed),p=()=>q()-.5;
+    MS.forEach((m,j)=>{const f=m>=cut;const h=f?1+(j-MS.indexOf(cut)):0;
+      const mi={},mu={};MAT.forEach(([k])=>mi[k]=f?1+p()*.05*h:1);Object.keys(U0).forEach(c=>mu[c]=f?1+p()*.02*h:1);
+      ENT.forEach(([e,c])=>MAT.forEach(([k,L,i0,mk])=>{
+        const I=idx[k][j]*mi[k],E=u[c][j]*mu[c],Ea=u.AUD[j]*mu.AUD,E0=U0[c];
+        const nego=m<'2026'?1:1.03;
+        const P=i0*E0*mk*((1-L)*nego+L*(I*E)/(i0*E0));
+        out.push({cycle:cy,period:m,entity:e,material:k,currency:c,volume:vol[e+k][j]*(f?1+p()*.06*h:1),price:P,index:I,link:L,fx_index:E,fx_reporting:Ea/E});
+      }));
+    });
+  }
+  return out;
+}
+
+let DATA=sample(),SAMPLE=true,S=null;
+const st={cmp:'yoy',cur:'',base:'',per:'',ent:'All',mat:'All',grp:'material'};
+try{Object.assign(st,JSON.parse(localStorage.getItem('cbridge')||'{}'))}catch(e){}
+const save=()=>{try{localStorage.setItem('cbridge',JSON.stringify(st))}catch(e){}};
+
+const qOf=m=>Math.ceil(+m.slice(5,7)/3);
+function monthsOf(sel){if(!sel)return[];if(sel[0]==='Y'){const y=sel.slice(1);return Array.from({length:12},(_,i)=>y+'-'+String(i+1).padStart(2,'0'))}
+  const [y,q]=sel.slice(1).split('-').map(Number);return [1,2,3].map(i=>y+'-'+String((q-1)*3+i).padStart(2,'0'))}
+function baseSel(sel,cmp){if(cmp==='coc')return sel;if(cmp==='yoy')return sel[0]==='Y'?'Y'+(+sel.slice(1)-1):'Q'+(+sel.slice(1,5)-1)+sel.slice(5);
+  const [y,q]=sel.slice(1).split('-').map(Number);return q===1?'Q'+(y-1)+'-4':'Q'+y+'-'+(q-1)}
+const selName=s=>s[0]==='Y'?'CY'+s.slice(1):'Q'+s.slice(6)+' '+s.slice(1,5);
+
+function opts(el,list,val){el.innerHTML=list.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('');
+  if(list.some(x=>x[0]===val))el.value=val;return el.value}
+
+function setup(){
+  const cyc=[...new Set(DATA.map(r=>r.cycle))];
+  st.cur=opts($('#cur'),cyc.map(c=>[c,c]),st.cur);
+  st.base=opts($('#base'),cyc.filter(c=>c!==st.cur).map(c=>[c,c]),st.base);
+  const have=new Set(DATA.map(r=>r.period));const yrs=[...new Set([...have].map(m=>m.slice(0,4)))].sort();
+  let sels=[];yrs.forEach(y=>{sels.push('Y'+y);[1,2,3,4].forEach(q=>sels.push('Q'+y+'-'+q))});
+  sels=sels.filter(s=>monthsOf(s).some(m=>have.has(m)));
+  if(st.cmp==='qoq')sels=sels.filter(s=>s[0]==='Q');
+  if(st.cmp!=='coc')sels=sels.filter(s=>monthsOf(baseSel(s,st.cmp)).some(m=>have.has(m)));
+  if(!sels.includes(st.per))st.per=sels.filter(s=>s[0]===(st.cmp==='qoq'?'Q':'Y')).pop()||sels[sels.length-1]||'';
+  opts($('#per'),sels.map(s=>[s,selName(s)]),st.per);
+  st.ent=opts($('#ent'),[['All','All entities'],...[...new Set(DATA.map(r=>r.entity))].map(e=>[e,e])],st.ent);
+  st.mat=opts($('#mat'),[['All','All materials'],...[...new Set(DATA.map(r=>r.material))].map(e=>[e,e])],st.mat);
+  $('#grp').value=st.grp;
+  $('#baseWrap').style.display=st.cmp==='coc'?'':'none';
+  document.querySelectorAll('#cmp button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===st.cmp));
+  $('#cmpLabel').textContent={coc:'Cycle on cycle',yoy:'Year on year',qoq:'Quarter on quarter'}[st.cmp];
+  $('#dsLabel').textContent=SAMPLE?'Sample data — made up for illustration':'Your data · '+DATA.length.toLocaleString()+' rows';
+}
+
+function agg(rows){const g={};for(const r of rows){const k=r.entity+'|'+r.material;
+  const a=g[k]||(g[k]={entity:r.entity,material:r.material,v:0,tc:0,rc:0,iw:0,ew:0,lw:0});
+  const c=r.volume*r.price;a.v+=r.volume;a.tc+=c;a.rc+=c*r.fx_reporting;a.iw+=c*r.index;a.ew+=c*r.fx_index;a.lw+=c*r.link}return g}
+function bridge(b,c){const z={vol:0,price:0,nmci:0,emb:0,fx:0};
+  if(!b||!b.v||!b.tc){z.vol=c?c.rc:0;return z}if(!c||!c.v||!c.tc){z.vol=-b.rc;return z}
+  const V0=b.v,P0=b.tc/b.v,F0=b.rc/b.tc,I0=b.iw/b.tc,E0=b.ew/b.tc,L0=b.lw/b.tc,V1=c.v,P1=c.tc/c.v,F1=c.rc/c.tc,I1=c.iw/c.tc,E1=c.ew/c.tc;
+  z.vol=(V1-V0)*P0*F0;
+  if(I0>0&&E0>0){z.emb=V1*P0*L0*(E1/E0-1)*F0;z.nmci=V1*P0*L0*(E1/E0)*(I1/I0-1)*F0}
+  z.price=V1*(P1-P0)*F0-z.emb-z.nmci;z.fx=V1*P1*(F1-F0);return z}
+
+const K=[['vol','Volume','Vol'],['price','Price','Price'],['nmci','NMCI','NMCI'],['emb','Embedded FX','Emb FX'],['fx','Direct FX','Dir FX']];
+function fmt(v,sign){const a=Math.abs(v),s=v<0?'−':(sign&&v>0?'+':'');
+  return s+'A$'+(a>=1e9?(a/1e9).toFixed(2)+'bn':a>=1e6?(a/1e6).toFixed(2)+'m':a>=1e3?(a/1e3).toFixed(0)+'k':a.toFixed(0))}
+
+function run(){
+  const fil=r=>(st.ent==='All'||r.entity===st.ent)&&(st.mat==='All'||r.material===st.mat);
+  const cm=new Set(monthsOf(st.per)),bsel=baseSel(st.per,st.cmp),bm=new Set(monthsOf(bsel));
+  const bc=st.cmp==='coc'?st.base:st.cur;
+  const C=agg(DATA.filter(r=>r.cycle===st.cur&&cm.has(r.period)&&fil(r)));
+  const B=agg(DATA.filter(r=>r.cycle===bc&&bm.has(r.period)&&fil(r)));
+  const lines=[...new Set([...Object.keys(B),...Object.keys(C)])].map(k=>{const b=B[k],c=C[k],z=bridge(b,c);
+    const [entity,material]=k.split('|');return{entity,material,base:b?b.rc:0,cur:c?c.rc:0,...z}});
+  const tot=lines.reduce((t,l)=>{for(const f of ['base','cur','vol','price','nmci','emb','fx'])t[f]+=l[f];return t},{base:0,cur:0,vol:0,price:0,nmci:0,emb:0,fx:0});
+  const baseName=st.cmp==='coc'?`${st.base} · ${selName(st.per)}`:`${st.cur} · ${selName(bsel)}`;
+  S={lines,tot,baseName,curName:`${st.cur} · ${selName(st.per)}`,
+     steps:[{k:'Base',s:'Base',v:tot.base,t:1},...K.map(([f,n,s])=>({k:n,s,v:tot[f]})),{k:'Current',s:'Curr',v:tot.cur,t:1}]};
+  render();save();
+}
+
+function render(){
+  const {tot}=S,d=tot.cur-tot.base,pc=tot.base?d/tot.base*100:0;
+  const drv=K.map(([f,n])=>[n,tot[f]]).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1]))[0];
+  const dn={Volume:'volume',Price:'non-indexed price',NMCI:'commodity prices (NMCI)','Embedded FX':'embedded currency','Direct FX':'translation (direct FX)'}[drv[0]];
+  $('#title').textContent=lines0()?'No data for this selection':`Material cost ${d>=0?'rises':'falls'} ${fmt(Math.abs(d))} (${d>=0?'+':'−'}${Math.abs(pc).toFixed(1)}%), led by ${dn}`;
+  $('#kpis').innerHTML=[['Base',fmt(tot.base),S.baseName],['Current',fmt(tot.cur),S.curName],['Change',fmt(d,1),(d>=0?'+':'−')+Math.abs(pc).toFixed(1)+'%'],['Biggest driver',fmt(drv[1],1),drv[0]]]
+    .map(([a,b,c])=>`<div class="kpi"><span>${a}</span><div class="num">${b}</div><small>${esc(c)}</small></div>`).join('');
+  $('#wfTitle').textContent=`${S.baseName} → ${S.curName}`;
+  const gap=tot.base+K.reduce((s,[f])=>s+tot[f],0)-tot.cur;
+  $('#recon').textContent=`Reconciles: base + impacts − current = ${Math.abs(gap)<.5?'0':fmt(gap)}. Vertical axis is cropped so the impacts are visible.`;
+  table();drawW();
+}
+const lines0=()=>!S.lines.length;
+
+function table(){
+  const g={};for(const l of S.lines){const k=st.grp==='material'?l.material:st.grp==='entity'?l.entity:l.entity+' · '+l.material;
+    const a=g[k]||(g[k]={k,base:0,cur:0,vol:0,price:0,nmci:0,emb:0,fx:0});for(const f of ['base','cur','vol','price','nmci','emb','fx'])a[f]+=l[f]}
+  const rows=Object.values(g).sort((a,b)=>b.cur-a.cur);
+  const cell=(v,imp)=>`<td class="num${imp&&v>0?' up':''}">${fmt(v,imp)}</td>`;
+  const hdr=['Line','Base',...K.map(x=>x[1]),'Current','Change %'];
+  const tr=(r,c)=>`<tr${c?' class="tot"':''}><td>${esc(r.k)}</td>${cell(r.base)}${K.map(([f])=>cell(r[f],1)).join('')}${cell(r.cur)}<td class="num">${r.base?((r.cur/r.base-1)*100).toFixed(1)+'%':'new'}</td></tr>`;
+  $('#tbl').innerHTML=`<thead><tr>${hdr.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>tr(r)).join('')}${tr({k:'Total',...S.tot},1)}</tbody>`;
+  S.rows=rows;
+}
+
+function drawW(){const s=$('#wf');const W=s.clientWidth,H=s.clientHeight;if(!W||!S)return;
+  if(lines0()){s.innerHTML='';return}
+  const sm=W<520,L=sm?6:84,R=8,T=26,B=40,cw=W-L-R,ph=H-T-B;
+  let run=0;const bars=S.steps.map(d=>{if(d.t){run=d.v;return{...d,a:null,b:d.v}}const a=run;run+=d.v;return{...d,a,b:run}});
+  const lv=bars.flatMap(b=>b.t?[b.b]:[b.a,b.b]);const mn=Math.min(...lv),mx=Math.max(...lv),sp=(mx-mn)||Math.abs(mx)*.1||1;
+  const lo=Math.max(0,mn-sp*.7),hi=mx+sp*.3,y=v=>T+(hi-v)/(hi-lo)*ph;
+  const n=bars.length,slot=cw/n,bw=Math.min(slot*.62,90);let o='';
+  if(!sm){for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,yy=y(v);o+=`<line x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}" stroke="var(--line)"/><text x="${L-8}" y="${yy+4}" text-anchor="end" font-size="12" fill="var(--mut)">${fmt(v)}</text>`}}
+  bars.forEach((b,i)=>{const x=L+slot*i+(slot-bw)/2;const a=b.t?lo:b.a,top=Math.max(a,b.b),bot=Math.min(a,b.b);
+    const col=b.t?'var(--ink)':b.v>0?'var(--red)':'var(--fav)';const h=Math.max(1.5,y(bot)-y(top));
+    o+=`<rect x="${x}" y="${y(top)}" width="${bw}" height="${h}" fill="${col}"/>`;
+    if(i<n-1){const nx=L+slot*(i+1)+(slot-bw)/2;o+=`<line x1="${x+bw}" x2="${nx}" y1="${y(b.b)}" y2="${y(b.b)}" stroke="var(--mut)" stroke-dasharray="3 3"/>`}
+    o+=`<text x="${x+bw/2}" y="${y(top)-7}" text-anchor="middle" font-size="${sm?11:13}" font-weight="700" fill="var(--ink)">${b.t?fmt(b.v):fmt(b.v,1)}</text>`;
+    o+=`<text x="${x+bw/2}" y="${H-B+20}" text-anchor="middle" font-size="${sm?11:13}" fill="var(--mut)">${sm?b.s:b.k}</text>`});
+  s.innerHTML=o}
+const ro=new ResizeObserver(drawW);ro.observe($('#wf'));
+
+function parse(txt){const ls=txt.trim().split(/\r?\n/).filter(Boolean);if(ls.length<2)throw Error('Need a header row and at least one data row.');
+  const h=ls[0].split(',').map(x=>x.trim().toLowerCase());const miss=COLS.filter(c=>!h.includes(c));if(miss.length)throw Error('Missing columns: '+miss.join(', '));
+  const num=['volume','price','index','link','fx_index','fx_reporting'];
+  return ls.slice(1).map((l,i)=>{const v=l.split(',');const r={};h.forEach((c,j)=>r[c]=(v[j]||'').trim());
+    num.forEach(c=>{r[c]=parseFloat(r[c]);if(!isFinite(r[c]))throw Error(`Row ${i+2}: ${c} is not a number.`)});
+    if(!/^\d{4}-\d{2}$/.test(r.period))throw Error(`Row ${i+2}: period must be YYYY-MM.`);return r})}
+function loadTxt(t){try{const d=parse(t);DATA=d;SAMPLE=false;$('#msg').textContent=`Loaded ${d.length.toLocaleString()} rows.`;setup();run()}catch(e){$('#msg').textContent=e.message}}
+
+document.querySelectorAll('#cmp button').forEach(b=>b.onclick=()=>{st.cmp=b.dataset.v;setup();run()});
+['cur','base','per','ent','mat'].forEach(id=>$('#'+id).onchange=e=>{st[id]=e.target.value;setup();run()});
+$('#grp').onchange=e=>{st.grp=e.target.value;table();save()};
+$('#load').onclick=()=>loadTxt($('#csv').value);
+$('#file').onchange=e=>{const f=e.target.files[0];if(f)f.text().then(t=>{$('#csv').value=t.slice(0,20000);loadTxt(t)})};
+$('#reset').onclick=()=>{DATA=sample();SAMPLE=true;$('#msg').textContent='Sample data restored.';setup();run()};
+const copy=(t,btn,lab)=>navigator.clipboard.writeText(t).then(()=>{btn.textContent='Copied';setTimeout(()=>btn.textContent=lab,1500)},()=>{btn.textContent='Copy blocked';setTimeout(()=>btn.textContent=lab,1500)});
+$('#copyT').onclick=e=>copy(COLS.join(',')+'\n'+DATA.slice(0,4).map(r=>COLS.map(c=>typeof r[c]==='number'?+r[c].toFixed(4):r[c]).join(',')).join('\n'),e.target,'Copy template');
+$('#copyB').onclick=e=>copy(['Line,Base,Volume,Price,NMCI,Embedded FX,Direct FX,Current',...[...S.rows,{k:'Total',...S.tot}].map(r=>[`"${r.k}"`,...['base','vol','price','nmci','emb','fx','cur'].map(f=>r[f].toFixed(0))].join(','))].join('\n'),e.target,'Copy table as CSV');
+
+setup();run();
+}
+</script>
+</body>
+</html>
