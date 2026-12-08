@@ -24,6 +24,8 @@ Each thing is shown in one place only. A step bar at the top of every screen lea
 | **4 Lock & close** | FP&A | Open → Locked → Closed (Locked can be unlocked); history |
 | **Audit log** | Everyone | Who changed what, from and to, when and why |
 
+Home, Reports and Lock & close run on the Data screen's tables (and saved buyer overrides) once a cycle there has forecast volume and exchange rates; until then they show the demo. Settings not on the Data screen yet (GLI %, price limits, deviation bands, embedded exposure, cost model index) still come from Calculation inputs, so NMCI and embedded currency are 0 for keys they don't cover.
+
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
 in the audit log. Starting a new cycle is not in the app for now.
 
