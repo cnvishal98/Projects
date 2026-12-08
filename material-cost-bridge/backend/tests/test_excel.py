@@ -27,7 +27,7 @@ def sheets(resp):
 
 def test_table_round_trip_through_excel_changes_nothing(client):
     cyc = client.get("/api/workspace").json()["cycles"]
-    open_cycle = next(c["cycle"] for c in cyc if c["state"] == "buyer_input")
+    open_cycle = next(c["cycle"] for c in cyc if c["state"] == "open")
     r = client.get(f"/api/download/table/commodity_buyer_input?cycle={open_cycle}")
     assert sheets(r) == ["commodity_buyer_input"]
     p = client.post("/api/tables/commodity_buyer_input/preview", files={"file": ("buyer.xlsx", r.content)},
@@ -66,7 +66,7 @@ def test_download_everything_loads_back_as_the_same_workspace(client):
     ("/api/download/results?cycle=Oct-26", "Forecast"),
     ("/api/download/bridge?mode=coc&current=Oct-26&base=Aug-26", "Summary"),
     ("/api/download/bridge?mode=yoy&current=Oct-26", "Summary"),
-    ("/api/download/flags/Oct-26", "Price approvals"),
+    ("/api/download/flags/Oct-26", "Price validation"),
     ("/api/download/audit", "Audit log"),
 ])
 def test_every_report_downloads_as_excel(client, url, first):

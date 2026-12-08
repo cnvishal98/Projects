@@ -1,5 +1,5 @@
 """Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
-planner edits, approvals of flagged prices, and an audit log.
+planner edits, and an audit log.
 
 Storage sits behind `Store`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
 the rules here. MemoryStore keeps everything in memory (tests, and the browser demo).
@@ -26,25 +26,20 @@ from engine import pipeline
 
 # ---------- cycle workflow ----------
 
-STATES = ["setup", "loading", "calculated", "buyer_input", "validation", "locked", "closed"]
-STATE_LABEL = {"setup": "Setup", "loading": "Loading", "calculated": "Calculated", "buyer_input": "Buyer input",
-               "validation": "Validation", "locked": "Locked", "closed": "Closed"}
+STATES = ["open", "locked", "closed"]
+STATE_LABEL = {"open": "Open", "locked": "Locked", "closed": "Closed"}
+# Stores written before the workflow was simplified hold the old seven stages; they read as these.
+OLD_STATES = {"setup": "open", "loading": "open", "calculated": "open", "buyer_input": "open", "validation": "open"}
 # action: (from state, to state, roles, label)
 ACTIONS = {
-    "start_loading": ("setup", "loading", {"fpa"}, "Start loading data"),
-    "calculate": ("loading", "calculated", {"fpa", "data"}, "Run the calculation"),
-    "back_to_loading": ("calculated", "loading", {"fpa"}, "Back to loading"),
-    "open_input": ("calculated", "buyer_input", {"fpa"}, "Open buyer input"),
-    "start_validation": ("buyer_input", "validation", {"fpa"}, "Close input and start validation"),
-    "reopen_input": ("validation", "buyer_input", {"fpa"}, "Reopen buyer input"),
-    "lock": ("validation", "locked", {"fpa"}, "Lock the cycle"),
-    "unlock": ("locked", "validation", {"fpa"}, "Unlock"),
+    "lock": ("open", "locked", {"fpa"}, "Lock the cycle"),
+    "unlock": ("locked", "open", {"fpa"}, "Unlock"),
     "close": ("locked", "closed", {"fpa"}, "Close and freeze"),
 }
-RUN_STATES = {"calculated", "buyer_input", "validation", "locked", "closed"}   # cycles the model calculates
+RUN_STATES = {"open", "locked", "closed"}   # calculated once a cycle has its data (see _ready)
 
 ROLES = {"admin": "Model owner", "data": "Data integration", "analyst": "Commodity analyst", "buyer": "Buyer",
-         "approver": "Approver", "fpa": "FP&A", "viewer": "Viewer"}
+         "fpa": "FP&A", "viewer": "Viewer"}
 
 # ---------- tables ----------
 # kind: master (all year), transaction (loaded each cycle), planner (typed in during buyer input), parameter
@@ -72,13 +67,11 @@ TABLES: dict[str, dict] = {
     "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),
     "index_overrides": T(label="Index overrides", kind="planner", owners={"analyst"}, nk=["cycle", "model", "quarter", "item"]),
     "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),
-    "approvals": T(label="Price approvals", kind="approval", owners={"approver"}, nk=["cycle", "key", "quarter"]),
     "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),
 }
 COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 # when each kind of cycle-scoped table may change, by the cycle's state
-OPEN_FOR = {"transaction": {"setup", "loading", "calculated"}, "planner": {"buyer_input"}, "approval": {"validation"},
-            "parameter": {"setup", "loading", "calculated", "buyer_input", "validation"}}
+OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
 REQUIRED_FOR_RUN = ["forecast_volume", "fx", "commodity_prices", "conversion_cost", "price_index", "embedded_exposure",
                     "commodity_buyer_input"]
@@ -86,7 +79,7 @@ CARRY_FORWARD = ["commodity_buyer_input", "conversion_cost", "price_index", "emb
                  "gli_overrides"]
 
 NUMERIC = set(pipeline.NUMERIC)
-BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic", "approved",
+BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",
            "applicable", "gli_excluded"}
 Q_RX = re.compile(r"^(?:FY)?\d{2,4}-?Q[1-4]$", re.I)
 M_RX = re.compile(r"^\d{4}-\d{2}$")
@@ -234,14 +227,19 @@ class Workspace:
         self.tables = self._read()
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
-            st = seed_state or {c: ("buyer_input" if c == cyc[-1] else "closed") for c in cyc}
+            st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}
             store.write_doc("cycle_state", {c: {"state": s, "history": [{"time": now(), "user": "system", "to": s}]}
                                             for c, s in st.items()})
 
     # ----- helpers -----
     @property
     def cycle_state(self) -> dict:
-        return self.store.read_doc("cycle_state", {})
+        cs = self.store.read_doc("cycle_state", {})
+        for c in cs.values():                         # stages saved before the workflow was simplified
+            c["state"] = OLD_STATES.get(c["state"], c["state"])
+            for h in c.get("history", []):
+                h["to"] = OLD_STATES.get(h.get("to"), h.get("to"))
+        return cs
 
     def state_of(self, cycle: str) -> str:
         s = self.cycle_state.get(cycle)
@@ -293,8 +291,9 @@ class Workspace:
 
     def _run(self, extra: str | None = None) -> service.Dataset:
         cs = self.cycle_state
-        run = [c for c in self.tables["cycles"]["cycle"] if cs.get(c, {}).get("state") in RUN_STATES or c == extra]
-        t = {n: df for n, df in self.tables.items() if n in COLUMNS}
+        run = [c for c in self.tables["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+               or c == extra]
+        t = {n: df for n, df in self.tables.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
         t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
         files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
         rows = service.run_model(service.read_model_inputs(files))
@@ -317,7 +316,7 @@ class Workspace:
         out = []
         for _, r in cyc.iterrows():
             c = r["cycle"]
-            s = cs.get(c, {"state": "setup", "history": []})
+            s = cs.get(c, {"state": "open", "history": []})
             out.append({
                 "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],
                 "settings": {k: r[k] for k in cyc.columns if k != "cycle"},
@@ -530,12 +529,24 @@ class Workspace:
                     changes={c: {"old": old[c], "new": None} for c in df.columns if c not in nk}, reason=reason.strip())
         return {"ok": True}
 
-    # ----- validation flags and approvals -----
+    # ----- price validation (Anaplan 04.02): outliers, read-only -----
+    def _ready(self, cycle: str) -> bool:
+        """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""
+        cyc = self.tables["cycles"]
+        so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")
+        if so.any():
+            return True
+        return not self._missing(cycle)
+
+    def _missing(self, cycle: str) -> list[str]:
+        """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price
+        index) is not needed."""
+        return [n for n in REQUIRED_FOR_RUN if len(self.tables[n]) and not (self.tables[n]["cycle"] == cycle).any()]
+
     def flags(self, cycle: str) -> dict:
         ds = self.dataset()
         r = ds.rows[ds.rows["cycle"] == cycle]
-        reviews = {(x["key"], x["quarter"]): x for x in self.store.read_doc("reviews", {}).get(cycle, [])}
-        f = r[(r["coc_outlier"]) | (r["nmci_outlier"]) | (r["approved"] & ~r["actualised"])]
+        f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]
         lim = self.tables["validation_limits"]
         settings = self.tables["cycles"].set_index("cycle")
         on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
@@ -546,8 +557,6 @@ class Workspace:
             L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)
                     & (lim["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v)) == tbl)]
             l0 = L.iloc[0] if len(L) else None
-            rv = reviews.get((x["key"], x["quarter"]))
-            status = "approved" if x["approved"] else (rv["status"] if rv else "open")
             out.append({
                 "key": x["key"], "quarter": x["quarter"], "material": x["material"], "category": x["category"],
                 "country": x["country"], "supplier": x["supplier"], "price_source": x["price_source"],
@@ -556,37 +565,9 @@ class Workspace:
                 "coc_outlier": bool(x["coc_outlier"]), "nmci_outlier": bool(x["nmci_outlier"]),
                 "coc_limit": [float(l0["coc_min"]), float(l0["coc_max"])] if l0 is not None else None,
                 "nmci_limit": [float(l0["nmci_min"]), float(l0["nmci_max"])] if l0 is not None else None,
-                "currency": x["org_currency"], "status": status,
-                "comment": rv.get("comment") if rv else None, "by": rv.get("user") if rv else None,
-                "time": rv.get("time") if rv else None,
+                "currency": x["org_currency"],
             })
         return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}
-
-    @_action
-    def decide(self, cycle: str, key: str, quarter: str, decision: str, comment: str, user: str, role: str) -> dict:
-        self._check_role(role, TABLES["approvals"]["owners"])
-        self._check_open("approvals", {cycle})
-        if decision not in ("approve", "send_back", "reopen"):
-            raise service.DataError("Decision must be approve, send_back or reopen.")
-        if decision == "send_back" and not comment.strip():
-            raise service.DataError("Say what the buyer should fix.")
-        ap = self.tables["approvals"]
-        hit = (ap["cycle"] == cycle) & (ap["key"] == key) & (ap["quarter"] == quarter)
-        new = ap[~hit]
-        if decision == "approve":
-            new = pd.concat([new, pd.DataFrame([{"cycle": cycle, "key": key, "quarter": quarter, "approved": "True"}])],
-                            ignore_index=True)
-        self._save("approvals", new)
-        rv = self.store.read_doc("reviews", {})
-        lst = [x for x in rv.get(cycle, []) if (x["key"], x["quarter"]) != (key, quarter)]
-        if decision != "reopen":
-            lst.append({"key": key, "quarter": quarter, "status": "approved" if decision == "approve" else "sent_back",
-                        "comment": comment.strip() or None, "user": user, "time": now()})
-        rv[cycle] = lst
-        self.store.write_doc("reviews", rv)
-        self._audit(user, role, decision, table="approvals", cycle=cycle, row={"key": key, "quarter": quarter},
-                    reason=comment.strip() or None)
-        return {"ok": True}
 
     # ----- cycle actions -----
     @_action
@@ -598,20 +579,9 @@ class Workspace:
         if st != frm:
             raise service.DataError(f"'{label}' needs the cycle to be {STATE_LABEL[frm]}; {cycle} is {STATE_LABEL[st]}.")
         self._check_role(role, roles)
-        if action == "calculate":
-            empty = [TABLES[n]["label"] for n in REQUIRED_FOR_RUN if not (self.tables[n]["cycle"] == cycle).any()]
-            if empty:
-                raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
-            self._run(extra=cycle)                    # raises DataError if the model can't run
-        if action == "start_validation":
-            sent_back = [x for x in self.store.read_doc("reviews", {}).get(cycle, []) if x["status"] == "sent_back"]
-            if sent_back:
-                note = note or f"{len(sent_back)} line(s) were sent back earlier"
-        if action == "lock":
-            fl = [f for f in self.flags(cycle)["flags"] if f["status"] != "approved"]
-            if fl:
-                raise service.DataError(f"{len(fl)} flagged price(s) are not approved yet. Approve them, or send them "
-                                        f"back and reopen buyer input.")
+        if action in ("lock", "close") and not self._ready(cycle):
+            empty = [TABLES[n]["label"] for n in self._missing(cycle)]
+            raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
         if action == "close":
             ds = self.dataset()
             frozen = self.store.read_doc("frozen", {})
@@ -649,7 +619,7 @@ class Workspace:
             if len(part):
                 self._save(n, pd.concat([df, part], ignore_index=True))
                 copied[n] = int(len(part))
-        self._set_state(cycle, "setup", user, f"copied settings from {src}")
+        self._set_state(cycle, "open", user, f"copied settings from {src}")
         self._audit(user, role, "new_cycle", cycle=cycle, detail=f"Started from {src}; carried forward "
                     + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
         return {"ok": True, "copied": copied}

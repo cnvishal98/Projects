@@ -325,7 +325,7 @@ def main():
     put("cpe_prices.csv", cpe, ["cycle", "key", "quarter", "cpe_price_oc"])
     put("overrides.csv", ovr, ["cycle", "key", "quarter", "override_price_oc"])
     put("embedded_exposure.csv", emb, ["cycle", "embedded_key", "currency", "quarter", "exposure_pct"])
-    put("approvals.csv", appr, ["cycle", "key", "quarter", "approved"])
+    # (approvals are not part of the model; `appr` is still drawn so the random sequence, and the data, stay the same)
 
     # ---------- the first cycle's snapshot (05.10 price / 05.11 volume / 05.03 source / GLI type) ----------
     snap = []

@@ -12,7 +12,7 @@ import { usePlan } from "../lib/planCtx";
 import type { Meta } from "../lib/types";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
-const KINDS: Kind[] = ["master", "transaction", "planner", "approval", "parameter"];
+const KINDS: Kind[] = ["master", "transaction", "planner", "parameter"];
 
 export default function DataPage() {
   const { actor, info, rev, refresh, toast } = usePlan();

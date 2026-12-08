@@ -38,7 +38,6 @@ INPUTS: dict[str, list[str]] = {
     "forecast_volume": ["cycle", "key", "quarter", "forecast_volume"],
     "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],
     "overrides": ["cycle", "key", "quarter", "override_price_oc"],
-    "approvals": ["cycle", "key", "quarter", "approved"],
     "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],
     # index (14.xx)
     "models": ["model", "country", "currency", "feedstock", "conversion_cost", "feedstock_forex", "conversion_forex", "price_index"],
@@ -56,6 +55,7 @@ INPUTS: dict[str, list[str]] = {
     "deviation_bands": ["category", "min_dev", "max_dev"],
 }
 OPTIONAL: dict[str, list[str]] = {
+    "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals
     "index_overrides": ["cycle", "model", "quarter", "item", "value"],
     "gli_overrides": ["cycle", "country", "material_code", "classification"],
 }
@@ -150,7 +150,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     quarters = sorted(set(act_all["quarter"]) | set(t["forecast_volume"]["quarter"]) | set(t["snapshot_first_cycle"]["quarter"]),
                       key=quarter_index)
     fx_all = _num(t["fx"].copy(), ["avg_eur", "end_eur", "avg_usd", "end_usd"])
-    approvals = t["approvals"].copy()
+    approvals = t.get("approvals", pd.DataFrame(columns=OPTIONAL["approvals"])).copy()
     approvals["approved"] = _bool(approvals["approved"])
     limits = t["validation_limits"].copy()
     limits["table"] = limits["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v))

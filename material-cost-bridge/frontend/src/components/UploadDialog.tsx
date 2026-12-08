@@ -14,7 +14,7 @@ const COLUMNS = [
   ["models · model_feedstocks · model_conversion · commodities", "Cost model recipe: applicability switches, feedstock weightage and lag, conversion components"],
   ["commodity_prices · commodity_buyer_input · conversion_cost · price_index", "Monthly market prices, buyer QoQ % for non-market feedstocks, conversion-cost QoQ %, supplier price indices (the index is calculated)"],
   ["embedded_exposure", "06.02 embedded currency exposure % (the factors are calculated)"],
-  ["approvals · validation_limits · deviation_bands", "Price deviation approvals; 03.11 / 03.12 limits with the 02.10 / 02.11 applicability flag; 03.10 deviation band (category 'All')"],
+  ["validation_limits · deviation_bands", "03.11 / 03.12 limits with the 02.10 / 02.11 applicability flag; 03.10 deviation band (category 'All')"],
   ["snapshot_first_cycle", "Price, volume, source and GLI type of the cycle before the first one"],
   ["index_overrides · gli_overrides (optional)", "Manual index or QoQ overrides; manual Top / Tail classification"],
 ];

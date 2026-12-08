@@ -9,15 +9,15 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 
 | Screen | Who | What |
 |---|---|---|
-| **Cycles** | FP&A | Stages Setup → Loading → Calculated → Buyer input → Validation → Locked → Closed; start a new cycle (copies settings and planning input); data checklist; history |
+| **Cycles** | FP&A | Open → Locked → Closed (Locked can be unlocked); start a new cycle (copies settings and planning input); data checklist; history |
 | **Data** | Model owner, data integration, analysts | Every input table; load a CSV, see the checks and every added / changed / removed row before accepting; copy or download |
 | **Buyer input** | Buyers, analysts | Quarter-on-quarter % for commodities without a market price, override prices, index overrides; reason required |
-| **Approvals** | Approvers | Prices outside the cycle-on-cycle % or NMCI limits: approve or send back with a note; lock is refused while any is unapproved |
+| **Price validation** | Everyone (read-only) | Prices outside the cycle-on-cycle % or NMCI limits. With the cycle's switch on they are left out of the bridge, as in Anaplan; fix the price or the limits to bring one back |
 | **Bridge** | Everyone | COC / YOY / QOQ bridge, NMCI breakdown, drill-down |
 | **Audit log** | Everyone | Who changed what, from and to, when and why |
 
-What can change follows the stage: transaction data while Setup / Loading / Calculated, planner input while Buyer input,
-approvals while Validation, nothing once Locked; master data any time. Closing a cycle freezes its numbers. Every
+What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (FP&A can
+unlock); master data any time. Closing a cycle freezes its numbers. Every
 accepted change recalculates the model; a change that breaks the calculation is refused and not stored.
 
 There is **no sign-in yet**: pick who you are acting as at the top right (the role is trusted as given). There is
@@ -100,7 +100,7 @@ Changes made in the demo are lost on reload. To host Pyodide yourself, build wit
 ```
 backend/engine/forecast.py  Forecast Engine (04.02)            backend/engine/pipeline.py  inputs -> cycles -> validation
 backend/engine/impacts.py   impact modules (07.01-07.03)       backend/app/   FastAPI, dataset handling, workspace, rpc
-frontend/src/pages/         Cycles, Data, BuyerInput, Approvals, Bridge, Audit
+frontend/src/pages/         Cycles, Data, BuyerInput, PriceChecks, Bridge, Audit
 frontend/src/components/    waterfall, quarter chart, movers, drill-down grid, key drawer, upload, planning UI
 frontend/src/lib/           types, aggregation, formatting, data source and planning client (HTTP or in-browser)
 frontend/src/worker/        in-browser engine (Pyodide) for the demo build

@@ -1,9 +1,9 @@
 /** Planning workspace client: the same operations over HTTP (FastAPI) or, in the static demo, in the browser
  *  (the Python engine and workspace running in Pyodide, see src/worker/engine.worker.ts). */
 
-export type Role = "admin" | "data" | "analyst" | "buyer" | "approver" | "fpa" | "viewer";
-export type State = "setup" | "loading" | "calculated" | "buyer_input" | "validation" | "locked" | "closed";
-export type Kind = "master" | "transaction" | "planner" | "approval" | "parameter";
+export type Role = "admin" | "data" | "analyst" | "buyer" | "fpa" | "viewer";
+export type State = "open" | "locked" | "closed";
+export type Kind = "master" | "transaction" | "planner" | "parameter";
 
 export interface Actor { user: string; role: Role }
 
@@ -40,7 +40,6 @@ export interface Flag {
   key: string; quarter: string; material: string; category: string; country: string; supplier: string; price_source: string;
   forecast_price: number; prev_price_oc: number; coc_movement: number; nmci: number; coc_outlier: boolean; nmci_outlier: boolean;
   coc_limit: [number, number] | null; nmci_limit: [number, number] | null; currency: string;
-  status: "open" | "approved" | "sent_back"; comment: string | null; by: string | null; time: string | null;
 }
 export interface Flags { cycle: string; state: State; validation_on: boolean; flags: Flag[] }
 export interface AuditRec {
@@ -60,7 +59,6 @@ export interface PlanApi {
   upsert(name: string, rows: Row[], reason: string, a: Actor): Promise<{ changed: number }>;
   remove(name: string, row: Row, reason: string, a: Actor): Promise<unknown>;
   flags(cycle: string): Promise<Flags>;
-  decide(cycle: string, key: string, quarter: string, decision: "approve" | "send_back" | "reopen", comment: string, a: Actor): Promise<unknown>;
   act(cycle: string, action: string, a: Actor, note?: string): Promise<unknown>;
   newCycle(body: { cycle: string; cycle_month: string; actualised_quarters: number; copy_from: string }, a: Actor): Promise<{ copied: Record<string, number> }>;
   audit(): Promise<AuditRec[]>;
@@ -93,8 +91,6 @@ export const httpPlan: PlanApi = {
   upsert: (name, rows, reason, a) => fetch(`/api/tables/${name}/row`, { method: "PUT", headers: h(a), body: JSON.stringify({ rows, reason }) }).then((r) => json(r)),
   remove: (name, row, reason, a) => fetch(`/api/tables/${name}/delete`, { method: "POST", headers: h(a), body: JSON.stringify({ row, reason }) }).then((r) => json(r)),
   flags: (cycle) => fetch(`/api/cycles/${cycle}/flags`).then((r) => json(r)),
-  decide: (cycle, key, quarter, decision, comment, a) =>
-    fetch(`/api/cycles/${cycle}/decide`, { method: "POST", headers: h(a), body: JSON.stringify({ key, quarter, decision, comment }) }).then((r) => json(r)),
   act: (cycle, action, a, note) => fetch(`/api/cycles/${cycle}/action`, { method: "POST", headers: h(a), body: JSON.stringify({ action, note }) }).then((r) => json(r)),
   newCycle: (body, a) => fetch("/api/cycles", { method: "POST", headers: h(a), body: JSON.stringify(body) }).then((r) => json(r)),
   audit: () => fetch("/api/audit").then((r) => json(r)),
@@ -140,7 +136,6 @@ export function browserPlan(call: Call, ready: () => boolean, snapshot: () => Pr
       if (!f) throw new Error(`Unknown cycle '${cycle}'.`);
       return f;
     }),
-    decide: (cycle, key, quarter, decision, comment, a) => call("decide", { cycle, key, quarter, decision, comment, ...who(a) }),
     act: (cycle, action, a, note) => call("act", { cycle, action, note, ...who(a) }),
     newCycle: (body, a) => call("new_cycle", { ...body, ...who(a) }) as Promise<{ copied: Record<string, number> }>,
     audit: () => read(() => call("audit") as Promise<AuditRec[]>, async () => (await snapshot()).audit),
@@ -148,25 +143,18 @@ export function browserPlan(call: Call, ready: () => boolean, snapshot: () => Pr
 }
 
 export const ROLE_LABEL: Record<Role, string> = {
-  admin: "Model owner", data: "Data integration", analyst: "Commodity analyst", buyer: "Buyer", approver: "Approver",
+  admin: "Model owner", data: "Data integration", analyst: "Commodity analyst", buyer: "Buyer",
   fpa: "FP&A", viewer: "Viewer",
 };
 export const KIND_LABEL: Record<Kind, string> = {
-  master: "Master data", transaction: "Transaction and market data", planner: "Planner input", approval: "Approvals",
+  master: "Master data", transaction: "Transaction and market data", planner: "Planner input",
   parameter: "Cycle settings",
 };
-export const STATE_ORDER: State[] = ["setup", "loading", "calculated", "buyer_input", "validation", "locked", "closed"];
-export const STATE_LABEL: Record<State, string> = {
-  setup: "Setup", loading: "Loading", calculated: "Calculated", buyer_input: "Buyer input", validation: "Validation",
-  locked: "Locked", closed: "Closed",
-};
+export const STATE_ORDER: State[] = ["open", "locked", "closed"];
+export const STATE_LABEL: Record<State, string> = { open: "Open", locked: "Locked", closed: "Closed" };
 export const STATE_HELP: Record<State, string> = {
-  setup: "Cycle settings can change. No data loaded yet.",
-  loading: "Data teams load forecast volume, FX, contract and commodity prices.",
-  calculated: "First forecast is ready to review. Loads still allowed.",
-  buyer_input: "Buyers and analysts edit quarter-on-quarter %, override prices and index overrides.",
-  validation: "Approvers clear prices outside the limits, or send them back.",
-  locked: "No more edits. FP&A reviews the bridge.",
+  open: "Data loads, buyer input and overrides are all allowed. The forecast recalculates on every change.",
+  locked: "No more edits. FP&A reviews the bridge. Unlock to make a correction.",
   closed: "Numbers frozen. This cycle is the base for the next cycle on cycle.",
 };
 export const canDo = (owners: Role[], role: Role) => role === "admin" || owners.includes(role);

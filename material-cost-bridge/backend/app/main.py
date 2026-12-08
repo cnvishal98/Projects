@@ -219,12 +219,6 @@ def flags(cycle: str):
     return guard(ws().flags, cycle)
 
 
-@app.post("/api/cycles/{cycle}/decide")
-def decide(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
-    return guard(ws().decide, cycle, body.get("key", ""), body.get("quarter", ""), body.get("decision", ""),
-                 body.get("comment", ""), x_user, x_role)
-
-
 @app.post("/api/cycles/{cycle}/action")
 def act(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
     return guard(ws().act, cycle, body.get("action", ""), x_user, x_role, body.get("note", ""))
@@ -251,7 +245,7 @@ Fmt = Literal["xlsx", "csv"]
 RESULT_COLS = ["cycle", "key", "material", "category", "site", "country", "supplier", "payment_term", "uom",
                "org_currency", "quarter", "actualised", "price_source", "price_oc", "forecast_price", "forecast_volume",
                "actual_price", "actual_volume", "actual_spend", "coc_movement", "qoq_movement", "final_net_index",
-               "embedded_factor", "approved", "coc_outlier", "nmci_outlier"]
+               "embedded_factor", "coc_outlier", "nmci_outlier"]
 
 
 def _safe(s: str) -> str:
@@ -341,7 +335,8 @@ def download_flags(cycle: str, format: Fmt = "xlsx"):
     for c in ("coc_limit", "nmci_limit"):
         if c in df:
             df[c] = df[c].map(lambda v: "" if v is None else f"{v[0]} to {v[1]}")
-    return _send({"Price approvals": df}, f"price-approvals-{cycle}", format, _stamp(f"Price approvals for {cycle}"))
+    return _send({"Price validation": df}, f"price-validation-{cycle}", format,
+                 _stamp(f"Prices outside the validation limits for {cycle} (left out of the bridge)"))
 
 
 @app.get("/api/download/audit")

@@ -344,8 +344,6 @@ def call(op: str, args_json: str) -> str:
             out = w.delete_row(a["name"], a["row"], a.get("reason", ""), user, role)
         elif op == "flags":
             out = w.flags(a["cycle"])
-        elif op == "decide":
-            out = w.decide(a["cycle"], a["key"], a["quarter"], a["decision"], a.get("comment", ""), user, role)
         elif op == "act":
             out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))
         elif op == "new_cycle":
@@ -679,7 +677,7 @@ def template_zip() -> bytes:
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
 `,i=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
-planner edits, approvals of flagged prices, and an audit log.
+planner edits, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
 the rules here. MemoryStore keeps everything in memory (tests, and the browser demo).
@@ -706,25 +704,20 @@ from engine import pipeline
 
 # ---------- cycle workflow ----------
 
-STATES = ["setup", "loading", "calculated", "buyer_input", "validation", "locked", "closed"]
-STATE_LABEL = {"setup": "Setup", "loading": "Loading", "calculated": "Calculated", "buyer_input": "Buyer input",
-               "validation": "Validation", "locked": "Locked", "closed": "Closed"}
+STATES = ["open", "locked", "closed"]
+STATE_LABEL = {"open": "Open", "locked": "Locked", "closed": "Closed"}
+# Stores written before the workflow was simplified hold the old seven stages; they read as these.
+OLD_STATES = {"setup": "open", "loading": "open", "calculated": "open", "buyer_input": "open", "validation": "open"}
 # action: (from state, to state, roles, label)
 ACTIONS = {
-    "start_loading": ("setup", "loading", {"fpa"}, "Start loading data"),
-    "calculate": ("loading", "calculated", {"fpa", "data"}, "Run the calculation"),
-    "back_to_loading": ("calculated", "loading", {"fpa"}, "Back to loading"),
-    "open_input": ("calculated", "buyer_input", {"fpa"}, "Open buyer input"),
-    "start_validation": ("buyer_input", "validation", {"fpa"}, "Close input and start validation"),
-    "reopen_input": ("validation", "buyer_input", {"fpa"}, "Reopen buyer input"),
-    "lock": ("validation", "locked", {"fpa"}, "Lock the cycle"),
-    "unlock": ("locked", "validation", {"fpa"}, "Unlock"),
+    "lock": ("open", "locked", {"fpa"}, "Lock the cycle"),
+    "unlock": ("locked", "open", {"fpa"}, "Unlock"),
     "close": ("locked", "closed", {"fpa"}, "Close and freeze"),
 }
-RUN_STATES = {"calculated", "buyer_input", "validation", "locked", "closed"}   # cycles the model calculates
+RUN_STATES = {"open", "locked", "closed"}   # calculated once a cycle has its data (see _ready)
 
 ROLES = {"admin": "Model owner", "data": "Data integration", "analyst": "Commodity analyst", "buyer": "Buyer",
-         "approver": "Approver", "fpa": "FP&A", "viewer": "Viewer"}
+         "fpa": "FP&A", "viewer": "Viewer"}
 
 # ---------- tables ----------
 # kind: master (all year), transaction (loaded each cycle), planner (typed in during buyer input), parameter
@@ -752,13 +745,11 @@ TABLES: dict[str, dict] = {
     "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),
     "index_overrides": T(label="Index overrides", kind="planner", owners={"analyst"}, nk=["cycle", "model", "quarter", "item"]),
     "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),
-    "approvals": T(label="Price approvals", kind="approval", owners={"approver"}, nk=["cycle", "key", "quarter"]),
     "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),
 }
 COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 # when each kind of cycle-scoped table may change, by the cycle's state
-OPEN_FOR = {"transaction": {"setup", "loading", "calculated"}, "planner": {"buyer_input"}, "approval": {"validation"},
-            "parameter": {"setup", "loading", "calculated", "buyer_input", "validation"}}
+OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
 REQUIRED_FOR_RUN = ["forecast_volume", "fx", "commodity_prices", "conversion_cost", "price_index", "embedded_exposure",
                     "commodity_buyer_input"]
@@ -766,7 +757,7 @@ CARRY_FORWARD = ["commodity_buyer_input", "conversion_cost", "price_index", "emb
                  "gli_overrides"]
 
 NUMERIC = set(pipeline.NUMERIC)
-BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic", "approved",
+BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",
            "applicable", "gli_excluded"}
 Q_RX = re.compile(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", re.I)
 M_RX = re.compile(r"^\\d{4}-\\d{2}$")
@@ -914,14 +905,19 @@ class Workspace:
         self.tables = self._read()
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
-            st = seed_state or {c: ("buyer_input" if c == cyc[-1] else "closed") for c in cyc}
+            st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}
             store.write_doc("cycle_state", {c: {"state": s, "history": [{"time": now(), "user": "system", "to": s}]}
                                             for c, s in st.items()})
 
     # ----- helpers -----
     @property
     def cycle_state(self) -> dict:
-        return self.store.read_doc("cycle_state", {})
+        cs = self.store.read_doc("cycle_state", {})
+        for c in cs.values():                         # stages saved before the workflow was simplified
+            c["state"] = OLD_STATES.get(c["state"], c["state"])
+            for h in c.get("history", []):
+                h["to"] = OLD_STATES.get(h.get("to"), h.get("to"))
+        return cs
 
     def state_of(self, cycle: str) -> str:
         s = self.cycle_state.get(cycle)
@@ -973,8 +969,9 @@ class Workspace:
 
     def _run(self, extra: str | None = None) -> service.Dataset:
         cs = self.cycle_state
-        run = [c for c in self.tables["cycles"]["cycle"] if cs.get(c, {}).get("state") in RUN_STATES or c == extra]
-        t = {n: df for n, df in self.tables.items() if n in COLUMNS}
+        run = [c for c in self.tables["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+               or c == extra]
+        t = {n: df for n, df in self.tables.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
         t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
         files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
         rows = service.run_model(service.read_model_inputs(files))
@@ -997,7 +994,7 @@ class Workspace:
         out = []
         for _, r in cyc.iterrows():
             c = r["cycle"]
-            s = cs.get(c, {"state": "setup", "history": []})
+            s = cs.get(c, {"state": "open", "history": []})
             out.append({
                 "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],
                 "settings": {k: r[k] for k in cyc.columns if k != "cycle"},
@@ -1210,12 +1207,24 @@ class Workspace:
                     changes={c: {"old": old[c], "new": None} for c in df.columns if c not in nk}, reason=reason.strip())
         return {"ok": True}
 
-    # ----- validation flags and approvals -----
+    # ----- price validation (Anaplan 04.02): outliers, read-only -----
+    def _ready(self, cycle: str) -> bool:
+        """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""
+        cyc = self.tables["cycles"]
+        so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")
+        if so.any():
+            return True
+        return not self._missing(cycle)
+
+    def _missing(self, cycle: str) -> list[str]:
+        """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price
+        index) is not needed."""
+        return [n for n in REQUIRED_FOR_RUN if len(self.tables[n]) and not (self.tables[n]["cycle"] == cycle).any()]
+
     def flags(self, cycle: str) -> dict:
         ds = self.dataset()
         r = ds.rows[ds.rows["cycle"] == cycle]
-        reviews = {(x["key"], x["quarter"]): x for x in self.store.read_doc("reviews", {}).get(cycle, [])}
-        f = r[(r["coc_outlier"]) | (r["nmci_outlier"]) | (r["approved"] & ~r["actualised"])]
+        f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]
         lim = self.tables["validation_limits"]
         settings = self.tables["cycles"].set_index("cycle")
         on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
@@ -1226,8 +1235,6 @@ class Workspace:
             L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)
                     & (lim["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v)) == tbl)]
             l0 = L.iloc[0] if len(L) else None
-            rv = reviews.get((x["key"], x["quarter"]))
-            status = "approved" if x["approved"] else (rv["status"] if rv else "open")
             out.append({
                 "key": x["key"], "quarter": x["quarter"], "material": x["material"], "category": x["category"],
                 "country": x["country"], "supplier": x["supplier"], "price_source": x["price_source"],
@@ -1236,37 +1243,9 @@ class Workspace:
                 "coc_outlier": bool(x["coc_outlier"]), "nmci_outlier": bool(x["nmci_outlier"]),
                 "coc_limit": [float(l0["coc_min"]), float(l0["coc_max"])] if l0 is not None else None,
                 "nmci_limit": [float(l0["nmci_min"]), float(l0["nmci_max"])] if l0 is not None else None,
-                "currency": x["org_currency"], "status": status,
-                "comment": rv.get("comment") if rv else None, "by": rv.get("user") if rv else None,
-                "time": rv.get("time") if rv else None,
+                "currency": x["org_currency"],
             })
         return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}
-
-    @_action
-    def decide(self, cycle: str, key: str, quarter: str, decision: str, comment: str, user: str, role: str) -> dict:
-        self._check_role(role, TABLES["approvals"]["owners"])
-        self._check_open("approvals", {cycle})
-        if decision not in ("approve", "send_back", "reopen"):
-            raise service.DataError("Decision must be approve, send_back or reopen.")
-        if decision == "send_back" and not comment.strip():
-            raise service.DataError("Say what the buyer should fix.")
-        ap = self.tables["approvals"]
-        hit = (ap["cycle"] == cycle) & (ap["key"] == key) & (ap["quarter"] == quarter)
-        new = ap[~hit]
-        if decision == "approve":
-            new = pd.concat([new, pd.DataFrame([{"cycle": cycle, "key": key, "quarter": quarter, "approved": "True"}])],
-                            ignore_index=True)
-        self._save("approvals", new)
-        rv = self.store.read_doc("reviews", {})
-        lst = [x for x in rv.get(cycle, []) if (x["key"], x["quarter"]) != (key, quarter)]
-        if decision != "reopen":
-            lst.append({"key": key, "quarter": quarter, "status": "approved" if decision == "approve" else "sent_back",
-                        "comment": comment.strip() or None, "user": user, "time": now()})
-        rv[cycle] = lst
-        self.store.write_doc("reviews", rv)
-        self._audit(user, role, decision, table="approvals", cycle=cycle, row={"key": key, "quarter": quarter},
-                    reason=comment.strip() or None)
-        return {"ok": True}
 
     # ----- cycle actions -----
     @_action
@@ -1278,20 +1257,9 @@ class Workspace:
         if st != frm:
             raise service.DataError(f"'{label}' needs the cycle to be {STATE_LABEL[frm]}; {cycle} is {STATE_LABEL[st]}.")
         self._check_role(role, roles)
-        if action == "calculate":
-            empty = [TABLES[n]["label"] for n in REQUIRED_FOR_RUN if not (self.tables[n]["cycle"] == cycle).any()]
-            if empty:
-                raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
-            self._run(extra=cycle)                    # raises DataError if the model can't run
-        if action == "start_validation":
-            sent_back = [x for x in self.store.read_doc("reviews", {}).get(cycle, []) if x["status"] == "sent_back"]
-            if sent_back:
-                note = note or f"{len(sent_back)} line(s) were sent back earlier"
-        if action == "lock":
-            fl = [f for f in self.flags(cycle)["flags"] if f["status"] != "approved"]
-            if fl:
-                raise service.DataError(f"{len(fl)} flagged price(s) are not approved yet. Approve them, or send them "
-                                        f"back and reopen buyer input.")
+        if action in ("lock", "close") and not self._ready(cycle):
+            empty = [TABLES[n]["label"] for n in self._missing(cycle)]
+            raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
         if action == "close":
             ds = self.dataset()
             frozen = self.store.read_doc("frozen", {})
@@ -1329,7 +1297,7 @@ class Workspace:
             if len(part):
                 self._save(n, pd.concat([df, part], ignore_index=True))
                 copied[n] = int(len(part))
-        self._set_state(cycle, "setup", user, f"copied settings from {src}")
+        self._set_state(cycle, "open", user, f"copied settings from {src}")
         self._audit(user, role, "new_cycle", cycle=cycle, detail=f"Started from {src}; carried forward "
                     + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
         return {"ok": True, "copied": copied}
@@ -2525,7 +2493,6 @@ INPUTS: dict[str, list[str]] = {
     "forecast_volume": ["cycle", "key", "quarter", "forecast_volume"],
     "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],
     "overrides": ["cycle", "key", "quarter", "override_price_oc"],
-    "approvals": ["cycle", "key", "quarter", "approved"],
     "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],
     # index (14.xx)
     "models": ["model", "country", "currency", "feedstock", "conversion_cost", "feedstock_forex", "conversion_forex", "price_index"],
@@ -2543,6 +2510,7 @@ INPUTS: dict[str, list[str]] = {
     "deviation_bands": ["category", "min_dev", "max_dev"],
 }
 OPTIONAL: dict[str, list[str]] = {
+    "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals
     "index_overrides": ["cycle", "model", "quarter", "item", "value"],
     "gli_overrides": ["cycle", "country", "material_code", "classification"],
 }
@@ -2637,7 +2605,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     quarters = sorted(set(act_all["quarter"]) | set(t["forecast_volume"]["quarter"]) | set(t["snapshot_first_cycle"]["quarter"]),
                       key=quarter_index)
     fx_all = _num(t["fx"].copy(), ["avg_eur", "end_eur", "avg_usd", "end_usd"])
-    approvals = t["approvals"].copy()
+    approvals = t.get("approvals", pd.DataFrame(columns=OPTIONAL["approvals"])).copy()
     approvals["approved"] = _bool(approvals["approved"])
     limits = t["validation_limits"].copy()
     limits["table"] = limits["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v))
@@ -3444,26 +3412,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,h=`cycle,key,quarter,approved\r
-Oct-26,ING-2004-GB03-KG-N90-GBP,FY27-Q1,True\r
-Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,True\r
-Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q1,True\r
-Oct-26,ING-2002-TR05-KG-N60-TRY,FY26-Q4,True\r
-Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q1,True\r
-Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q2,True\r
-Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q3,True\r
-Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q4,True\r
-Oct-26,ING-2002-TR05-KG-N90-TRY,FY26-Q4,True\r
-Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q1,True\r
-Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,True\r
-Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q3,True\r
-Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q4,True\r
-Oct-26,FF-3001-TR05-L-N90-TRY,FY26-Q4,True\r
-Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q1,True\r
-Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q2,True\r
-Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q3,True\r
-Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q4,True\r
-`,g=`feedstock,type,currency\r
+`,h=`feedstock,type,currency\r
 Aluminium,EA,USD\r
 PET resin,EA,USD\r
 Polyethylene,EA,USD\r
@@ -3473,7 +3422,7 @@ Raw sugar,EA,USD\r
 Corn,EA,USD\r
 Orange juice,EA,USD\r
 Industrial CO2,Non-CRM,EUR\r
-`,_=`cycle,feedstock,quarter,qoq\r
+`,g=`cycle,feedstock,quarter,qoq\r
 Nov-25,Industrial CO2,FY25-Q1,0.0\r
 Nov-25,Industrial CO2,FY25-Q2,0.02\r
 Nov-25,Industrial CO2,FY25-Q3,0.0098\r
@@ -3522,7 +3471,7 @@ Oct-26,Industrial CO2,FY27-Q1,0.0039\r
 Oct-26,Industrial CO2,FY27-Q2,0.01792\r
 Oct-26,Industrial CO2,FY27-Q3,0.01194\r
 Oct-26,Industrial CO2,FY27-Q4,0.00416\r
-`,v=`cycle,feedstock,month,gross,net\r
+`,_=`cycle,feedstock,month,gross,net\r
 Nov-25,Aluminium,2024-01,2439.5,2259.5\r
 Nov-25,Aluminium,2024-02,2448.0,2268.0\r
 Nov-25,Aluminium,2024-03,2456.5,2276.5\r
@@ -5059,7 +5008,7 @@ Oct-26,Orange juice,2027-09,2.5031,0\r
 Oct-26,Orange juice,2027-10,2.4837,0\r
 Oct-26,Orange juice,2027-11,2.49,0\r
 Oct-26,Orange juice,2027-12,2.5284,0\r
-`,y=`cycle,component,country,quarter,qoq\r
+`,v=`cycle,component,country,quarter,qoq\r
 Nov-25,Energy,Germany,FY25-Q1,0.00622\r
 Nov-25,Energy,Germany,FY25-Q2,0.00351\r
 Nov-25,Energy,Germany,FY25-Q3,0.00699\r
@@ -5636,7 +5585,7 @@ Oct-26,Labour,United Kingdom,FY27-Q1,0.00408\r
 Oct-26,Labour,United Kingdom,FY27-Q2,0.00356\r
 Oct-26,Labour,United Kingdom,FY27-Q3,0.00519\r
 Oct-26,Labour,United Kingdom,FY27-Q4,0.00632\r
-`,b=`cycle,key,quarter,cpe_price_oc\r
+`,y=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -5755,21 +5704,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,x=`currency,eu_segment\r
+`,b=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,S=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,x=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,C=`category,min_dev,max_dev\r
+`,S=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,w=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,C=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -6922,7 +6871,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,T=`cycle,key,quarter,forecast_volume\r
+`,w=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -9107,7 +9056,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,E=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,T=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -9396,12 +9345,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,D=`category,percentage\r
+`,E=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,O=`cycle,model,quarter,item,value\r
+`,D=`cycle,model,quarter,item,value\r
 Oct-26,AL-DE,FY26-Q4,Energy,0.02\r
 Oct-26,AL-DE,FY27-Q1,Energy,0.02\r
 Oct-26,AL-GB,FY26-Q4,Energy,0.02\r
@@ -9432,7 +9381,7 @@ Oct-26,PET-PL,FY27-Q2,PET resin,0.015\r
 Oct-26,PET-TR,FY26-Q4,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q1,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q2,PET resin,0.015\r
-`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,O=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,AL-GB,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,AL-TR,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,AL-DE,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -9511,7 +9460,7 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PE-TR,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PE-PL,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAPER-TR,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,A=`model,component,weightage,currency,lag\r
+`,k=`model,component,weightage,currency,lag\r
 AL-DE,Energy,0.08,,No Lag\r
 AL-DE,Labour,0.05,,No Lag\r
 AL-GB,Energy,0.08,,No Lag\r
@@ -9586,7 +9535,7 @@ SUGAR-NL,Energy,0.08,,No Lag\r
 SUGAR-NL,Labour,0.05,,No Lag\r
 SUGAR-TR,Energy,0.08,,No Lag\r
 SUGAR-TR,Labour,0.05,,No Lag\r
-`,j=`model,feedstock,weightage,lag,currency\r
+`,A=`model,feedstock,weightage,lag,currency\r
 AL-DE,Aluminium,0.55,One Quarter,USD\r
 AL-GB,Aluminium,0.55,One Quarter,USD\r
 AL-MX,Aluminium,0.55,One Quarter,USD\r
@@ -9624,7 +9573,7 @@ SUGAR-DE,Raw sugar,0.7,No Lag,USD\r
 SUGAR-GB,Raw sugar,0.7,No Lag,USD\r
 SUGAR-NL,Raw sugar,0.7,No Lag,USD\r
 SUGAR-TR,Raw sugar,0.7,No Lag,USD\r
-`,M=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
+`,j=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
 AL-DE,Germany,EUR,True,True,True,False,False\r
 AL-GB,United Kingdom,GBP,True,True,True,False,False\r
 AL-MX,Mexico,MXN,True,True,True,False,False\r
@@ -9662,12 +9611,12 @@ SUGAR-DE,Germany,EUR,True,True,True,False,False\r
 SUGAR-GB,United Kingdom,GBP,True,True,True,False,False\r
 SUGAR-NL,Netherlands,EUR,True,True,True,False,False\r
 SUGAR-TR,Türkiye,TRY,True,True,True,False,False\r
-`,N=`cycle,key,quarter,override_price_oc\r
+`,M=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,P=`cycle,model,quarter,index\r
+`,N=`cycle,model,quarter,index\r
 Nov-25,PAPER-DE,FY25-Q1,0.0\r
 Nov-25,PAPER-DE,FY25-Q2,-0.004\r
 Nov-25,PAPER-DE,FY25-Q3,-0.00404\r
@@ -10004,7 +9953,7 @@ Oct-26,GLASS-NL,FY27-Q1,-0.002756\r
 Oct-26,GLASS-NL,FY27-Q2,-0.002782\r
 Oct-26,GLASS-NL,FY27-Q3,0.0\r
 Oct-26,GLASS-NL,FY27-Q4,0.002809\r
-`,F=`key,quarter,price_oc,volume,source,gli_type\r
+`,P=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -10941,7 +10890,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,I=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,F=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -10972,10 +10921,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let L=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,R=L,z=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/rpc.py":n,"../../../backend/app/service.py":r,"../../../backend/app/workspace.py":i,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":a,"../../../backend/engine/forecast.py":o,"../../../backend/engine/fx.py":s,"../../../backend/engine/gli.py":c,"../../../backend/engine/impacts.py":l,"../../../backend/engine/index.py":u,"../../../backend/engine/nmci_breakdown.py":d,"../../../backend/engine/pipeline.py":f,"../../../backend/engine/wap.py":p}),B=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":m,"../../../samples/beverages/approvals.csv":h,"../../../samples/beverages/commodities.csv":g,"../../../samples/beverages/commodity_buyer_input.csv":_,"../../../samples/beverages/commodity_prices.csv":v,"../../../samples/beverages/conversion_cost.csv":y,"../../../samples/beverages/cpe_prices.csv":b,"../../../samples/beverages/currencies.csv":x,"../../../samples/beverages/cycles.csv":S,"../../../samples/beverages/deviation_bands.csv":C,"../../../samples/beverages/embedded_exposure.csv":w,"../../../samples/beverages/forecast_volume.csv":T,"../../../samples/beverages/fx.csv":E,"../../../samples/beverages/gli_parameters.csv":D,"../../../samples/beverages/index_overrides.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/model_conversion.csv":A,"../../../samples/beverages/model_feedstocks.csv":j,"../../../samples/beverages/models.csv":M,"../../../samples/beverages/overrides.csv":N,"../../../samples/beverages/price_index.csv":P,"../../../samples/beverages/snapshot_first_cycle.csv":F,"../../../samples/beverages/validation_limits.csv":I}),V=e=>self.postMessage(e),H=null,U=async()=>{V({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let I=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,L=I,R=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/rpc.py":n,"../../../backend/app/service.py":r,"../../../backend/app/workspace.py":i,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":a,"../../../backend/engine/forecast.py":o,"../../../backend/engine/fx.py":s,"../../../backend/engine/gli.py":c,"../../../backend/engine/impacts.py":l,"../../../backend/engine/index.py":u,"../../../backend/engine/nmci_breakdown.py":d,"../../../backend/engine/pipeline.py":f,"../../../backend/engine/wap.py":p}),z=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":m,"../../../samples/beverages/commodities.csv":h,"../../../samples/beverages/commodity_buyer_input.csv":g,"../../../samples/beverages/commodity_prices.csv":_,"../../../samples/beverages/conversion_cost.csv":v,"../../../samples/beverages/cpe_prices.csv":y,"../../../samples/beverages/currencies.csv":b,"../../../samples/beverages/cycles.csv":x,"../../../samples/beverages/deviation_bands.csv":S,"../../../samples/beverages/embedded_exposure.csv":C,"../../../samples/beverages/forecast_volume.csv":w,"../../../samples/beverages/fx.csv":T,"../../../samples/beverages/gli_parameters.csv":E,"../../../samples/beverages/index_overrides.csv":D,"../../../samples/beverages/keys.csv":O,"../../../samples/beverages/model_conversion.csv":k,"../../../samples/beverages/model_feedstocks.csv":A,"../../../samples/beverages/models.csv":j,"../../../samples/beverages/overrides.csv":M,"../../../samples/beverages/price_index.csv":N,"../../../samples/beverages/snapshot_first_cycle.csv":P,"../../../samples/beverages/validation_limits.csv":F}),B=e=>self.postMessage(e),V=null,H=async()=>{B({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${R}pyodide.mjs`)).loadPyodide({indexURL:R,stdLibURL:`${L}python_stdlib.zip`,packageBaseUrl:L});V({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),V({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(B,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${L}pyodide.mjs`)).loadPyodide({indexURL:L,stdLibURL:`${I}python_stdlib.zip`,packageBaseUrl:I});B({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),B({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(R).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(R).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(z,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),H=e.globals.get(`_call`),V({type:`ready`})},W=(()=>{try{return new URL(L).host}catch{return L}})(),G=Promise.race([U(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${W}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw V({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${W}`:t}),e});self.addEventListener(`error`,e=>V({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await G;let e=performance.now(),i=JSON.parse(H(n,JSON.stringify(r??{})));V({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){V({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),V=e.globals.get(`_call`),B({type:`ready`})},U=(()=>{try{return new URL(I).host}catch{return I}})(),W=Promise.race([H(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${U}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw B({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${U}`:t}),e});self.addEventListener(`error`,e=>B({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await W;let e=performance.now(),i=JSON.parse(V(n,JSON.stringify(r??{})));B({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){B({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

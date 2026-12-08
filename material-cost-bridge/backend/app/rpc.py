@@ -50,8 +50,6 @@ def call(op: str, args_json: str) -> str:
             out = w.delete_row(a["name"], a["row"], a.get("reason", ""), user, role)
         elif op == "flags":
             out = w.flags(a["cycle"])
-        elif op == "decide":
-            out = w.decide(a["cycle"], a["key"], a["quarter"], a["decision"], a.get("comment", ""), user, role)
         elif op == "act":
             out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))
         elif op == "new_cycle":

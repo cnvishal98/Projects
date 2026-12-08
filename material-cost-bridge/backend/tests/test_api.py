@@ -56,7 +56,7 @@ def test_upload_zip_validation_and_reset():
 def test_planning_endpoints():
     c.post("/api/reset")
     info = c.get("/api/workspace").json()
-    assert [x["state"] for x in info["cycles"]][-1] == "buyer_input"
+    assert [x["state"] for x in info["cycles"]][-1] == "open"
     t = {x["name"]: x for x in c.get("/api/tables").json()}
     assert t["overrides"]["kind"] == "planner" and t["overrides"]["rows"] > 0
     assert c.get("/api/tables/overrides?cycle=Oct-26").json()["total"] == t["overrides"]["rows"]
@@ -70,6 +70,10 @@ def test_planning_endpoints():
     r = c.post("/api/tables/gli_parameters/preview", files={"file": ("g.csv", b"category,percentage\nPackaging,0.8\n")},
                headers={"x-role": "admin"})
     assert r.status_code == 200 and r.json()["counts"]["removed"] >= 1
-    assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "fpa"}).status_code == 400
-    assert c.get("/api/cycles/Oct-26/flags").json()["validation_on"]
+    assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "buyer"}).status_code == 403
+    assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "fpa"}).status_code == 200
+    assert c.post("/api/cycles/Oct-26/action", json={"action": "close"}, headers={"x-role": "viewer"}).status_code == 403
+    f = c.get("/api/cycles/Oct-26/flags").json()
+    assert f["validation_on"] and f["flags"] and "status" not in f["flags"][0]
+    assert c.post("/api/cycles/Oct-26/decide", json={}).status_code in (404, 405)    # no approvals any more
     c.post("/api/reset")

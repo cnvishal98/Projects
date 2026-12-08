@@ -26,7 +26,7 @@ export default function BuyerInputPage() {
   }, [c?.cycle, rev]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!c) return null;
-  const open = c.state === "buyer_input";
+  const open = c.state === "open";
   const save = async (table: string, rows: Row[], del: Row[] = []) => {
     if (!reason.trim()) { toast("error", "Write a reason for these changes first (top of the page)."); return false; }
     setBusy(true);
@@ -74,7 +74,7 @@ function Lock({ g, owners, what }: { g: G; owners: Role[]; what: string }) {
   const { actor } = usePlan();
   const c = useCycle()!;
   return <Gate open={g.open} can={g.can}
-    closedWhy={<>{what} can be changed only while the cycle is in Buyer input. {c.cycle} is {c.label}.</>}
+    closedWhy={<>{what} can be changed only while the cycle is Open. {c.cycle} is {c.label}{c.state === "locked" ? "; FP&A can unlock it on the Cycles screen" : ""}.</>}
     roleWhy={<>You're acting as {ROLE_LABEL[actor.role]}. {what} is edited by {owners.map((o) => ROLE_LABEL[o]).join(" or ")}. Switch role at the top right to try it.</>} />;
 }
 

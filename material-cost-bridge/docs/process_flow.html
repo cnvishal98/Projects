@@ -72,7 +72,7 @@ ol.plain li{margin-bottom:6px}
   <div class="top">
     <div>
       <h1>Eight of the cycle's eleven steps now run in the app, two in part. Overlays are the one step still to build.</h1>
-      <p class="lede">Each team now loads its own files with checks and a preview, buyers edit in the app, approvers clear flagged prices, and the cycle moves through its stages to a frozen close, with every change in the audit log. Still missing: the database, sign-in, master data edit screens, CPI/PPI and logistics data, and overlays.</p>
+      <p class="lede">Each team now loads its own files with checks and a preview, buyers edit in the app, prices outside the limits are listed and left out of the bridge, and the cycle goes Open → Locked → a frozen close, with every change in the audit log. Still missing: the database, sign-in, master data edit screens, CPI/PPI and logistics data, and overlays.</p>
     </div>
     <div class="figs">
       <div class="fg" style="--c:var(--green)"><b>8</b><span>steps built</span></div>
@@ -121,7 +121,7 @@ ol.plain li{margin-bottom:6px}
         <li>The grid shows the calculated forecast price next to editable cells: quarter-on-quarter %, override price, conversion and index overrides.</li>
         <li>Every change needs a reason, and the old value, new value, user and time are kept.</li>
         <li>The price recalculates straight away and lines over the limits are flagged.</li>
-        <li>The buyer submits; flagged lines go to an approver, who accepts them or sends them back with a comment.</li>
+        <li>Prices outside the limits are listed and left out of the bridge until the buyer corrects the price (no approval step, as in Anaplan).</li>
       </ol>
     </div>
   </div>
@@ -140,8 +140,8 @@ ol.plain li{margin-bottom:6px}
   <h2>Order of build</h2>
   <div class="cols">
     <div><h3>Phase 1: database and cycles</h3><p>PostgreSQL holds every table by cycle. Cycle states and the file-load screen with checks and preview. Replaces the single zip upload.</p></div>
-    <div><h3>Phase 2: planning screens</h3><p>Buyer input grid, overrides, validation flags, approval queue, and master data screens for cost models and thresholds.</p></div>
-    <div><h3>Phase 3: users and access</h3><p>Company sign-in, roles (admin, data owner, buyer, approver, FP&amp;A, viewer), access by category, full audit log.</p></div>
+    <div><h3>Phase 2: planning screens</h3><p>Buyer input grid, overrides, validation list, and master data screens for cost models and thresholds.</p></div>
+    <div><h3>Phase 3: users and access</h3><p>Company sign-in, roles (admin, data owner, buyer, FP&amp;A, viewer), access by category, full audit log.</p></div>
     <div><h3>Phase 4: the rest of the model</h3><p>Manual adjustment overlays, FAFB, landed cost, scheduled feeds from ERP, treasury and market data, exports to Power BI.</p></div>
     <div><h3>Phase 5: parallel run</h3><p>Run one cycle in both tools and reconcile key by key before switching over.</p></div>
   </div>
@@ -156,19 +156,18 @@ ol.plain li{margin-bottom:6px}
 <script>
 {
 const C={b:'var(--green)',p:'var(--amber)',n:'var(--ink)'};
-const lanes=['Model owner','Data integration','Commodity analyst','App (automatic)','Buyers','Approvers','FP&A'];
+const lanes=['Model owner','Data integration','Commodity analyst','App (automatic)','Buyers','FP&A'];
 const S=[
  {t:'Master data',l:0,s:'p',who:'Model owner, with commodity analysts for cost models',in:'Material keys and attributes, sites, countries, markets, profit centres, cost models and recipes, price indices, embedded exposure, thresholds, currencies',today:'Built: file load with checks and a preview of every change; no edit screens yet',tgt:'Screens to view and edit each list, with history. Keys and attributes fed nightly from ERP; app-only attributes edited in the app'},
- {t:'Open cycle',l:6,s:'b',who:'FP&A cycle owner',in:'Current and previous cycle, actualised quarters, heavy or light cycle, model logic, churn and price validation switches',today:'Built: Start a new cycle copies settings and planning input; stages Setup to Closed',tgt:'A "New cycle" screen that copies the previous settings, rolls the quarters forward and sets status to Setup'},
+ {t:'Open cycle',l:5,s:'b',who:'FP&A cycle owner',in:'Current and previous cycle, actualised quarters, heavy or light cycle, model logic, churn and price validation switches',today:'Built: Start a new cycle copies settings and planning input; status Open, Locked or Closed',tgt:'A "New cycle" screen that copies the previous settings, rolls the quarters forward and opens it'},
  {t:'Load transactions',l:1,s:'b',who:'Data integration team',in:'Actual purchases (volume, spend), forecast volume, contract prices (CPE), FX rates',today:'Built: file load per table with checks, preview and a data checklist per cycle; scheduled feeds not yet',tgt:'Scheduled feeds or file upload with checks and preview; status shows each load as done'},
  {t:'Load market data',l:2,s:'p',who:'Commodity analysts',in:'Monthly commodity prices (gross and net), CPI and PPI, logistics rates',today:'Commodity prices built (file load with preview); CPI, PPI and logistics not built',tgt:'Upload or feed from the market data provider, with a chart to spot gaps and jumps before accepting'},
  {t:'Calculate',l:3,s:'b',who:'The app, after every accepted load or edit',in:'Everything above',tgt:'Same engine, triggered automatically and stored per cycle in the database',today:'Built: runs after every accepted load or edit; a change that breaks it is refused'},
  {t:'Buyer input',l:4,s:'b',who:'Buyers, for their own categories',in:'Quarter-on-quarter % for non-index items, override prices, quarter overrides, conversion and index overrides, GLI class overrides',today:'Built: editable grids with a reason on every change; GLI class override via file load only',tgt:'Editable grid with reasons, live recalculation, submit button'},
- {t:'Validate',l:3,s:'b',who:'The app',in:'Cycle-on-cycle % and NMCI limits by category',today:'Built: flagged lines listed with their limits',tgt:'Flags each line over the limit and routes it to an approver; clean lines pass'},
- {t:'Approve exceptions',l:5,s:'b',who:'Category leads or procurement managers',in:'Flagged price deviations with the buyer\'s reason',today:'Built: approve or send back with a note; lock refused while any is open',tgt:'Approval queue: accept, or send back to the buyer with a comment'},
- {t:'Overlays',l:6,s:'n',who:'FP&A',in:'Manual adjustments, FAFB entries',today:'Not built',tgt:'Adjustment screen by key and quarter with reason and approval; shown as its own bar in the bridge'},
- {t:'Review the bridge',l:6,s:'b',who:'FP&A, procurement leadership',in:'Calculated impacts',today:'Built: COC, YOY, QOQ bridge, NMCI breakdown, drill-down to key',tgt:'Same, plus saved views, exports and a Power BI feed'},
- {t:'Lock and close',l:6,s:'b',who:'FP&A cycle owner',in:'Final numbers',today:'Built: lock stops edits; close freezes the cycle numbers',tgt:'Lock stores a snapshot that never changes; it becomes the base for the next cycle-on-cycle'}
+ {t:'Validate',l:3,s:'b',who:'The app',in:'Cycle-on-cycle % and NMCI limits by category',today:'Built: read-only list of prices over the limit; they are left out of the bridge',tgt:'Same; the buyer corrects a price to bring it back'},
+ {t:'Overlays',l:5,s:'n',who:'FP&A',in:'Manual adjustments, FAFB entries',today:'Not built',tgt:'Adjustment screen by key and quarter with a reason; shown as its own bar in the bridge'},
+ {t:'Review the bridge',l:5,s:'b',who:'FP&A, procurement leadership',in:'Calculated impacts',today:'Built: COC, YOY, QOQ bridge, NMCI breakdown, drill-down to key',tgt:'Same, plus saved views, exports and a Power BI feed'},
+ {t:'Lock and close',l:5,s:'b',who:'FP&A cycle owner',in:'Final numbers',today:'Built: lock stops edits; close freezes the cycle numbers',tgt:'Lock stores a snapshot that never changes; it becomes the base for the next cycle-on-cycle'}
 ];
 const map=document.getElementById('map');
 const W=1300,LW=150,TOP=58,LH=58,H=TOP+lanes.length*LH+20,cw=(W-LW-30)/S.length;
@@ -180,17 +179,15 @@ let d=`M${X(0)},${Y(S[0].l)}`;
 for(let i=1;i<S.length;i++){const x1=X(i-1),y1=Y(S[i-1].l),x2=X(i),y2=Y(S[i].l);if(y1===y2){d+=` L${x2},${y2}`;continue}const xm=(x1+x2)/2,r=12,sy=y2>y1?1:-1;d+=` L${xm-r},${y1} Q${xm},${y1} ${xm},${y1+sy*r} L${xm},${y2-sy*r} Q${xm},${y2} ${xm+r},${y2} L${x2},${y2}`}
 g+=`<path id="line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>`;
 const v=6,b=5,lx=X(v),bx=X(b),ly=Y(S[v].l),by=Y(S[b].l);
-g+=`<path d="M${lx-9},${ly+10} C${lx-30},${ly+30} ${bx+30},${by-30} ${bx+11},${by-9}" fill="none" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/><polygon points="${bx+9},${by-7} ${bx+12},${by-19} ${bx+20},${by-10}" fill="var(--red)"/><text x="${bx+62}" y="${by+18}" font-size="12" style="fill:var(--red)">over limit</text>`;
-const ax=X(7),ay=Y(S[7].l);
-g+=`<path d="M${ax-6},${ay+12} C${ax-40},${ay+70} ${bx+40},${by+40} ${bx+12},${by+10}" fill="none" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/><polygon points="${bx+10},${by+8} ${bx+22},${by+12} ${bx+14},${by+22}" fill="var(--red)"/><text x="${(ax+bx)/2-10}" y="${by+46}" font-size="12" style="fill:var(--red)">sent back</text>`;
+g+=`<path d="M${lx-9},${ly+10} C${lx-30},${ly+30} ${bx+30},${by-30} ${bx+11},${by-9}" fill="none" stroke="var(--red)" stroke-width="3" stroke-dasharray="6 4"/><polygon points="${bx+9},${by-7} ${bx+12},${by-19} ${bx+20},${by-10}" fill="var(--red)"/><text x="${bx+62}" y="${by+18}" font-size="12" style="fill:var(--red)">over limit: fix the price</text>`;
 S.forEach((s,i)=>{const x=X(i),y=Y(s.l),f=s.s==='n'?'var(--bg)':C[s.s];g+=`<circle cx="${x}" cy="${y}" r="13" fill="${f}" stroke="${s.s==='n'?'var(--ink)':C[s.s]}" stroke-width="4"/><text x="${x}" y="${y+4}" font-size="11" font-weight="800" text-anchor="middle" style="fill:${s.s==='n'?'var(--ink)':'#111418'}">${i+1}</text><text x="${x}" y="${i%2?TOP-30:TOP-12}" font-size="13" font-weight="600" text-anchor="middle">${s.t}</text><line x1="${x}" y1="${i%2?TOP-24:TOP-6}" x2="${x}" y2="${TOP+2}" stroke="var(--rule)"/>`});
 g+=`<circle class="tok" r="5" fill="var(--bg)" stroke="var(--blue)" stroke-width="3" style="offset-path:path('${d}')"/>`;
 map.setAttribute('viewBox',`0 0 ${W} ${H}`);map.innerHTML=g;
 
 document.getElementById('steps').innerHTML=S.map((s,i)=>`<article class="st"><div class="hd"><span class="no" style="--c:${C[s.s]};--f:${s.s==='n'?'var(--bg)':C[s.s]};color:${s.s==='n'?'var(--ink)':'#111418'}">${i+1}</span><h3>${s.t}</h3><span class="who">${s.who}</span></div><dl><dt>Goes in</dt><dd>${s.in}</dd><dt>Today</dt><dd>${s.today}</dd><dt>Target</dt><dd>${s.tgt}</dd></dl></article>`).join('');
 
-const F=[['Setup','Cycle owner sets parameters; master data editable'],['Loading','Feeds and uploads accepted; buyers read only'],['Calculated','First forecast ready; everyone can view'],['Buyer input','Buyers edit their categories'],['Validation','Approvers clear flagged lines'],['Locked','No edits; FP&A reviews and adds overlays'],['Closed','Snapshot frozen; base for next cycle']];
-document.getElementById('flow').innerHTML=F.map(([a,b],i)=>`<li class="${i===3?'on':''}"><b>${a}</b>${b}</li>`).join('');
+const F=[['Open','Loads, buyer input and overrides allowed; recalculated on every change'],['Locked','No edits; FP&A reviews and adds overlays; can be unlocked'],['Closed','Snapshot frozen; base for next cycle']];
+document.getElementById('flow').innerHTML=F.map(([a,b],i)=>`<li class="${i===0?'on':''}"><b>${a}</b>${b}</li>`).join('');
 
 const T=(s)=>`<span class="tag" style="--c:${C[s[0]]}">${s.slice(2)}</span>`;
 const R=[
@@ -200,7 +197,7 @@ const R=[
  ['Cost models, recipes, conversion weights','Commodity analyst','Analyst','On change','14.01–14.05, 14.13','b File load with preview','Edit screen with history'],
  ['Price indices and model mapping','Commodity analyst','Analyst','On change','14.19–14.25','b File load with preview','Edit screen'],
  ['Embedded currency exposure','Commodity analyst','Analyst','Yearly','06.01–06.02','b File load with preview','Edit screen'],
- ['Thresholds, GLI parameters, validation limits','Model owner','Policy','Yearly','03.xx','b File load with preview','Edit screen, approval to change'],
+ ['Thresholds, GLI parameters, validation limits','Model owner','Policy','Yearly','03.xx','b File load with preview','Edit screen with history'],
  ['Currencies, EU / non-EU','Model owner','Treasury','Rarely','Currency list','b File load with preview','Edit screen'],
  ['Transaction and market data (every cycle)'],
  ['Actual purchases','Data integration','ERP / datalake','Monthly','00.03','b File load with preview','Scheduled feed, checks, preview'],
@@ -216,7 +213,6 @@ const R=[
  ['Override price, quarter overrides','Buyers','Typed in','Each cycle','04.02, 14.09','b Input grid','Input grid with reason'],
  ['Conversion and index overrides','Commodity analyst','Typed in','Each cycle','14.15, 14.18','b Input grid','Input grid with reason'],
  ['GLI class override','Buyers','Typed in','Each cycle','04.03','p File load only','Input grid'],
- ['Price deviation approval','Approvers','Typed in','Each cycle','Validation','b Approval queue','Approval queue'],
  ['Manual adjustments','FP&A','Typed in','Each cycle','08.01','n Not built','Adjustment screen'],
  ['FAFB','FP&A','Typed in','Each cycle','10.xx','n Not built','Input screen']
 ];

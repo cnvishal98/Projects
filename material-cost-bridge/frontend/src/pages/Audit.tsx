@@ -22,7 +22,7 @@ export default function AuditPage() {
 
   return (
     <>
-      <PageTitle title="Audit log" sub="Every load, edit, approval and stage change: who, when, what changed from and to, and why. Newest first."
+      <PageTitle title="Audit log" sub="Every load, edit and cycle change: who, when, what changed from and to, and why. Newest first."
         right={plan.kind === "api" ? <DownloadMenu url="/api/download/audit" /> : undefined} />
       <label className="mb-4 flex h-9 w-80 max-w-full items-center gap-2 rounded-[9px] border border-line-strong bg-surface px-3 shadow-card">
         <Search className="size-4 text-muted" />
@@ -30,7 +30,7 @@ export default function AuditPage() {
       </label>
       <section className="card overflow-x-auto">
         {!recs ? <div className="skeleton m-4 h-40" /> : shown.length === 0 ? (
-          <p className="px-5 py-10 text-center text-[13.5px] text-muted">{recs.length ? "No entries match." : "Nothing has changed yet. Edits, loads, approvals and stage changes will appear here."}</p>
+          <p className="px-5 py-10 text-center text-[13.5px] text-muted">{recs.length ? "No entries match." : "Nothing has changed yet. Edits, loads and cycle changes will appear here."}</p>
         ) : (
           <table className="w-full min-w-[760px] text-[13px]">
             <thead><tr className="border-b border-line bg-surface-2/60 text-left text-[12px] text-muted">

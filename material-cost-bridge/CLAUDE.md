@@ -21,8 +21,8 @@ Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Ja
 The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
 material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
 
-**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (7 stages), file loads
-with checks and preview, buyer input, price approvals, audit log (`backend/app/workspace.py`, screens in
+**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
+approvals, as in Anaplan), file loads with checks and preview, buyer input, read-only price validation list, audit log (`backend/app/workspace.py`, screens in
 `frontend/src/pages/`). Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
 JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in yet (role picker; role trusted). The demo build runs the backend's Python in the browser
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),

@@ -1,4 +1,4 @@
-"""Planning workspace: cycle workflow, file loads, planner edits, approvals and audit (made-up demo data)."""
+"""Planning workspace: cycle workflow, file loads, planner edits, price validation and audit (made-up demo data)."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _price(w, key, q, cycle="Oct-26"):
 
 def test_seeded_states(w):
     st = {c["cycle"]: c["state"] for c in w.info()["cycles"]}
-    assert st == {"Nov-25": "closed", "Feb-26": "closed", "Aug-26": "closed", "Oct-26": "buyer_input"}
+    assert st == {"Nov-25": "closed", "Feb-26": "closed", "Aug-26": "closed", "Oct-26": "open"}
     assert w.dataset().is_demo
 
 
@@ -66,9 +66,15 @@ def test_load_preview_and_accept(w):
     mine.loc[mine.index[0], "forecast_volume"] = "123"
     mine = mine.iloc[:-1]
     raw = mine.to_csv(index=False).encode()
-    # Oct-26 is in buyer input, so transactions are closed: preview shows the reason, accept is refused
+    # Oct-26 is open: the preview shows the changes and the load is accepted
     p = w.preview("forecast_volume", "fv.csv", raw, "dan", "data")
-    assert p["counts"]["changed"] == 1 and p["counts"]["removed"] == 1 and p["error_count"] == 1
+    assert p["counts"]["changed"] == 1 and p["counts"]["removed"] == 1 and p["error_count"] == 0
+    w.accept(p["id"], "dan", "data")
+    # Aug-26 is closed: a load into it is shown with the reason and refused
+    aug = fv[fv.cycle == "Aug-26"].copy()
+    aug.loc[aug.index[0], "forecast_volume"] = "123"
+    p = w.preview("forecast_volume", "fv.csv", aug.to_csv(index=False).encode(), "dan", "data")
+    assert p["error_count"] >= 1
     with pytest.raises(DataError):
         w.accept(p["id"], "dan", "data")
     # bad file: unknown key and a text volume
@@ -91,27 +97,23 @@ def test_load_preview_and_accept(w):
     assert w.audit()[0]["action"] == "load"
 
 
-def test_validation_approval_and_lock(w):
-    with pytest.raises(Denied, match="Validation"):
-        w.decide("Oct-26", "k", "q", "approve", "", "al", "approver")
-    w.act("Oct-26", "start_validation", "fp", "fpa")
-    open_ = [f for f in w.flags("Oct-26")["flags"] if f["status"] == "open"]
-    assert open_ and all(f["coc_outlier"] or f["nmci_outlier"] for f in open_)
-    with pytest.raises(DataError, match="not approved"):
-        w.act("Oct-26", "lock", "fp", "fpa")
-    f0 = open_[0]
-    with pytest.raises(DataError, match="fix"):
-        w.decide("Oct-26", f0["key"], f0["quarter"], "send_back", "", "al", "approver")
-    w.decide("Oct-26", f0["key"], f0["quarter"], "send_back", "check the contract", "al", "approver")
-    assert next(f for f in w.flags("Oct-26")["flags"] if f["key"] == f0["key"] and f["quarter"] == f0["quarter"])["status"] == "sent_back"
-    for f in open_:
-        w.decide("Oct-26", f["key"], f["quarter"], "approve", "", "al", "approver")
-    excluded = w.dataset().rows.query("cycle == 'Oct-26'").price_validation.sum()
-    assert excluded == 0                                         # approved prices are no longer excluded
+def test_price_validation_and_lock(w):
+    # the switch is on for Oct-26: prices outside the limits are listed (read-only) and left out of the bridge
+    out = w.flags("Oct-26")
+    assert out["validation_on"] and out["flags"]
+    assert all(f["coc_outlier"] or f["nmci_outlier"] for f in out["flags"])
+    assert w.dataset().rows.query("cycle == 'Oct-26'").price_validation.sum() > 0
+    f0 = out["flags"][0]
+    with pytest.raises(Denied):
+        w.act("Oct-26", "lock", "b", "buyer")
     w.act("Oct-26", "lock", "fp", "fpa")
     with pytest.raises(Denied):
         w.upsert("overrides", {"cycle": "Oct-26", "key": f0["key"], "quarter": f0["quarter"], "override_price_oc": "1"}, "x", "b", "buyer")
+    w.act("Oct-26", "unlock", "fp", "fpa")
+    w.upsert("overrides", {"cycle": "Oct-26", "key": f0["key"], "quarter": f0["quarter"], "override_price_oc": "1"}, "x", "b", "buyer")
+    w.act("Oct-26", "lock", "fp", "fpa")
     w.act("Oct-26", "close", "fp", "fpa")
+    assert w.state_of("Oct-26") == "closed"
     frozen = _price(w, f0["key"], f0["quarter"])
     k = w.tables["gli_parameters"].copy()
     k["percentage"] = "0.5"
@@ -119,22 +121,27 @@ def test_validation_approval_and_lock(w):
     assert _price(w, f0["key"], f0["quarter"]) == frozen              # closed cycle keeps its frozen numbers
 
 
+def test_old_stages_read_as_open(w):
+    cs = w.store.read_doc("cycle_state", {})
+    cs["Oct-26"]["state"] = "validation"
+    w.store.write_doc("cycle_state", cs)
+    assert w.state_of("Oct-26") == "open"
+
+
 def test_new_cycle_needs_data_before_calculation(w):
     with pytest.raises(Denied):
         w.new_cycle("Dec-26", "2026-12", 7, None, "b", "buyer")
     out = w.new_cycle("Dec-26", "2026-12", 7, "Oct-26", "fp", "fpa")
     assert out["copied"]["commodity_buyer_input"] > 0
-    assert w.state_of("Dec-26") == "setup" and "Dec-26" not in w.dataset().cycles
-    w.act("Dec-26", "start_loading", "fp", "fpa")
+    assert w.state_of("Dec-26") == "open" and "Dec-26" not in w.dataset().cycles
     with pytest.raises(DataError, match="no data yet"):
-        w.act("Dec-26", "calculate", "fp", "fpa")
+        w.act("Dec-26", "lock", "fp", "fpa")
     for n in ("forecast_volume", "fx", "commodity_prices"):
         df = w.tables[n]
         p = w.preview(n, f"{n}.csv", df[df.cycle == "Oct-26"].assign(cycle="Dec-26").to_csv(index=False).encode(), "d", "admin")
         assert p["counts"]["added"] == p["counts"]["rows"] and not p["errors"], p["errors"]
         w.accept(p["id"], "d", "admin")
-    w.act("Dec-26", "calculate", "fp", "fpa")
-    assert "Dec-26" in w.dataset().cycles
+    assert "Dec-26" in w.dataset().cycles                              # calculated as soon as its data is in
 
 
 def test_file_store_round_trip(tmp_path, base):
@@ -145,6 +152,6 @@ def test_file_store_round_trip(tmp_path, base):
     s.write_doc("cycle_state", base.store.read_doc("cycle_state", {}))
     s.write_doc("meta", base.store.read_doc("meta", {}))
     w1 = Workspace(s)
-    w1.act("Oct-26", "start_validation", "fp", "fpa")
+    w1.act("Oct-26", "lock", "fp", "fpa")
     w2 = Workspace(FileStore(tmp_path))
-    assert w2.state_of("Oct-26") == "validation" and w2.audit()[0]["action"] == "cycle"
+    assert w2.state_of("Oct-26") == "locked" and w2.audit()[0]["action"] == "cycle"

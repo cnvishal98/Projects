@@ -23,9 +23,7 @@ export function Toasts({ items, onClose }: { items: Toast[]; onClose: (id: numbe
 }
 
 const TONE: Record<State, string> = {
-  setup: "bg-surface-2 text-ink-2 ring-line", loading: "bg-surface-2 text-ink-2 ring-line",
-  calculated: "bg-fav-soft text-fav-text ring-fav/25", buyer_input: "bg-warn-soft text-warn-text ring-warn-text/25",
-  validation: "bg-warn-soft text-warn-text ring-warn-text/25", locked: "bg-surface-3 text-ink ring-line-strong",
+  open: "bg-fav-soft text-fav-text ring-fav/25", locked: "bg-surface-3 text-ink ring-line-strong",
   closed: "bg-surface-2 text-muted ring-line",
 };
 export function StateChip({ state }: { state: State }) {

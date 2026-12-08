@@ -11,20 +11,20 @@ import BridgePage from "./pages/Bridge";
 const CyclesPage = lazy(() => import("./pages/Cycles"));
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
-const ApprovalsPage = lazy(() => import("./pages/Approvals"));
+const PriceChecksPage = lazy(() => import("./pages/PriceChecks"));
 const AuditPage = lazy(() => import("./pages/Audit"));
 
 const TABS = [
   { id: "cycles", label: "Cycles" },
   { id: "data", label: "Data" },
   { id: "input", label: "Buyer input" },
-  { id: "approvals", label: "Approvals" },
+  { id: "prices", label: "Price validation" },
   { id: "bridge", label: "Bridge" },
   { id: "audit", label: "Audit log" },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 const DEMO = source.kind === "demo";
-const PEOPLE: Record<Role, string> = { admin: "Mo", data: "Dana", analyst: "Arjun", buyer: "Bea", approver: "Alex", fpa: "Fran", viewer: "Val" };
+const PEOPLE: Record<Role, string> = { admin: "Mo", data: "Dana", analyst: "Arjun", buyer: "Bea", fpa: "Fran", viewer: "Val" };
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
@@ -116,7 +116,7 @@ export default function App() {
                 {tab === "cycles" && <CyclesPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
-                {tab === "approvals" && <ApprovalsPage />}
+                {tab === "prices" && <PriceChecksPage />}
                 {tab === "audit" && <AuditPage />}
               </Suspense>
             )}

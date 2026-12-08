@@ -34,7 +34,7 @@ export default function CyclesPage() {
   return (
     <>
       <PageTitle title="Forecast cycles"
-        sub="Each cycle moves through seven stages. The stage decides who can change what: data loads while Loading, buyer edits while Buyer input, approvals while Validation."
+        sub="Each cycle is Open (loads and buyer edits allowed, recalculated on every change), Locked (no edits; FP&A reviews; can be unlocked) or Closed (numbers frozen, base for the next cycle)."
         right={<Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setCreating(true)}
           disabled={!canDo(["fpa"], actor.role)} title={canDo(["fpa"], actor.role) ? undefined : "Only FP&A or the model owner can start a cycle"}>Start a new cycle</Button>} />
 
@@ -61,7 +61,7 @@ export default function CyclesPage() {
           <section className="card p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h2 className="text-[20px] font-semibold tracking-tight">{c.cycle} is in <span className="text-warn-text">{STATE_LABEL[c.state]}</span></h2>
+                <h2 className="text-[20px] font-semibold tracking-tight">{c.cycle} is <span className="text-warn-text">{STATE_LABEL[c.state]}</span></h2>
                 <p className="mt-1 max-w-2xl text-[14px] text-ink-2">{STATE_HELP[c.state]}{c.frozen ? " Its numbers are frozen as they were at close." : ""}</p>
               </div>
               <Busy on={!!busy} text={busy === "calculate" ? "Running the calculation…" : "Working…"} />

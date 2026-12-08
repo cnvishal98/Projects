@@ -39,7 +39,7 @@ differed from the earlier written summary, the blueprint wins; those points are 
 *(blueprint)* **Currency gates:** Direct FX is 0 when OC = LC, Embedded FX is 0 when OC ≠ LC, and both are 0 when either
 spend is 0 (churn: either price), in all three modules. In YOY the gate uses the PY quarter's own price/spend.
 
-**Price Validation = 1** (COC or NMCI outlier without approval): Price, Direct, Embedded and NMCI are 0. Volume is **not**
+**Price Validation = 1** (COC or NMCI outlier): Price, Direct, Embedded and NMCI are 0. Volume is **not**
 gated in any module, but because current spend is 0 it falls back to *Base spend − 0*: the outlier's whole base spend shows
 as a Volume saving, and its forecast spend is left out of Current spend. The app shows that amount as
 "Excluded by price validation" (`excluded_spend`, not an Anaplan line item).
@@ -93,7 +93,7 @@ forecast price, source and CC volume become the next cycle's snapshot (05.10 / 0
 **Price validation:** only where the key's Price Validation Applicability (02.01) is on, in forecast quarters.
 Applicability = 01.01 *Apply Price Validation* on AND (Finished Products: 02.11 Country × Market flag; otherwise:
 02.10 Country-PC flag AND **Top GLI** — Tail lines are never validated). NMCIa = COC NMCI
-before validation and **without the code churn branch**. Outlier = no approval and CoC movement % (0 when there is no
+before validation and **without the code churn branch**. Outlier = CoC movement % (0 when there is no
 previous-cycle price) or NMCIa outside the 03.11 (Country-PC) or 03.12 (Country × Market, Finished Products) band.
 
 **Code churn:** Consider GLI Code Churn on, GLI not excluded, GLI Type COC (or YOY), and *not* a deviation: Deviation % =
@@ -112,7 +112,7 @@ current price ÷ WAP − 1 (0 if either is 0) inside the 03.10 Min/Max Deviation
 | Heavy Cycle? | on (Aug 26 is also heavy) | `cycles.heavy` (one value per cycle) |
 | Model Logic | on | `cycles.model_logic` (off → no index) |
 | Consider GLI Code Churn | on | `cycles.consider_gli_code_churn` |
-| **Apply Price Validation** | **off** | `cycles.apply_price_validation` (off → no key is checked). The demo has it **on** in every cycle so the approval workflow has prices to approve |
+| **Apply Price Validation** | **off** | `cycles.apply_price_validation` (off → no key is checked). The demo has it **on** in every cycle, so the Price validation screen has prices to show. There is no approval step: an outlier stays out of the bridge until its price or the limits change |
 | Lock RMPM / Lock CM | off | write access only; no effect on calculations |
 
 In Anaplan only the current cycle is calculated; earlier cycles exist as snapshots (05.xx). The engine recalculates each

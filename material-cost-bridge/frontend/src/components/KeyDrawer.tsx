@@ -119,8 +119,7 @@ export function KeyDrawer({ keyId, lines, selected, mode, sign, onClose }: {
                         <td className="tnum whitespace-nowrap px-3 py-2 text-right font-semibold text-ink">{num4(r.forecast_price)}</td>
                         <td className="tnum whitespace-nowrap px-3 py-2 text-right">{r.prev_price_oc ? pct(r.coc_movement) : "–"}</td>
                         <td className="whitespace-nowrap px-3 py-2 text-right">
-                          {r.approved ? <Badge tone="ok">Approved</Badge>
-                            : r.coc_outlier || r.nmci_outlier ? <Badge tone="warn">{[r.coc_outlier && "CoC", r.nmci_outlier && "NMCI"].filter(Boolean).join(" + ")} outlier</Badge>
+                          {r.coc_outlier || r.nmci_outlier ? <Badge tone="warn">{[r.coc_outlier && "CoC", r.nmci_outlier && "NMCI"].filter(Boolean).join(" + ")} outlier</Badge>
                             : <span className="text-muted">OK</span>}
                         </td>
                       </tr>
@@ -220,7 +219,7 @@ function SourceTag({ s }: { s: string }) {
 function causeText(c: string): string {
   return ({
     "Code churn": "The Anaplan code-churn rule sets Volume to −current spend − price impact, so the weighted-average base spend is not allocated.",
-    "Excluded by price validation": "This key failed the CoC or NMCI outlier check without a price deviation approval. Anaplan sets its current price and spend to 0, so Price, FX and NMCI are 0 and the base spend shows as a Volume saving (in quarter on quarter, as Unexplained).",
+    "Excluded by price validation": "This key failed the CoC or NMCI outlier check (Price validation tab). Anaplan sets its current price and spend to 0, so Price, FX and NMCI are 0 and the base spend shows as a Volume saving (in quarter on quarter, as Unexplained).",
     "New key": "There is no comparison spend. In this mode the Anaplan rules do not allocate the full change.",
     "Discontinued key": "There is no current spend. The Anaplan rules do not allocate the full change in this mode.",
   } as Record<string, string>)[c] ?? "Actual spend differs slightly from actual price × volume.";
