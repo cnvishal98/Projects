@@ -339,6 +339,94 @@ def download_flags(cycle: str, format: Fmt = "xlsx"):
                  _stamp(f"Prices outside the validation limits for {cycle} (left out of the bridge)"))
 
 
+# ---------- master and transaction data at 5 Key level (database; paged, never sent whole) ----------
+MAX_MASTER_UPLOAD = 400 * 1024 * 1024
+_md: dict[str, Any] = {}
+_md_lock = __import__("threading").Lock()
+
+
+def master():
+    from app import master as m
+    with _md_lock:
+        return _master_open(m)
+
+
+def _master_open(m):
+    if "db" not in _md:
+        _env_file()
+        if os.environ.get("MCB_STORE") == "memory":
+            import tempfile
+            _md["db"] = m.MasterDB(path=Path(tempfile.mkdtemp(prefix="mcb-md-")) / "master.sqlite")
+        elif os.environ.get("MCB_DATABASE_URL"):
+            _md["db"] = m.MasterDB(url=os.environ["MCB_DATABASE_URL"])
+        else:
+            _md["db"] = m.MasterDB(path=ROOT / "master.sqlite")
+        _md["job"] = m.Job()
+    return _md["db"], _md["job"]
+
+
+@app.get("/api/master")
+def master_tables():
+    db, job = master()
+    return {"tables": db.tables(), "job": job.status(), "checks": db.checks(), "summary": db.summary()}
+
+
+@app.get("/api/master/job")
+def master_job():
+    return master()[1].status()
+
+
+@app.post("/api/master/import")
+async def master_import(files: list[UploadFile] = File(...)):
+    """Anaplan page exports (.xlsx). Saved to temporary files, then read in the background; poll /api/master/job."""
+    import tempfile
+    from app import master as m
+    db, job = master()
+    saved: list[tuple[str, Path]] = []
+    try:
+        for f in files:
+            name = f.filename or "upload.xlsx"
+            if not excel.is_xlsx(name):
+                raise HTTPException(400, f"{name}: load the Excel export (.xlsx).")
+            fd, tmp = tempfile.mkstemp(suffix=".xlsx", prefix="mcb-import-")
+            size = 0
+            with os.fdopen(fd, "wb") as out:
+                while chunk := await f.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_MASTER_UPLOAD:
+                        raise HTTPException(413, f"{name} is larger than 400 MB.")
+                    out.write(chunk)
+            saved.append((name, Path(tmp)))
+        return job.start(db, saved)
+    except (HTTPException, m.ImportError_) as e:
+        for _, p in saved:
+            p.unlink(missing_ok=True)
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/master/{name}")
+def master_page(name: str, q: str = "", offset: int = 0, limit: int = 100):
+    try:
+        return master()[0].page(name, q, offset, limit)
+    except KeyError:
+        raise HTTPException(404, f"No table '{name}'.") from None
+
+
+@app.get("/api/download/master/{name}")
+def master_download(name: str, format: Literal["xlsx", "csv"] = "csv"):
+    from app import master as m
+    if name not in m.SCHEMA or m.SCHEMA[name][1] == "hidden":
+        raise HTTPException(404, f"No table '{name}'.")
+    db = master()[0]
+    if format == "csv":
+        return Response(m.to_csv_bytes(db, name), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+    return Response(m.to_xlsx_bytes(db, name), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'})
+
+
 @app.get("/api/download/audit")
 def download_audit(format: Fmt = "xlsx", table: str | None = None, cycle: str | None = None):
     import pandas as pd

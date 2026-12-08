@@ -13,10 +13,12 @@ const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
 const PriceChecksPage = lazy(() => import("./pages/PriceChecks"));
 const AuditPage = lazy(() => import("./pages/Audit"));
+const MasterDataPage = lazy(() => import("./pages/MasterData"));
 
 const TABS = [
+  { id: "master", label: "Master data" },
   { id: "cycles", label: "Cycles" },
-  { id: "data", label: "Data" },
+  { id: "data", label: "Model inputs" },
   { id: "input", label: "Buyer input" },
   { id: "prices", label: "Price validation" },
   { id: "bridge", label: "Bridge" },
@@ -27,7 +29,7 @@ const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
-  return (TABS.find((t) => t.id === h)?.id ?? "cycles") as Tab;
+  return (TABS.find((t) => t.id === h)?.id ?? (DEMO ? "cycles" : "master")) as Tab;
 };
 // No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {
@@ -114,6 +116,7 @@ export default function App() {
           <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
+                {tab === "master" && <MasterDataPage />}
                 {tab === "cycles" && <CyclesPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
