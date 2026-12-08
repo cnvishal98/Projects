@@ -12,6 +12,7 @@ there is no sign-in yet, so the role is trusted as given.
 
 from __future__ import annotations
 
+import json
 import mimetypes
 import os
 import time
@@ -20,6 +21,7 @@ from typing import Any, Literal
 
 from fastapi import Body, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
@@ -27,6 +29,7 @@ from app import service
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
 app = FastAPI(title="Material Cost Bridge API", version="0.2.0")
+app.add_middleware(GZipMiddleware, minimum_size=2000)   # the Bridge figures shrink from about 1.1 MB to under 200 kB
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -94,8 +97,18 @@ def meta():
 
 @app.get("/api/lines")
 def lines(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = Query(default=None)):
-    return guard(lambda: {"mode": mode, "current": current, "base": base if mode == "coc" else None,
-                          "lines": ds().lines(mode, current, base)})
+    # Kept, already encoded, until the next recalculation makes a new dataset: the Bridge asks for the same
+    # comparisons again and again, and building plus encoding one takes about half a second on a laptop.
+    d, base = ds(), (base if mode == "coc" else None)
+    cache = state.setdefault("lines_cache", {})
+    if cache.get("ds") is not d:
+        cache.clear()
+        cache["ds"] = d
+    k = (mode, current, base)
+    if k not in cache:
+        body = guard(lambda: {"mode": mode, "current": current, "base": base, "lines": d.lines(mode, current, base)})
+        cache[k] = json.dumps(body, default=str, allow_nan=False).encode()
+    return Response(cache[k], media_type="application/json")
 
 
 @app.post("/api/upload")
