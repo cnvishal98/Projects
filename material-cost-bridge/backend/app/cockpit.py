@@ -1,0 +1,484 @@
+"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).
+
+For a cycle, every key in the 5 Key master gets a price for each quarter:
+
+    actualised quarter   the actual OC price of that quarter (read-only)
+    forecast quarter     the first that applies, in this order (PRECEDENCE):
+                         Override        the buyer's override price for that key and quarter
+                         CPE             the CPE price of this cycle (non-zero)
+                         Previous cycle  the forecast price of the previous cycle for the same quarter (when that cycle's
+                                         data is loaded and its price was not Missing)
+                         Last actual     first forecast quarter only: the latest non-zero actual price
+                         Previous quarter later quarters: the price of the quarter before
+                         Missing         none of the above
+
+Actualised quarters are the quarters in the cycle's actuals; forecast quarters run from the next quarter to Q4 of the
+following year. Prices are in the key's original currency (OC).
+
+Exceptions on a key (any forecast quarter):
+    Missing price     the price source is Missing
+    QoQ exception     the price moves more than the QoQ limit against the quarter before (first forecast quarter: the
+                      latest actual price)
+    CoC exception     the price differs more than the CoC limit from the previous cycle's price for that quarter
+
+Lines: Top / Tail from the key's GLI classification; New = no actual volume in the last four actualised quarters,
+otherwise Existing.
+
+Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when
+and why. Results per cycle are cached until the data or an override changes.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import threading
+
+from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter
+
+PRECEDENCE = [
+    ("Override", "The buyer's override price for the key and quarter."),
+    ("CPE", "The CPE price loaded for this cycle (non-zero)."),
+    ("Previous cycle", "The previous cycle's forecast price for the same quarter."),
+    ("Last actual", "First forecast quarter only: the latest non-zero actual price."),
+    ("Previous quarter", "Later quarters: the price of the quarter before."),
+    ("Missing", "No price from any of the above."),
+]
+SOURCES = ["Actual", *[p[0] for p in PRECEDENCE]]
+ATTRS = ["key", "gli_code", "description", "site_code", "site", "country", "supplier", "buyer", "network", "pt", "pc",
+         "uom", "incoterm_code", "oc", "gli_classification"]
+FILTERS = ["buyer", "network", "pt", "pc", "site", "country", "supplier", "gli_classification"]
+EXCEPTIONS = {"missing": "Missing price", "qoq": "QoQ exception", "coc": "CoC exception", "override": "Has an override"}
+DEFAULT_LIMIT = 0.10
+MAX_FORECAST_QUARTERS = 9
+
+
+class InputError(Exception):
+    pass
+
+
+def qlabel(y: int, q: int) -> str:
+    return f"FY{y % 100:02d}-Q{q}"
+
+
+def qnext(qs: str, n: int = 1) -> str:
+    y, q = _qkey(qs)
+    i = y * 4 + (q - 1) + n
+    return qlabel(i // 4, i % 4 + 1)
+
+
+def _num(v) -> float | None:
+    """'1.234,5' / '1,234.5' / '12,5' / 12.5 -> float; '' -> None."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace("\xa0", "").replace(" ", "")
+    if not s:
+        return None
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".") if s.count(",") == 1 else s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        raise InputError(f"'{v}' is not a number.") from None
+
+
+def _rel(a: float, b: float) -> float | None:
+    return (a / b - 1) if a and b else None
+
+
+class Cockpit:
+    def __init__(self, db: MasterDB):
+        self.db = db
+        self._cache: dict[tuple, dict] = {}
+        self._lock = threading.RLock()
+        with db.tx() as s:
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
+                 "reason text, by_user text, at text)")
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")
+
+    # ----- data -----
+    def _stamp(self) -> tuple:
+        """Changes whenever a table is loaded. Overrides are applied to the cached result as they are saved."""
+        return tuple(self.db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0])
+
+    def cycles(self) -> list[str]:
+        return self.db.cycles()
+
+    def compute(self, cycle: str) -> dict:
+        with self._lock:
+            stamp = self._stamp()
+            if self._cache.get("stamp") != stamp:
+                self._cache = {"stamp": stamp}
+            if cycle not in self._cache:
+                self._cache[cycle] = self._compute(cycle)
+            return self._cache[cycle]
+
+    def _previous_cycle(self, cycle: str) -> str | None:
+        earlier = [c for c in self.db.cycles() if _ckey(c) < _ckey(cycle)]
+        return earlier[-1] if earlier else None
+
+    def _compute(self, cycle: str) -> dict:
+        db = self.db
+        acts: dict[str, dict[str, tuple[float, float, float]]] = {}
+        for k, q, vol, price, spend in db._q(
+                "SELECT key, quarter, volume, oc_price, eur_spend FROM md_actuals WHERE cycle = ?", (cycle,)):
+            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0)
+        cpe: dict[str, dict[str, float]] = {}
+        for k, q, p in db._q("SELECT key, quarter, cpe_price_oc FROM md_cpe WHERE cycle = ?", (cycle,)):
+            if p:
+                cpe.setdefault(k, {})[q] = p
+        ovr: dict[str, dict[str, float]] = {}
+        for k, q, p in db._q("SELECT key, quarter, price_oc FROM md_bi_override WHERE cycle = ?", (cycle,)):
+            ovr.setdefault(k, {})[q] = p
+
+        act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)
+        cpe_q = sorted({q for d in cpe.values() for q in d}, key=_qkey)
+        first = qnext(act_q[-1]) if act_q else cpe_q[0] if cpe_q else None
+        fq: list[str] = []
+        if first:
+            last = qlabel(_qkey(first)[0] + 1, 4)
+            if cpe_q and _qkey(cpe_q[-1]) > _qkey(last):
+                last = cpe_q[-1]
+            q = first
+            while _qkey(q) <= _qkey(last) and len(fq) < MAX_FORECAST_QUARTERS:
+                fq.append(q)
+                q = qnext(q)
+        hist = act_q[-4:]
+
+        prev = self._previous_cycle(cycle)
+        prev_prices: dict[str, dict[str, float]] = {}
+        if prev:
+            pr = self.compute(prev)
+            idx = {q: i for i, q in enumerate(pr["quarters"])}
+            for k, row in pr["rows"].items():
+                d = {q: row["price"][idx[q]] for q in fq if q in idx and row["src"][idx[q]] not in ("Missing", "Actual")
+                     and row["price"][idx[q]]}
+                if d:
+                    prev_prices[k] = d
+
+        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "act_q": act_q, "hist": hist, "fq": fq,
+               "quarters": [*hist, *fq]}
+        rows = {a["key"]: self._row(ctx, a) for a in (dict(zip(ATTRS, rec)) for rec in db._q(
+            f"SELECT {', '.join(ATTRS)} FROM md_five_key"))}
+        return {"cycle": cycle, "previous": prev if prev_prices else None, "previous_cycle": prev,
+                "quarters": ctx["quarters"], "actualised": hist, "forecast": fq, "rows": rows, "ctx": ctx}
+
+    @staticmethod
+    def _row(ctx: dict, a: dict) -> dict:
+        k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]
+        ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})
+        ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
+        price = [ka.get(q, (0, 0, 0))[1] for q in hist]
+        src = ["Actual"] * len(hist)
+        latest = next((ka[q][1] for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), 0.0)
+        before = latest
+        flags = set()
+        for i, q in enumerate(fq):
+            if q in ko:
+                p, s = ko[q], "Override"
+                flags.add("override")
+            elif kc.get(q):
+                p, s = kc[q], "CPE"
+            elif kp.get(q):
+                p, s = kp[q], "Previous cycle"
+            elif before:
+                p, s = before, ("Last actual" if i == 0 else "Previous quarter")
+            else:
+                p, s = 0.0, "Missing"
+                flags.add("missing")
+            price.append(p)
+            src.append(s)
+            before = p
+        cls = (a["gli_classification"] or "").upper()
+        return {
+            **{c: a[c] for c in ATTRS},
+            "tier": "Top" if "TOP" in cls else "Tail" if "TAIL" in cls else "",
+            "new": not any(ka.get(q, (0,))[0] for q in hist),
+            "spend_4q": sum(ka.get(q, (0, 0, 0))[2] for q in hist),
+            "volume_4q": sum(ka.get(q, (0,))[0] for q in hist),
+            "latest_actual": latest,
+            "price": price, "src": src,
+            "cpe": [kc.get(q, 0.0) for q in quarters],
+            "prev": [kp.get(q, 0.0) for q in quarters],
+            "override": [ko.get(q) for q in quarters],
+            "flags": flags,
+        }
+
+    def _apply_overrides(self, cycle: str, changes: list[dict]) -> None:
+        """Updates the cached result for the changed keys only; later cycles (which read this one) are recalculated."""
+        with self._lock:
+            res = self._cache.get(cycle)
+            if res is None:
+                return
+            ctx = res["ctx"]
+            for c in changes:
+                d = ctx["ovr"].setdefault(c["key"], {})
+                if c["new"] is None:
+                    d.pop(c["quarter"], None)
+                else:
+                    d[c["quarter"]] = c["new"]
+            for k in {c["key"] for c in changes}:
+                res["rows"][k] = self._row(ctx, res["rows"][k])
+            for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:
+                del self._cache[other]
+
+    # ----- exceptions with limits -----
+    @staticmethod
+    def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:
+        f = set(r["flags"])
+        before = r["latest_actual"]
+        for i in range(nh, len(r["price"])):
+            p = r["price"][i]
+            m = _rel(p, before)
+            if m is not None and abs(m) > qoq_lim:
+                f.add("qoq")
+            c = _rel(p, r["prev"][i])
+            if c is not None and abs(c) > coc_lim:
+                f.add("coc")
+            before = p
+        return f
+
+    # ----- the screen -----
+    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
+             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
+             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
+        if cycle not in self.cycles():
+            raise InputError(f"No transaction data is loaded for cycle '{cycle}'.")
+        res = self.compute(cycle)
+        nh = len(res["actualised"])
+        filters = {k: v for k, v in (filters or {}).items() if k in FILTERS and v}
+        terms = [t for t in q.lower().split() if t]
+
+        base = []           # keys that pass the attribute filters (the KPIs count these)
+        for r in res["rows"].values():
+            if any((r[k] or "") != v for k, v in filters.items()):
+                continue
+            if terms:
+                hay = " ".join(str(r[c] or "") for c in ATTRS).lower()
+                if not all(t in hay for t in terms):
+                    continue
+            base.append((r, self._flags(r, nh, qoq_limit, coc_limit)))
+
+        kpi = self._kpis(base)
+        shown = [(r, f) for r, f in base
+                 if (not exception or exception in f)
+                 and (not source or source in r["src"][nh:])
+                 and (not tier or r["tier"] == tier)
+                 and (not status or (status == "new") == r["new"])]
+        if sort == "key":
+            shown.sort(key=lambda x: x[0]["key"])
+        elif sort == "exceptions":
+            shown.sort(key=lambda x: (-len(x[1] - {"override"}), -x[0]["spend_4q"]))
+        else:
+            shown.sort(key=lambda x: -x[0]["spend_4q"])
+        limit = max(1, min(int(limit), 200))
+        page = shown[max(0, offset): offset + limit]
+        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
+        for r, _ in base:
+            for s in r["src"][nh:]:
+                mix[s] += 1
+        return {
+            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
+            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
+            "kpis": kpi, "source_mix": mix, "total": len(shown), "offset": offset,
+            "rows": [self._out(r, f) for r, f in page],
+            "options": self._options_cached(res, filters),
+            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
+            "limits": {"qoq": qoq_limit, "coc": coc_limit},
+        }
+
+    @staticmethod
+    def _out(r: dict, f: set[str]) -> dict:
+        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
+                "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
+                "price": r["price"], "src": r["src"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
+                "flags": sorted(f)}
+
+    @staticmethod
+    def _kpis(base: list[tuple[dict, set[str]]]) -> list[dict]:
+        groups = [
+            ("Total lines", lambda r, f: True),
+            ("New lines", lambda r, f: r["new"]),
+            ("Existing lines", lambda r, f: not r["new"]),
+            ("Top lines", lambda r, f: r["tier"] == "Top"),
+            ("Tail lines", lambda r, f: r["tier"] == "Tail"),
+            ("QoQ exception", lambda r, f: "qoq" in f),
+            ("CoC exception", lambda r, f: "coc" in f),
+            ("Missing price", lambda r, f: "missing" in f),
+            ("Overridden", lambda r, f: "override" in f),
+        ]
+        out = []
+        for name, test in groups:
+            hit = [r for r, f in base if test(r, f)]
+            out.append({"name": name, "lines": len(hit), "spend_4q": round(sum(r["spend_4q"] for r in hit), 2)})
+        return out
+
+    def _options_cached(self, res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
+        cache = res.setdefault("options", {})
+        k = tuple(sorted(filters.items()))
+        if k not in cache:
+            cache[k] = self._options(res, filters)
+        return cache[k]
+
+    @staticmethod
+    def _options(res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
+        """Values for each filter among keys matching the *other* filters, so the lists narrow as you pick."""
+        out: dict[str, set[str]] = {k: set() for k in FILTERS}
+        for r in res["rows"].values():
+            for k in FILTERS:
+                if all((r[o] or "") == v for o, v in filters.items() if o != k):
+                    if r[k]:
+                        out[k].add(r[k])
+        return {k: sorted(v) for k, v in out.items()}
+
+    def key_detail(self, cycle: str, key: str) -> dict:
+        res = self.compute(cycle)
+        r = res["rows"].get(key)
+        if not r:
+            raise InputError(f"Key '{key}' is not in the 5 Key master.")
+        hist = {q: v for q, v in self.db._q("SELECT quarter, oc_price FROM md_actuals WHERE cycle = ? AND key = ?",
+                                                (cycle, key))}
+        log = [dict(zip(["quarter", "price_oc", "reason", "by", "at"], x)) for x in self.db._q(
+            "SELECT quarter, price_oc, reason, by_user, at FROM md_bi_override WHERE cycle = ? AND key = ?", (cycle, key))]
+        return {**self._out(r, self._flags(r, len(res["actualised"]), DEFAULT_LIMIT, DEFAULT_LIMIT)),
+                "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
+                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log}
+
+    # ----- overrides -----
+    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""
+        if not (reason or "").strip():
+            raise InputError("Write a reason for these changes.")
+        res = self.compute(cycle)
+        fq = set(res["forecast"])
+        changes, errors = [], []
+        for i, r in enumerate(rows, 1):
+            k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())
+            try:
+                p = _num(r.get("price"))
+            except InputError as e:
+                errors.append(f"{k or f'row {i}'} {q}: {e}")
+                continue
+            if k not in res["rows"]:
+                errors.append(f"{k or f'row {i}'}: not in the 5 Key master.")
+                continue
+            if q not in fq:
+                errors.append(f"{k} {q}: not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")
+                continue
+            if p is not None and p <= 0:
+                errors.append(f"{k} {q}: a price must be above zero (leave it empty to remove the override).")
+                continue
+            old = res["rows"][k]["override"][res["quarters"].index(q)]
+            if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
+                continue
+            changes.append({"key": k, "quarter": q, "old": old, "new": p})
+        if errors:
+            more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""
+            raise InputError("Nothing was saved. " + " · ".join(errors[:5]) + more)
+        if changes:
+            at = now()
+            with self.db.tx() as s:
+                for c in changes:
+                    s.ex("DELETE FROM md_bi_override WHERE cycle = ? AND key = ? AND quarter = ?", (cycle, c["key"], c["quarter"]))
+                    if c["new"] is not None:
+                        s.ex("INSERT INTO md_bi_override VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (cycle, c["key"], c["quarter"], c["new"], reason.strip(), user, at))
+            self._apply_overrides(cycle, changes)
+        return changes
+
+    def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:
+        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price)
+        or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or dot."""
+        res = self.compute(cycle)
+        table = _read_table(filename, raw)
+        if not table:
+            raise InputError(f"{filename} is empty.")
+        head = [_norm(h) for h in table[0]]
+        kcol = next((i for i, h in enumerate(head) if h in ("5 key", "key", "5key")), None)
+        if kcol is None:
+            raise InputError(f"{filename}: no '5 Key' column in the first row.")
+        qcol = next((i for i, h in enumerate(head) if h in ("quarter", "time", "period")), None)
+        pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)
+        out = []
+        if qcol is not None and pcol is not None:
+            for r in table[1:]:
+                if len(r) > max(kcol, qcol, pcol) and str(r[kcol] or "").strip():
+                    out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol]).strip(), "price": r[pcol]})
+            return out
+        fq = set(res["forecast"])
+        cols = {}
+        only_ovr = any("override" in h for h in head)       # the download: take the override columns only
+        for i, h in enumerate(table[0]):
+            raw_h = str(h or "").strip()
+            m = re.search(r"(FY\d{2}-Q[1-4]|Q[1-4]\s*FY\d{2})", raw_h, re.I)
+            if only_ovr and "override" not in raw_h.lower():
+                continue
+            if m and i != kcol and not re.search(r"cpe|actual|previous|source|calculated|forecast", raw_h, re.I):
+                q = anaplan_quarter(re.sub(r"\s+", " ", m.group(1).upper()))
+                if q in fq:
+                    cols[i] = q
+        if not cols:
+            raise InputError(f"{filename}: no override columns. Use the columns 5 Key, Quarter, Override price, or one "
+                             f"column per forecast quarter ({', '.join(res['forecast'])}).")
+        for r in table[1:]:
+            if len(r) <= kcol or not str(r[kcol] or "").strip():
+                continue
+            for i, q in cols.items():
+                v = r[i] if i < len(r) else None
+                if v is not None and str(v).strip() != "":
+                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v})
+        return out
+
+    def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
+        v = self.view(cycle, **{**kw, "offset": 0, "limit": 200})
+        total = v["total"]
+        rows = []
+        off = 0
+        while off < total:
+            rows += self.view(cycle, **{**kw, "offset": off, "limit": 200})["rows"]
+            off += 200
+        qs, nh = v["quarters"], len(v["actualised"])
+        head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",
+                "New / Existing", "Spend last 4 quarters (EUR)", "Exceptions"]
+        head += [f"{q} Actual price" for q in qs[:nh]]
+        head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]
+        head += [f"{q} Override price" for q in qs[nh:]]
+        out = []
+        for r in rows:
+            out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],
+                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"],
+                        ", ".join(EXCEPTIONS[f] for f in r["flags"]),
+                        *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],
+                        *["" if x is None else x for x in r["override"][nh:]]])
+        return head, out
+
+
+def _norm(h) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(h or "").lower()).strip()
+
+
+def _read_table(filename: str, raw: bytes) -> list[list]:
+    if filename.lower().endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+        try:
+            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        except Exception as e:  # noqa: BLE001
+            raise InputError(f"{filename}: could not open as an Excel workbook.") from e
+        found: list[list] = []
+        for ws in wb.worksheets:                 # the sheet with a 5 Key column (a download also has an 'About' sheet)
+            rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            rows = [r for r in rows if any(c not in (None, "") for c in r)]
+            if rows and any(_norm(h) in ("5 key", "key", "5key") for h in rows[0]):
+                found = rows
+                break
+        wb.close()
+        return found
+    text = raw.decode("utf-8-sig", errors="replace")
+    first = text.splitlines()[0] if text else ""
+    delim = "\t" if "\t" in first else ";" if first.count(";") > first.count(",") else ","
+    return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
