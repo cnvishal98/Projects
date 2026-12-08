@@ -565,6 +565,45 @@ async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str =
     return {**out, "read": len(rows)}
 
 
+@app.post("/api/cockpit/{cycle}/upload/check")
+async def cockpit_upload_check(cycle: str, file: UploadFile = File(...)):
+    """Reads an override file and checks every row without saving: what it would change (prices before and after,
+    later quarters that follow, money) and every row in error with its row number in the file."""
+    from app.cockpit import InputError
+    raw = await file.read()
+    if len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(413, "The file is larger than 50 MB.")
+    try:
+        c = cockpit()
+        rows = c.parse_upload(cycle, file.filename or "upload.csv", raw)
+        if not rows:
+            raise InputError("The file has no override prices (every override cell is empty).")
+        return {"filename": file.filename, "read": len(rows), **c.preview(cycle, rows, max_errors=50_000, with_rows=True)}
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/download/cockpit/{cycle}/template")
+def cockpit_template(cycle: str, request: Request, format: Fmt = "xlsx"):
+    import pandas as pd
+    from app.cockpit import InputError
+    args = {k: v for k, v in dict(request.query_params).items() if k != "format"}
+    try:
+        head, rows = cockpit().template_rows(cycle, **_cockpit_args(args))
+    except InputError as e:
+        raise HTTPException(404, str(e)) from e
+    from app.workspace import now
+    notes = [("Contents", f"Override template, cycle {cycle}: one row per 5 Key and forecast quarter, for the keys in "
+                          f"the filters on the Buyer input screen ({len({r[0] for r in rows}):,} keys)"),
+             ("Downloaded", now()),
+             ("Filling it in", "Type the new price in 'Override price', in the key's own currency (decimal comma or dot). "
+                               "Leave it empty to change nothing; write 'remove' to go back to the calculated price. "
+                               "Other columns are for information and are not read."),
+             ("Loading it", "Buyer input > Upload overrides. Every row is checked first: you see what changes and "
+                            "can download a report of any rows in error before anything is saved.")]
+    return _send({"Override template": pd.DataFrame(rows, columns=head)}, f"override-template-{cycle}", format, notes)
+
+
 @app.get("/api/download/cockpit/{cycle}")
 def cockpit_download(cycle: str, request: Request, format: Fmt = "xlsx"):
     import pandas as pd

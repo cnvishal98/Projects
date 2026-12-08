@@ -96,13 +96,13 @@ def test_override_errors(ck):
 
 def test_upload_long_and_wide(ck):
     long = f"5 Key\tQuarter\tOverride price\n{K1}\tQ2 FY27\t7,25\n".encode()
-    assert ck.parse_upload("Oct-26", "o.txt", long) == [{"key": K1, "quarter": "Q2 FY27", "price": "7,25"}]
+    assert ck.parse_upload("Oct-26", "o.txt", long) == [{"key": K1, "quarter": "Q2 FY27", "price": "7,25", "_row": 2}]
     ck.save_overrides("Oct-26", ck.parse_upload("Oct-26", "o.txt", long), "file", "Ann")
     assert next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K1)["price"][4] == 7.25
     head, rows = ck.export_rows("Oct-26")
     assert "FY27-Q2 Override price" in head and len(rows) == 3
     wide = ("5 Key,FY27-Q3 Forecast price,FY27-Q3 Override price\n" f"{K2},2,3.5\n").encode()
-    assert ck.parse_upload("Oct-26", "w.csv", wide) == [{"key": K2, "quarter": "FY27-Q3", "price": "3.5"}]
+    assert ck.parse_upload("Oct-26", "w.csv", wide) == [{"key": K2, "quarter": "FY27-Q3", "price": "3.5", "_row": 2}]
 
 
 def test_api(tmp_path, monkeypatch):
@@ -257,3 +257,28 @@ def test_price_origin_traced(ck):
     ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": 2}], "x", "Ann")
     r3 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K3)
     assert r3["origin"][2] is None and tuple(r3["origin"][6]) == ("Override", "FY27-Q2", "Oct-26")
+
+
+def test_template_check_and_error_rows(ck):
+    head, rows = ck.template_rows("Oct-26", filters={"buyer": "Buyer 1"})
+    assert head[-1] == "Override price" and len(rows) == 2 * 5            # K1 and K3, five forecast quarters
+    assert rows[1][6] == "FY27-Q1" and rows[1][7] == 9.0 and rows[1][8] == "CPE"
+    ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q3", "price": 4}], "x", "Ann")
+    # the filled template: empty = no change, 'remove' = back to calculated, errors carry the file row
+    lines = ["\t".join(map(str, head))]
+    fill = {("FY27-Q2", K1): "6,5", ("FY27-Q3", K1): "remove", ("FY27-Q4", K1): "abc", ("FY27-Q2", K3): "-1"}
+    for r in rows:
+        r = list(r)
+        r[-1] = fill.get((r[6], r[0]), "")
+        lines.append("\t".join(map(str, r)))
+    lines.append(f"nope\t\t\t\t\t\tFY27-Q1\t\t\t\t\t2")
+    parsed = ck.parse_upload("Oct-26", "t.txt", "\n".join(lines).encode())
+    assert len(parsed) == 5
+    p = ck.preview("Oct-26", parsed, max_errors=10_000, with_rows=True)
+    assert p["changes"] == 2 and {(x["quarter"], x["price"]) for x in p["rows"]} == {("FY27-Q2", 6.5), ("FY27-Q3", "")}
+    errs = {e["row"]: e for e in p["errors"]}
+    assert set(errs) == {6, 9, 12} and errs[6]["value"] == "abc" and "Row 12" in errs[12]["error"]
+    with pytest.raises(InputError, match="Row 6"):
+        ck.save_overrides("Oct-26", parsed, "file", "Ann")
+    # a download of the whole grid is not paged
+    assert len(ck.export_rows("Oct-26", sort="key")[1]) == 3

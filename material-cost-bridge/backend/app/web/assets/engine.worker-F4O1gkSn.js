@@ -450,6 +450,25 @@ class Cockpit:
                                                      coc_limit)
         kpi = self._kpis(base)
         summary = self._summary(base)
+        self._sort(shown, sort)
+        limit = max(1, min(int(limit), 200))
+        page = shown[max(0, offset): offset + limit]
+        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
+        for r, _ in base:
+            for s in r["src"][nh:]:
+                mix[s] += 1
+        return {
+            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
+            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
+            "kpis": kpi, "summary": summary, "source_mix": mix, "has_volume": bool(res["ctx"]["vol"]), "total": len(shown), "offset": offset,
+            "rows": [self._out(r, f) for r, f in page],
+            "options": self._options_cached(res, filters),
+            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
+            "limits": {"qoq": qoq_limit, "coc": coc_limit},
+        }
+
+    @staticmethod
+    def _sort(shown: list, sort: str) -> None:
         if sort == "key":
             shown.sort(key=lambda x: x[0]["key"])
         elif sort == "exceptions":
@@ -470,21 +489,6 @@ class Cockpit:
             shown.sort(key=lambda x: -x[0]["spend_4q"])
         else:
             shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))
-        limit = max(1, min(int(limit), 200))
-        page = shown[max(0, offset): offset + limit]
-        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
-        for r, _ in base:
-            for s in r["src"][nh:]:
-                mix[s] += 1
-        return {
-            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
-            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
-            "kpis": kpi, "summary": summary, "source_mix": mix, "has_volume": bool(res["ctx"]["vol"]), "total": len(shown), "offset": offset,
-            "rows": [self._out(r, f) for r, f in page],
-            "options": self._options_cached(res, filters),
-            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
-            "limits": {"qoq": qoq_limit, "coc": coc_limit},
-        }
 
     @staticmethod
     def _out(r: dict, f: set[str]) -> dict:
@@ -594,29 +598,34 @@ class Cockpit:
         latest: dict[tuple[str, str], dict] = {}
         for i, r in enumerate(rows, 1):
             k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())
-            latest[(k, q)] = {**r, "_i": i}          # the last value given for a cell wins
+            latest[(k, q)] = {**r, "_i": r.get("_row") or i}      # the last value given for a cell wins
         changes, errors = [], []
+
+        def err(k: str, q: str, r: dict, problem: str) -> None:
+            v = r.get("price")
+            errors.append({"row": r["_i"], "key": k, "quarter": q, "value": "" if v is None else str(v), "problem": problem,
+                           "error": f"{'Row ' + str(r['_i']) + ': ' if r.get('_row') else ''}{k or '(no 5 Key)'} {q}: {problem}"})
+
         for (k, q), r in latest.items():
             try:
                 p = _num(r.get("price"))
             except InputError as e:
-                errors.append({"key": k, "quarter": q, "error": f"{k or 'row ' + str(r['_i'])} {q}: {e}"})
+                err(k, q, r, str(e))
                 continue
             if k not in res["rows"]:
-                errors.append({"key": k, "quarter": q, "error": f"{k or 'row ' + str(r['_i'])}: not in the 5 Key master."})
+                err(k, q, r, "not in the 5 Key master.")
                 continue
             if q not in fq:
-                errors.append({"key": k, "quarter": q,
-                               "error": f"{k} {q}: not a forecast quarter of {cycle} ({', '.join(res['forecast'])})."})
+                err(k, q, r, f"not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")
                 continue
             if p is not None and p <= 0:
-                errors.append({"key": k, "quarter": q,
-                               "error": f"{k} {q}: a price must be above zero (leave it empty to remove the override)."})
+                err(k, q, r, "a price must be above zero (write 'remove' to go back to the calculated price).")
                 continue
             old = res["rows"][k]["override"][res["quarters"].index(q)]
             if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
                 continue
             changes.append({"key": k, "quarter": q, "old": old, "new": p})
+        errors.sort(key=lambda e: (e["row"] if isinstance(e["row"], int) else 0))
         return changes, errors
 
     def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
@@ -640,7 +649,8 @@ class Cockpit:
             self._apply_overrides(cycle, changes)
         return changes
 
-    def preview(self, cycle: str, rows: list[dict], detail: int = 300) -> dict:
+    def preview(self, cycle: str, rows: list[dict], detail: int = 300, max_errors: int = 200,
+                with_rows: bool = False) -> dict:
         """What unsaved override prices would do, without saving them: for each key its forecast prices before and
         after (quarters typed in, and later quarters that change because they carry the price forward), and the
         forecast spend, price impact and override impact before and after, in EUR."""
@@ -686,8 +696,10 @@ class Cockpit:
         keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))
         return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,
                 "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},
-                "keys": keys[:detail], "errors": errors[:200], "error_count": len(errors),
-                "unchanged": len(rows) - len(changes) - len(errors)}
+                "keys": keys[:detail], "errors": errors[:max_errors], "error_count": len(errors),
+                "unchanged": len(rows) - len(changes) - len(errors),
+                **({"rows": [{"key": c["key"], "quarter": c["quarter"], "price": "" if c["new"] is None else c["new"]}
+                             for c in changes]} if with_rows else {})}
 
     def cells(self, cycle: str, quarters: list[str], limit: int = 200_000, **select) -> dict:
         """The current forecast price of every key in the filters for the given quarters (for a bulk change on all of
@@ -704,8 +716,10 @@ class Cockpit:
                                           "src": [r["src"][i] for i in idx]} for r, _ in shown]}
 
     def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:
-        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price)
-        or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or dot."""
+        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price;
+        the override template) or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or
+        dot. An empty cell changes nothing; 'remove' (or 'calculated') takes the override off. Each row carries its
+        row number in the file (_row)."""
         res = self.compute(cycle)
         table = _read_table(filename, raw)
         if not table:
@@ -715,12 +729,23 @@ class Cockpit:
         if kcol is None:
             raise InputError(f"{filename}: no '5 Key' column in the first row.")
         qcol = next((i for i, h in enumerate(head) if h in ("quarter", "time", "period")), None)
-        pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)
+        pcol = next((i for i, h in enumerate(head) if h == "override price"), None)
+        if pcol is None:
+            pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)
+
+        def value(v):
+            t = "" if v is None else str(v).strip()
+            if not t:
+                return None                                   # empty: no change
+            return "" if t.lower() in ("remove", "calculated", "delete", "clear") else v
+
         out = []
         if qcol is not None and pcol is not None:
-            for r in table[1:]:
-                if len(r) > max(kcol, qcol, pcol) and str(r[kcol] or "").strip():
-                    out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol]).strip(), "price": r[pcol]})
+            for n, r in enumerate(table[1:], 2):
+                if len(r) > max(kcol, qcol) and str(r[kcol] or "").strip():
+                    v = value(r[pcol] if pcol < len(r) else None)
+                    if v is not None:
+                        out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol] or "").strip(), "price": v, "_row": n})
             return out
         fq = set(res["forecast"])
         cols = {}
@@ -735,28 +760,34 @@ class Cockpit:
                 if q in fq:
                     cols[i] = q
         if not cols:
-            raise InputError(f"{filename}: no override columns. Use the columns 5 Key, Quarter, Override price, or one "
-                             f"column per forecast quarter ({', '.join(res['forecast'])}).")
-        for r in table[1:]:
+            raise InputError(f"{filename}: no override columns. Use the override template (5 Key, Quarter, Override "
+                             f"price), or one column per forecast quarter ({', '.join(res['forecast'])}).")
+        for n, r in enumerate(table[1:], 2):
             if len(r) <= kcol or not str(r[kcol] or "").strip():
                 continue
             for i, q in cols.items():
-                v = r[i] if i < len(r) else None
-                if v is not None and str(v).strip() != "":
-                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v})
+                v = value(r[i] if i < len(r) else None)
+                if v is not None:
+                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v, "_row": n})
         return out
 
+    def _rows_for_download(self, cycle: str, **kw) -> tuple[dict, list[dict]]:
+        sort = kw.pop("sort", "spend")
+        for k in ("offset", "limit"):
+            kw.pop(k, None)
+        res, nh, _f, _base, shown = self._select(cycle, kw.get("filters"), kw.get("q", ""), kw.get("exception", ""),
+                                                 kw.get("source", ""), kw.get("tier", ""), kw.get("status", ""),
+                                                 kw.get("qoq_limit", DEFAULT_LIMIT), kw.get("coc_limit", DEFAULT_LIMIT))
+        self._sort(shown, sort)
+        return res, [self._out(r, f) for r, f in shown]
+
     def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
-        v = self.view(cycle, **{**kw, "offset": 0, "limit": 200})
-        total = v["total"]
-        rows = []
-        off = 0
-        while off < total:
-            rows += self.view(cycle, **{**kw, "offset": off, "limit": 200})["rows"]
-            off += 200
-        qs, nh = v["quarters"], len(v["actualised"])
+        """The grid for the keys in the filters (all keys without filters), one row per key."""
+        res, rows = self._rows_for_download(cycle, **kw)
+        qs, nh = res["quarters"], len(res["actualised"])
         head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",
-                "New / Existing", "Spend last 4 quarters (EUR)", "Forecast spend (EUR)", "Price impact vs last actual (EUR)",
+                "Recent actual volume", "Spend last 4 quarters (EUR)", "Forecast volume", "Forecast spend (EUR)",
+                "Price impact vs last actual (EUR)", "Largest QoQ move", "CoC vs previous cycle",
                 "Override impact (EUR)", "Missing price exposure (EUR)", "Reviewed by", "Exceptions"]
         head += [f"{q} Actual price" for q in qs[:nh]]
         head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]
@@ -764,11 +795,28 @@ class Cockpit:
         out = []
         for r in rows:
             out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],
-                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"], r["fc_spend"], r["impact"],
-                        r["ovr_impact"], r["exposure"], (r["reviewed_by"] or [""])[0],
+                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"], r["fc_volume"], r["fc_spend"],
+                        r["impact"], r["qoq_max"], r["coc_pct"], r["ovr_impact"], r["exposure"],
+                        (r["reviewed_by"] or [""])[0],
                         ", ".join(EXCEPTIONS[f] for f in r["flags"] if f not in ("missing", "reviewed")),
                         *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],
                         *["" if x is None else x for x in r["override"][nh:]]])
+        return head, out
+
+    def template_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
+        """The override template: one row per key and forecast quarter, with today's price and source; fill
+        'Override price' (empty = no change, 'remove' = back to the calculated price) and load it back."""
+        res, rows = self._rows_for_download(cycle, **kw)
+        nh = len(res["actualised"])
+        head = ["5 Key", "Description", "Supplier", "Buyer", "UOM", "OC", "Quarter", "Current price", "Current source",
+                "Saved override", "Forecast volume", "Override price"]
+        out = []
+        for r in rows:
+            for i, q in enumerate(res["forecast"]):
+                j = nh + i
+                out.append([r["key"], r["description"], r["supplier"], r["buyer"], r["uom"], r["oc"], q,
+                            r["price"][j] or "", r["src"][j], "" if r["override"][j] is None else r["override"][j],
+                            "" if r["vol"][j] is None else r["vol"][j], ""])
         return head, out
 
 

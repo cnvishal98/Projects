@@ -1,6 +1,6 @@
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DownloadMenu, fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
+import { fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
 import { plan } from "../lib/data";
 import { takeInputFocus } from "../lib/intent";
@@ -199,7 +199,7 @@ export default function BuyerInputPage() {
               className="h-9 cursor-pointer rounded-[9px] border border-line-strong bg-surface px-2.5 text-[13px] font-medium shadow-card">
               {(cycles ?? []).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle}{c.editable ? "" : " · locked"}</option>)}
             </select></label>
-          <DownloadMenu url={`/api/download/cockpit/${encodeURIComponent(cycle)}?${v ? query(f) : ""}`} />
+          {v && <CockpitDownload cycle={cycle} f={f} shown={v.total} />}
           <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
         </div>
       </div>
@@ -266,7 +266,7 @@ export default function BuyerInputPage() {
       )}
 
       {detail && v && <KeyDetail cycle={cycle} k={detail} onClose={() => setDetail(null)} />}
-      {upload && <UploadOverrides cycle={cycle} v={v} onClose={() => setUpload(false)} onDone={() => { setUpload(false); setTick((t) => t + 1); }} />}
+      {upload && <UploadOverrides cycle={cycle} v={v} dr={dr} onClose={() => setUpload(false)} onSaved={() => { setUpload(false); setTick((t) => t + 1); }} />}
       {trace && v && <PriceTrace v={v} cycle={cycle} r={sel ? v.rows[sel.a[0]] ?? null : null} ci={sel ? sel.a[1] : 0} dr={dr} pv={pv} onClose={() => setTrace(false)} />}
       {bulk && v && <BulkChange v={v} f={f} cycle={cycle} sel={sel} dr={dr} pv={pv} onClose={() => setBulk(false)} />}
       {reviewOpen && v && <ReviewChanges v={v} pv={pv} busy={busy} onClose={() => setReviewOpen(false)} onSave={save} onDrop={(ids) => dr.apply((d) => { const n = { ...d }; ids.forEach((i) => delete n[i]); return n; })} />}
@@ -613,7 +613,7 @@ interface PKey {
 interface Preview {
   forecast: string[]; changes: number; cells: number; downstream: number; keys_changed: number; unchanged: number; error_count: number;
   totals: { spend_before: number; spend_after: number; impact_before: number; impact_after: number; ovr_before: number; ovr_after: number };
-  keys: PKey[]; errors: { key: string; quarter: string; error: string }[];
+  keys: PKey[]; errors: { row: number | string; key: string; quarter: string; value: string; problem: string; error: string }[];
 }
 interface Change { key: string; quarter: string; old: number | null; new: number | null }
 type CellMode = "qoq" | "coc" | "vol" | "spend" | "none";
@@ -1024,41 +1024,7 @@ function ReviewChanges({ v, pv, busy, onClose, onSave, onDrop }: { v: View; pv: 
               <ul className="mt-1 list-disc pl-5">{pv.errors.slice(0, 8).map((e, i) => <li key={i}>{e.error}</li>)}</ul>
             </div>
           )}
-          <div className="max-h-[50vh] overflow-auto rounded-xl ring-1 ring-inset ring-line">
-            <table className="min-w-full border-separate border-spacing-0 text-[12.5px]">
-              <thead className="sticky top-0 z-10 bg-surface-2 text-[11.5px] text-muted">
-                <tr>
-                  <th className="border-b border-line px-3 py-2 text-left font-medium">5 Key</th>
-                  {pv.forecast.map((q) => <th key={q} className="border-b border-line px-2 py-2 text-right font-medium">{q}</th>)}
-                  <th className="border-b border-l border-line px-2 py-2 text-right font-medium">Spend Δ €</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pv.keys.map((k) => {
-                  const ds = k.spend_after - k.spend_before;
-                  return (
-                    <tr key={k.key}>
-                      <td className="max-w-[260px] border-b border-line px-3 py-1.5"><div className="truncate font-medium">{k.description || k.key}</div><div className="truncate font-mono text-[11px] text-muted">{k.key} · {k.oc}</div></td>
-                      {pv.forecast.map((q, i) => {
-                        const moved = k.edited[i] || k.downstream[i];
-                        return (
-                          <td key={q} className={cx("border-b border-line px-2 py-1.5 text-right", k.edited[i] && "bg-focus/10")}
-                            title={k.edited[i] ? "Changed by you" : k.downstream[i] ? "Follows the changed quarter before it" : "No change"}>
-                            {moved ? <>
-                              <div className="tnum text-[11px] text-muted line-through">{fp(k.before[i])}</div>
-                              <div className={cx("tnum font-semibold", k.downstream[i] && "italic text-focus")}>{k.downstream[i] && <CornerDownRight className="mr-0.5 inline size-3" />}{fp(k.after[i])}</div>
-                              {k.vol[i] > 0 && <div className="tnum text-[10.5px] text-muted">{eurS(k.spend_q_after[i] - k.spend_q_before[i])}</div>}
-                            </> : <span className="tnum text-muted">{fp(k.after[i])}</span>}
-                          </td>
-                        );
-                      })}
-                      <td className={cx("tnum border-b border-l border-line px-2 py-1.5 text-right font-semibold", ds > 0 ? "text-adv-text" : ds < 0 ? "text-fav-text" : "text-muted")}>{k.no_volume ? <span className="font-normal text-muted">no demand</span> : eurS(ds)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <ChangeTable pv={pv} />
           {pv.keys_changed > pv.keys.length && <p className="text-[12px] text-muted">The {n0(pv.keys.length)} keys with the largest spend change are listed; the totals above cover all {n0(pv.keys_changed)}.</p>}
           <p className="text-[12px] text-muted">Each saved price keeps the reason, your name and the time; the key's detail shows its full history, and the audit log lists every change. After saving you can undo the whole save in one step.</p>
         </div>
@@ -1170,42 +1136,160 @@ function PriceChart({ d }: { d: Detail }) {
   );
 }
 
-function UploadOverrides({ cycle, v, onClose, onDone }: { cycle: string; v: View | null; onClose: () => void; onDone: () => void }) {
+interface Check extends Preview { filename: string; read: number; rows: { key: string; quarter: string; price: number | "" }[] }
+
+/** Override prices from a file. Every row is checked first, nothing saved: what would change, the rows in error (with
+ *  a report to download). Then the valid prices go into the draft (to review and save as usual), or are saved now. */
+function UploadOverrides({ cycle, v, dr, onClose, onSaved }: { cycle: string; v: View | null; dr: DraftApi; onClose: () => void; onSaved: () => void }) {
   const { actor, toast } = usePlan();
   const [file, setFile] = useState<File | null>(null);
+  const [res, setRes] = useState<Check | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const ref = useRef<HTMLInputElement>(null);
-  const go = useCallback(async () => {
-    if (!file || !reason.trim()) return;
+  const check = async () => {
+    if (!file) return;
+    setBusy(true); setRes(null);
+    const fd = new FormData(); fd.append("file", file);
+    try { setRes(await getJson<Check>(`/api/cockpit/${encodeURIComponent(cycle)}/upload/check`, { method: "POST", body: fd })); }
+    catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
+  };
+  const toDraft = () => {
+    if (!res) return;
+    dr.apply((d) => { const n = { ...d }; for (const r of res.rows) n[`${r.key}|${r.quarter}`] = r.price === "" ? "" : String(r.price); return n; });
+    toast("ok", `${n0(res.rows.length)} price${res.rows.length === 1 ? "" : "s"} from ${res.filename} added to your draft. Review & save when ready.`);
+    onClose();
+  };
+  const saveNow = async () => {
+    if (!res || !reason.trim()) return;
     setBusy(true);
-    const fd = new FormData(); fd.append("file", file); fd.append("reason", reason);
     try {
-      const r = await getJson<{ changed: number; read: number }>(`/api/cockpit/${encodeURIComponent(cycle)}/upload`, { method: "POST", body: fd, headers: { "X-User": actor.user } });
-      toast("ok", `${r.read} override price${r.read === 1 ? "" : "s"} read, ${r.changed} changed.`);
-      onDone();
+      const r = await getJson<{ changed: number }>(`/api/cockpit/${encodeURIComponent(cycle)}/overrides`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user },
+        body: JSON.stringify({ rows: res.rows.map((x) => ({ ...x, price: String(x.price) })), reason: `${reason.trim()} (file ${res.filename})` }),
+      });
+      toast("ok", `${r.changed} override price${r.changed === 1 ? "" : "s"} saved from ${res.filename}.`);
+      onSaved();
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
-  }, [file, reason, cycle, actor.user, toast, onDone]);
-  const exA = v?.forecast[0] ?? "FY27-Q1", exB = v?.forecast[1] ?? "FY27-Q2";
+  };
+  const report = () => {
+    if (!res) return;
+    const esc = (x: unknown) => { const t = String(x ?? ""); return /[",\n;]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const lines = ["Row in file,5 Key,Quarter,Value,Problem", ...res.errors.map((e) => [e.row, e.key, e.quarter, e.value, e.problem].map(esc).join(","))];
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv" }));
+    a.download = `override-errors-${cycle}-${(res.filename || "file").replace(/\.[^.]+$/, "")}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const exA = v?.forecast[0] ?? "FY27-Q1";
+  const t = res?.totals;
   return (
-    <Modal title={`Upload override prices · ${cycle}`} onClose={onClose}
-      footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" icon={<FileUp className="size-4" />} onClick={go} disabled={!file || !reason.trim() || busy}>{busy ? "Loading…" : "Load overrides"}</Button></>}>
-      <div className="space-y-3 text-[13.5px] text-ink-2">
-        <p>Excel, CSV or tab-delimited text; decimal comma or dot. Either of these layouts:</p>
-        <ul className="list-disc space-y-1 pl-5 text-[13px]">
-          <li>The <b>Download</b> from this screen, with the <i>Override price</i> columns filled in (an empty cell leaves the key as it is).</li>
-          <li>Three columns: <span className="font-mono text-[12px]">5 Key · Quarter · Override price</span>, quarter as {exA} or Q{exA.slice(-1)} FY{exA.slice(2, 4)}.</li>
-        </ul>
-        <p className="text-[12.5px] text-muted">Forecast quarters of {cycle}: {v?.forecast.join(", ")}. If any row is wrong (unknown key, quarter not forecast, not a number), nothing is loaded and the rows are listed. Example: <span className="font-mono">{"<5 Key>"}\t{exB}\t12,50</span></p>
-        <div className="flex items-center gap-2">
-          <input ref={ref} type="file" accept=".xlsx,.csv,.txt,.tsv" className="hidden" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-          <Button icon={<FileUp className="size-4" />} onClick={() => ref.current?.click()}>Choose file</Button>
-          <span className="truncate text-[13px]">{file?.name ?? "No file chosen"}</span>
+    <Modal wide={res ? "xl" : undefined} title={`Upload override prices · ${cycle}`} onClose={onClose}
+      footer={!res ? <><Button onClick={onClose}>Cancel</Button><Button variant="primary" icon={<FileUp className="size-4" />} onClick={check} disabled={!file || busy}>{busy ? "Checking…" : "Check file"}</Button></>
+        : <div className="flex w-full flex-wrap items-center gap-2">
+          <Button onClick={() => { setRes(null); setFile(null); }}>Choose another file</Button>
+          <span className="flex-1" />
+          <Button variant={res.error_count ? "primary" : undefined} icon={<Layers className="size-4" />} onClick={toDraft} disabled={!res.rows.length}>Add {n0(res.rows.length)} valid price{res.rows.length === 1 ? "" : "s"} to my draft</Button>
+          {!res.error_count && <>
+            <input className={cx(inputCls, "w-[260px]")} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason (required) to save now" aria-label="Reason" />
+            <Button variant="primary" icon={<Save className="size-4" />} onClick={saveNow} disabled={busy || !reason.trim() || !res.rows.length}>{busy ? "Saving…" : "Save now"}</Button>
+          </>}
+        </div>}>
+      {!res ? (
+        <div className="space-y-3 text-[13.5px] text-ink-2">
+          <p>Excel, CSV or tab-delimited text; decimal comma or dot. The easiest is the <b>override template</b> (Download menu): one row per key and quarter with today's price; fill in <i>Override price</i>.</p>
+          <ul className="list-disc space-y-1 pl-5 text-[13px]">
+            <li>Also read: the grid download with its <i>Override price</i> columns filled in, or any file with the columns <span className="font-mono text-[12px]">5 Key · Quarter · Override price</span> (quarter as {exA} or Q{exA.slice(-1)} FY{exA.slice(2, 4)}).</li>
+            <li>An empty cell changes nothing. Write <b>remove</b> to take an override off (back to the calculated price).</li>
+          </ul>
+          <p className="text-[12.5px] text-muted">The file is checked first and nothing is saved: you see what would change and any rows in error, with a report to download.</p>
+          <div className="flex items-center gap-2">
+            <input ref={ref} type="file" accept=".xlsx,.xlsm,.csv,.txt,.tsv" className="hidden" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+            <Button icon={<FileUp className="size-4" />} onClick={() => ref.current?.click()}>Choose file</Button>
+            <span className="truncate text-[13px]">{file?.name ?? "No file chosen"}</span>
+          </div>
         </div>
-        <label className="block"><span className="mb-1 block text-[12px] font-medium text-muted">Reason (required, saved with each override)</span>
-          <input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Q1 supplier price list" /></label>
-      </div>
+      ) : (
+        <div className="space-y-4 text-[13px] text-ink-2">
+          <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
+            {([
+              ["Rows with a price", n0(res.read), res.filename],
+              ["Would change", n0(res.changes), `${n0(res.keys_changed)} key${res.keys_changed === 1 ? "" : "s"}`],
+              ["Same as saved", n0(res.unchanged), "ignored"],
+              ["In error", n0(res.error_count), res.error_count ? "not loaded" : "none"],
+              ["Forecast spend", t ? eurS(t.spend_after - t.spend_before) : "–", t ? `${eur(t.spend_before)} → ${eur(t.spend_after)}` : ""],
+              ["Later quarters that follow", n0(res.downstream), "carry the new price"],
+            ] as const).map(([a, b, c], i) => (
+              <div key={a} className={cx("rounded-xl px-3 py-2 ring-1 ring-inset", i === 3 && res.error_count ? "bg-adv-soft ring-adv/30" : "bg-surface-2 ring-line")}>
+                <div className="text-[11.5px] text-muted">{a}</div><div className={cx("tnum text-[17px] font-semibold", i === 3 && res.error_count ? "text-adv-text" : "text-ink")}>{b}</div><div className="truncate text-[11.5px] text-muted">{c}</div>
+              </div>
+            ))}
+          </div>
+          {res.error_count > 0 && (
+            <div className="rounded-xl ring-1 ring-inset ring-adv/30">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-adv/20 bg-adv-soft px-3 py-2 text-adv-text">
+                <b className="font-semibold">{n0(res.error_count)} row{res.error_count === 1 ? "" : "s"} in error</b>
+                <Button icon={<Download className="size-4" />} onClick={report}>Download error report</Button>
+              </div>
+              <div className="max-h-48 overflow-auto">
+                <table className="min-w-full text-[12.5px]">
+                  <thead className="sticky top-0 bg-surface text-[11.5px] text-muted"><tr>{["Row", "5 Key", "Quarter", "Value", "Problem"].map((h) => <th key={h} className="px-3 py-1.5 text-left font-medium">{h}</th>)}</tr></thead>
+                  <tbody>{res.errors.slice(0, 100).map((e, i) => (
+                    <tr key={i} className="border-t border-line"><td className="tnum px-3 py-1">{e.row}</td><td className="px-3 py-1 font-mono text-[11.5px]">{e.key}</td><td className="tnum px-3 py-1">{e.quarter}</td><td className="px-3 py-1">{e.value}</td><td className="px-3 py-1">{e.problem}</td></tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              {res.error_count > 100 && <p className="px-3 py-1.5 text-[12px] text-muted">The first 100 are shown; the report has all {n0(res.error_count)}.</p>}
+            </div>
+          )}
+          {res.changes > 0 ? <ChangeTable pv={res} /> : <p className="text-muted">Nothing in this file changes a price.</p>}
+          <p className="text-[12px] text-muted">{res.error_count ? "Fix the rows in error and check the file again, or add the valid prices to your draft and fix the rest in the grid." : "Add the prices to your draft to look at them in the grid first, or save them now with a reason."} Either way every saved price keeps its reason and goes to the audit log.</p>
+        </div>
+      )}
     </Modal>
+  );
+}
+
+/** Downloads: the grid (one row per key) or the override template (one row per key and quarter), for the keys in the
+ *  current filters or for every key. */
+function CockpitDownload({ cycle, f, shown }: { cycle: string; f: Filt; shown: number }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    addEventListener("mousedown", close);
+    return () => removeEventListener("mousedown", close);
+  }, [open]);
+  const base = `/api/download/cockpit/${encodeURIComponent(cycle)}`;
+  const everything = query({ ...EMPTY, qoq: f.qoq, coc: f.coc, sort: f.sort });
+  const filtered = Object.entries(f).some(([k, x]) => x && !["sort", "qoq", "coc"].includes(k));
+  const item = (href: string, label: string, sub?: string) => (
+    <a role="menuitem" href={href} download onClick={() => setOpen(false)} className="block px-3 py-1.5 text-[13px] hover:bg-surface-2">{label}{sub && <span className="ml-1 text-muted">{sub}</span>}</a>
+  );
+  const group = (title: string, path: string, csv: boolean) => (
+    <div className="py-1">
+      <div className="px-3 pb-0.5 pt-1 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">{title}</div>
+      {filtered && item(`${base}${path}?${query(f)}&format=xlsx`, "Keys in the current filters", `(${n0(shown)}) · Excel`)}
+      {filtered && csv && item(`${base}${path}?${query(f)}&format=csv`, "Keys in the current filters", `(${n0(shown)}) · CSV`)}
+      {item(`${base}${path}?${everything}&format=xlsx`, "All keys", `${filtered ? "" : `(${n0(shown)}) `}· Excel`)}
+      {csv && item(`${base}${path}?${everything}&format=csv`, "All keys", `${filtered ? "" : `(${n0(shown)}) `}· CSV`)}
+    </div>
+  );
+  return (
+    <div ref={box} className="relative inline-block">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="menu"
+        className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-line-strong bg-surface px-3 text-[13px] font-medium hover:bg-surface-2">
+        <Download className="size-4" />Download<ChevronDown className="size-3.5 text-muted" />
+      </button>
+      {open && (
+        <div role="menu" className="absolute right-0 z-40 mt-1 w-[300px] divide-y divide-line overflow-hidden rounded-[10px] border border-line bg-surface shadow-lg">
+          {group("Grid: one row per key", "", true)}
+          {group("Override template: key × quarter, to fill in", "/template", true)}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1317,5 +1401,46 @@ function PriceTrace({ v, cycle, r, ci, dr, pv, onClose }: { v: View; cycle: stri
         </div>
       )}
     </aside>
+  );
+}
+
+/** Per key and forecast quarter: the saved price struck through and the new one; later quarters that follow marked. */
+function ChangeTable({ pv }: { pv: Preview }) {
+  return (
+    <div className="max-h-[46vh] overflow-auto rounded-xl ring-1 ring-inset ring-line">
+      <table className="min-w-full border-separate border-spacing-0 text-[12.5px]">
+        <thead className="sticky top-0 z-10 bg-surface-2 text-[11.5px] text-muted">
+          <tr>
+            <th className="border-b border-line px-3 py-2 text-left font-medium">5 Key</th>
+            {pv.forecast.map((q) => <th key={q} className="border-b border-line px-2 py-2 text-right font-medium">{q}</th>)}
+            <th className="border-b border-l border-line px-2 py-2 text-right font-medium">Spend Δ €</th>
+          </tr>
+        </thead>
+        <tbody>
+          {pv.keys.map((k) => {
+            const ds = k.spend_after - k.spend_before;
+            return (
+              <tr key={k.key}>
+                <td className="max-w-[260px] border-b border-line px-3 py-1.5"><div className="truncate font-medium">{k.description || k.key}</div><div className="truncate font-mono text-[11px] text-muted">{k.key} · {k.oc}</div></td>
+                {pv.forecast.map((q, i) => {
+                  const moved = k.edited[i] || k.downstream[i];
+                  return (
+                    <td key={q} className={cx("border-b border-line px-2 py-1.5 text-right", k.edited[i] && "bg-focus/10")}
+                      title={k.edited[i] ? "Changed by you" : k.downstream[i] ? "Follows the changed quarter before it" : "No change"}>
+                      {moved ? <>
+                        <div className="tnum text-[11px] text-muted line-through">{fp(k.before[i])}</div>
+                        <div className={cx("tnum font-semibold", k.downstream[i] && "italic text-focus")}>{k.downstream[i] && <CornerDownRight className="mr-0.5 inline size-3" />}{fp(k.after[i])}</div>
+                        {k.vol[i] > 0 && <div className="tnum text-[10.5px] text-muted">{eurS(k.spend_q_after[i] - k.spend_q_before[i])}</div>}
+                      </> : <span className="tnum text-muted">{fp(k.after[i])}</span>}
+                    </td>
+                  );
+                })}
+                <td className={cx("tnum border-b border-l border-line px-2 py-1.5 text-right font-semibold", ds > 0 ? "text-adv-text" : ds < 0 ? "text-fav-text" : "text-muted")}>{k.no_volume ? <span className="font-normal text-muted">no demand</span> : eurS(ds)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
