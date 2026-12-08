@@ -1,9 +1,28 @@
-# Material Cost Bridge
+# Material Cost Planning (material cost bridge)
 
-Explains the change in material cost between forecast cycles, years or quarters as **Volume, NMCI, Direct FX and
+A planning app for material cost forecast cycles, plus the cost bridge report. It explains the change in material cost between forecast cycles, years or quarters as **Volume, NMCI, Direct FX and
 Embedded FX** (plus an explicit **Unexplained** bar). It replicates the Anaplan logic end to end: the **Forecast Engine
 (04.02)**, price validation, and the **COC / YOY / QOQ impact modules (07.01–07.03)**.
-See `docs/anaplan_logic.md` for the logic and the open decisions.
+See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/process_flow.html` for the end-to-end process.
+
+## Screens
+
+| Screen | Who | What |
+|---|---|---|
+| **Cycles** | FP&A | Stages Setup → Loading → Calculated → Buyer input → Validation → Locked → Closed; start a new cycle (copies settings and planning input); data checklist; history |
+| **Data** | Model owner, data integration, analysts | Every input table; load a CSV, see the checks and every added / changed / removed row before accepting; copy or download |
+| **Buyer input** | Buyers, analysts | Quarter-on-quarter % for commodities without a market price, override prices, index overrides; reason required |
+| **Approvals** | Approvers | Prices outside the cycle-on-cycle % or NMCI limits: approve or send back with a note; lock is refused while any is unapproved |
+| **Bridge** | Everyone | COC / YOY / QOQ bridge, NMCI breakdown, drill-down |
+| **Audit log** | Everyone | Who changed what, from and to, when and why |
+
+What can change follows the stage: transaction data while Setup / Loading / Calculated, planner input while Buyer input,
+approvals while Validation, nothing once Locked; master data any time. Closing a cycle freezes its numbers. Every
+accepted change recalculates the model; a change that breaks the calculation is refused and not stored.
+
+There is **no sign-in yet**: pick who you are acting as at the top right (the role is trusted as given). There is
+**no database yet**: the workspace is kept in files in `backend/.workspace/` (git-ignored) behind a `Store`
+interface (`backend/app/workspace.py`), so PostgreSQL can replace it without changing the rules or screens.
 
 ## Run it locally
 
@@ -24,8 +43,9 @@ npm run dev                                         # http://localhost:5173, pro
 ```
 
 The app starts with a made-up soft drinks dataset (`samples/beverages/`, regenerate with
-`python samples/beverages/generate.py`). Use **Load data** to upload your own inputs as a **.zip of the same CSV files**
-(**Template** downloads a small consistent slice of them); the whole model runs on upload.
+`python samples/beverages/generate.py`). On the Data screen, **Replace everything from a .zip** starts a new workspace
+from your own inputs (a .zip of the same CSV files; **Template** downloads a small consistent slice of them). Delete
+`backend/.workspace/` to start again from the demo data.
 
 Everything is calculated from raw data: FX rates, GLI New/Existing and Top/Tail, the commodity index per cost model,
 embedded currency factors, weighted-average prices, the Forecast Engine, code churn, price validation and the
@@ -41,15 +61,20 @@ cd frontend && npm test                             # aggregation + formatting
 
 ## Static demo build
 
-`npm run build:demo` builds `frontend/dist-demo/` with the demo results bundled (no backend needed).
-Refresh the bundled results after engine changes with `backend/.venv/bin/python backend/scripts/export_demo.py`.
+`npm run build:demo` builds `frontend/dist-demo/`, which needs no server: the backend's own Python (engine, workspace,
+`app/rpc.py`) runs in the browser with Pyodide (loaded from the jsDelivr CDN, about 10–30 s on first open). Until it has
+started, the Bridge shows bundled results; refresh those after engine changes with
+`backend/.venv/bin/python backend/scripts/export_demo.py`. Changes made in the demo are lost on reload.
+Set `VITE_PYODIDE_URL` at build time to load Pyodide from somewhere else.
 
 ## Layout
 
 ```
 backend/engine/forecast.py  Forecast Engine (04.02)            backend/engine/pipeline.py  inputs -> cycles -> validation
-backend/engine/impacts.py   impact modules (07.01-07.03)       backend/app/   FastAPI + dataset handling
-frontend/src/components/    waterfall, quarter chart, movers, drill-down grid, key drawer, upload
-frontend/src/lib/           types, aggregation, formatting, data source (API or bundled demo)
+backend/engine/impacts.py   impact modules (07.01-07.03)       backend/app/   FastAPI, dataset handling, workspace, rpc
+frontend/src/pages/         Cycles, Data, BuyerInput, Approvals, Bridge, Audit
+frontend/src/components/    waterfall, quarter chart, movers, drill-down grid, key drawer, upload, planning UI
+frontend/src/lib/           types, aggregation, formatting, data source and planning client (HTTP or in-browser)
+frontend/src/worker/        in-browser engine (Pyodide) for the demo build
 samples/beverages/          made-up inputs + generator         docs/          logic, assumptions, open decisions
 ```

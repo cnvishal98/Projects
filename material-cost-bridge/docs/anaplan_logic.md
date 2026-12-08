@@ -112,7 +112,7 @@ current price ÷ WAP − 1 (0 if either is 0) inside the 03.10 Min/Max Deviation
 | Heavy Cycle? | on (Aug 26 is also heavy) | `cycles.heavy` (one value per cycle) |
 | Model Logic | on | `cycles.model_logic` (off → no index) |
 | Consider GLI Code Churn | on | `cycles.consider_gli_code_churn` |
-| **Apply Price Validation** | **off** | `cycles.apply_price_validation` (off → no key is checked) |
+| **Apply Price Validation** | **off** | `cycles.apply_price_validation` (off → no key is checked). The demo has it **on** in every cycle so the approval workflow has prices to approve |
 | Lock RMPM / Lock CM | off | write access only; no effect on calculations |
 
 In Anaplan only the current cycle is calculated; earlier cycles exist as snapshots (05.xx). The engine recalculates each

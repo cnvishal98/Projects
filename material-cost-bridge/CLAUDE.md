@@ -21,6 +21,13 @@ Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Ja
 The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
 material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
 
+**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (7 stages), file loads
+with checks and preview, buyer input, price approvals, audit log (`backend/app/workspace.py`, screens in
+`frontend/src/pages/`). The owner said to leave the database for now: storage is files behind a `Store` interface, to be
+replaced by PostgreSQL. No sign-in yet (role picker; role trusted). The demo build runs the backend's Python in the browser
+(Pyodide). Not built yet: database, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
+scheduled feeds, exports. Process map: `docs/process_flow.html`.
+
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
 agreed bridge logic (`agg()` and `bridge()` functions), a waterfall chart, a drill-down table and CSV
 upload. Treat it as the **reference implementation**: the production engine must give identical
