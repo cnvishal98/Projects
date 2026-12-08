@@ -1,4 +1,48 @@
-(function(){var e=`"""PostgreSQL storage for the planning workspace.
+(function(){var e=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the
+Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""
+
+COUNTRY_CURRENCY = {
+    # euro area
+    "austria": "EUR", "belgium": "EUR", "croatia": "EUR", "cyprus": "EUR", "estonia": "EUR", "finland": "EUR",
+    "france": "EUR", "germany": "EUR", "greece": "EUR", "ireland": "EUR", "italy": "EUR", "latvia": "EUR",
+    "lithuania": "EUR", "luxembourg": "EUR", "malta": "EUR", "netherlands": "EUR", "the netherlands": "EUR",
+    "portugal": "EUR", "slovakia": "EUR", "slovenia": "EUR", "spain": "EUR", "montenegro": "EUR", "kosovo": "EUR",
+    # rest of Europe
+    "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "england": "GBP", "switzerland": "CHF",
+    "norway": "NOK", "sweden": "SEK", "denmark": "DKK", "iceland": "ISK", "poland": "PLN", "czech republic": "CZK",
+    "czechia": "CZK", "hungary": "HUF", "romania": "RON", "bulgaria": "BGN", "serbia": "RSD", "bosnia and herzegovina": "BAM",
+    "north macedonia": "MKD", "albania": "ALL", "moldova": "MDL", "ukraine": "UAH", "belarus": "BYN", "russia": "RUB",
+    "russian federation": "RUB", "turkey": "TRY", "turkiye": "TRY", "türkiye": "TRY", "georgia": "GEL",
+    "armenia": "AMD", "azerbaijan": "AZN", "kazakhstan": "KZT", "uzbekistan": "UZS",
+    # Americas
+    "united states": "USD", "united states of america": "USD", "usa": "USD", "us": "USD", "canada": "CAD",
+    "mexico": "MXN", "brazil": "BRL", "argentina": "ARS", "chile": "CLP", "colombia": "COP", "peru": "PEN",
+    "ecuador": "USD", "bolivia": "BOB", "paraguay": "PYG", "uruguay": "UYU", "venezuela": "VES",
+    "guatemala": "GTQ", "costa rica": "CRC", "panama": "PAB", "honduras": "HNL", "nicaragua": "NIO",
+    "el salvador": "USD", "dominican republic": "DOP", "jamaica": "JMD", "trinidad and tobago": "TTD",
+    "puerto rico": "USD", "cuba": "CUP", "haiti": "HTG",
+    # Middle East and Africa
+    "united arab emirates": "AED", "uae": "AED", "saudi arabia": "SAR", "qatar": "QAR", "kuwait": "KWD",
+    "bahrain": "BHD", "oman": "OMR", "jordan": "JOD", "lebanon": "LBP", "israel": "ILS", "iraq": "IQD",
+    "iran": "IRR", "egypt": "EGP", "morocco": "MAD", "algeria": "DZD", "tunisia": "TND", "libya": "LYD",
+    "nigeria": "NGN", "ghana": "GHS", "ivory coast": "XOF", "cote d'ivoire": "XOF", "côte d'ivoire": "XOF",
+    "senegal": "XOF", "mali": "XOF", "burkina faso": "XOF", "benin": "XOF", "togo": "XOF", "niger": "XOF",
+    "cameroon": "XAF", "gabon": "XAF", "congo": "XAF", "chad": "XAF", "democratic republic of the congo": "CDF",
+    "kenya": "KES", "uganda": "UGX", "tanzania": "TZS", "rwanda": "RWF", "ethiopia": "ETB", "south africa": "ZAR",
+    "namibia": "NAD", "botswana": "BWP", "zambia": "ZMW", "zimbabwe": "ZWL", "mozambique": "MZN", "angola": "AOA",
+    "madagascar": "MGA", "mauritius": "MUR", "sudan": "SDG",
+    # Asia Pacific
+    "china": "CNY", "hong kong": "HKD", "taiwan": "TWD", "japan": "JPY", "south korea": "KRW", "korea": "KRW",
+    "india": "INR", "pakistan": "PKR", "bangladesh": "BDT", "sri lanka": "LKR", "nepal": "NPR",
+    "indonesia": "IDR", "malaysia": "MYR", "singapore": "SGD", "thailand": "THB", "vietnam": "VND", "viet nam": "VND",
+    "philippines": "PHP", "myanmar": "MMK", "cambodia": "KHR", "laos": "LAK", "mongolia": "MNT",
+    "australia": "AUD", "new zealand": "NZD", "papua new guinea": "PGK", "fiji": "FJD",
+}
+
+
+def currency_of(country: str | None) -> str | None:
+    return COUNTRY_CURRENCY.get((country or "").strip().lower())
+`,t=`"""PostgreSQL storage for the planning workspace.
 
 Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads
 stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a
@@ -150,7 +194,7 @@ class PostgresStore:
 
     def read_log(self, name: str) -> list[dict]:
         return list(self.logs.get(name, []))
-`,t=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
+`,n=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
 
 Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as
 "0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.
@@ -292,7 +336,7 @@ def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:
     if not out:
         raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")
     return out
-`,n=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
+`,r=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
 
 Tables:
 
@@ -301,7 +345,8 @@ Tables:
     five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
-    fx_key      Exchange rates          cycle, key -> one rate set per rate type
+    fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
+    fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
 
 Loading (\`load_file\`):
@@ -314,8 +359,19 @@ Loading (\`load_file\`):
 - a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing
   master rows are never overwritten by it).
 
-Exchange rates at 5 Key level repeat a few hundred patterns across 100k+ keys, so each pattern is stored once
-(fx_rates) and every key points at its patterns (fx_key).
+Exchange rates at 5 Key level are calculated from the currency rates (\`calc_fx_key\`), per cycle, after every load
+of exchange rates, sites or 5 Keys. A key's local currency (LC) is its site's currency, else the currency of the
+site's country (app/currencies.py), else its order currency (OC):
+
+    End Rate to LC  = 1 if OC = LC, else END EUR[LC] / END EUR[OC]
+    LC to EUR       = 1 / AVG EUR[LC]
+    OC to EUR       = End Rate to LC x LC to EUR
+    OC to EUR (w/o triangulation) = 1 / AVG EUR[OC]
+    (rates are units of currency per 1 EUR; a division by zero gives 0)
+
+They repeat a few hundred patterns across 100k+ keys (one per OC / LC pair), so each pattern is stored once
+(fx_rates) and every key points at its patterns (fx_key). The large exchange-rates-at-5-Key-level file is no longer
+needed and is skipped if loaded.
 
 Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of
 the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....
@@ -337,7 +393,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 2
 SCHEMA = {
-    "site": ("Site master", "master", ["site_code", "name", "country", "bu"]),
+    "site": ("Site master", "master", ["site_code", "name", "country", "bu", "currency"]),
     "gli": ("GLI / FG master", "master",
             ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",
              "interspec_description"]),
@@ -348,11 +404,14 @@ SCHEMA = {
     "actuals": ("Actuals", "transaction",
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
-    "fx_key": ("Exchange rates (5 Key level)", "transaction",
+    "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
+    "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key"}
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key",
+      "fx_currency": "currency"}
+RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
 NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
@@ -513,9 +572,15 @@ class MasterDB:
             for name, (_, _, cols) in SCHEMA.items():
                 coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
                 s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
+                have = ({r[1] for r in s.ex(f"PRAGMA table_info(md_{name})").fetchall()} if self.kind == "sqlite" else
+                        {r[0] for r in s.ex("SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                                            (f"md_{name}",)).fetchall()})
+                for c in cols:   # columns added since the table was made (e.g. the site's currency)
+                    if c not in have:
+                        s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
-                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -590,7 +655,7 @@ class MasterDB:
     # ----- reading -----
     def cycles(self) -> list[str]:
         out: set[str] = set()
-        for t in ("actuals", "cpe", "fx_key"):
+        for t in ("actuals", "cpe", "fx_currency", "fx_key"):
             out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
         return sorted(out, key=_ckey)
 
@@ -743,8 +808,11 @@ class Job:
 
     def _run(self, db, files, mode, cycle) -> None:
         try:
+            changed: set[str] = set()
             for name, path in files:
-                load_file(db, name, path, mode, cycle, self.say)
+                changed |= set(load_file(db, name, path, mode, cycle, self.say))
+            if changed & FX_INPUTS:
+                recalc_fx(db, self.say)
             self.say("Done.")
         except Exception as e:  # noqa: BLE001
             with self.lock:
@@ -778,6 +846,11 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
             continue
         it = wb[real].iter_rows(values_only=True)
         kind = _detect(low, [next(it, ()) for _ in range(2)])
+        if kind == "fx":
+            say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "
+                "not needed. Skipped.")
+            done.append("skipped")
+            continue
         if kind is None:
             say(f"{filename}: sheet '{real}' not recognised, skipped.")
         else:
@@ -786,7 +859,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
     for _, real, kind in sorted(found):
         rows = wb[real].iter_rows(values_only=True)
         head = [next(rows, ()) for _ in range(2)]
-        table = "fx_key" if kind == "fx" else kind
+        table = kind
         scoped = "cycle" in SCHEMA[table][2]
         say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
@@ -795,6 +868,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
         say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")
         done.append(table)
     wb.close()
+    done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
         raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE or Exchange rate file.")
     return done
@@ -813,8 +887,10 @@ def _detect(sheet: str, head: list[tuple]) -> str | None:
         return "actuals"
     if "oc price" in h0 and "network" in h1:
         return "cpe"
+    if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h0):
+        return "fx_currency"
     if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h1):
-        return "fx"
+        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
     return None
 
 
@@ -840,7 +916,8 @@ def _read_site(db, head, rows, src, mode, cycle, say):
         if not code or code in seen or _is_total(r[0]):
             continue
         seen.add(code)
-        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu")))
+        ccy = get(r, "currency") or get(r, "local currency") or get(r, "lc")
+        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu"), ccy.upper()))
     return db.write("site", out, src, mode)
 
 
@@ -890,7 +967,7 @@ def _read_five_key(db, head, rows, src, mode, cycle, say):
     n = db.write("five_key", out, src, mode)
     # the masters this file implies: add the sites and GLIs that are not there yet
     f = {k: names.index(k) for k in names}
-    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]]) for r in out]
+    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]], "") for r in out]
     glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]
     ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)
     if ns or ng:
@@ -959,48 +1036,84 @@ def _read_cpe(db, head, rows, src, mode, cycle, say):
     return db.write("cpe", out, src, mode, cycle)
 
 
-def _read_fx(db, head, rows, src, mode, cycle, say):
-    cyc, cols, found = "", [], []
-    for i, (cl, q) in enumerate(zip(head[0], head[1])):
-        if _txt(cl):
-            cyc = cycle_name(cl)
-            if cyc not in found:
-                found.append(cyc)
-        if i >= 2 and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):
-            cols.append((i, cyc, quarter(q)))
+def _read_fx_currency(db, head, rows, src, mode, cycle, say):
+    """Rates per currency: one row per cycle x currency x rate type (AVG EUR, END EUR, AVG USD, END USD), one column
+    per quarter (year columns are ignored). Only the rows of the cycle being loaded are read."""
+    qcols = [(i, quarter(h)) for i, h in enumerate(head[0]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(h))]
+    found: list[str] = []
+    out = []
+    for r in [head[1], *rows]:
+        if not r or len(r) < 3 or not _txt(r[0]) or not _txt(r[1]):
+            continue
+        c = cycle_name(r[0])
+        if c not in found:
+            found.append(c)
+        rt = RATE_TYPES.get(_norm(r[2]))
+        if rt is None or c != cycle:
+            continue
+        out += [(c, _txt(r[1]).upper(), rt, q, _num(r[i]) if i < len(r) else 0.0) for i, q in qcols]
     if not cycle:
         raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")
-    if cycle not in found:
+    if not out:
         raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")
-    cols = [(i, q) for i, c, q in cols if c == cycle]
-    sets: dict[tuple, str] = {}
-    rates: list[tuple] = []
-    per_key: dict[str, dict[str, str]] = {}
-    for n, r in enumerate(rows, 1):
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        col = FX_TYPES.get(_txt(r[1]))
-        if col is None:
-            continue
-        vec = tuple(_num(r[i]) if i < len(r) else 0.0 for i, _ in cols)
-        sid = sets.get((col, vec))
-        if sid is None:     # the same rates always get the same id, so later loads reuse stored patterns
-            sid = f"{cycle}:{col}:{hashlib.sha1(repr(vec).encode()).hexdigest()[:12]}"
-            sets[(col, vec)] = sid
-            rates += [(sid, col, cycle, q, v) for (_, q), v in zip(cols, vec)]
-        per_key.setdefault(_txt(r[0]), {})[col] = sid
-        if n % 200000 == 0:
-            say(f"{src}: {n:,} rows read…")
-    keys = [(cycle, k, d.get("oc_to_eur", ""), d.get("oc_to_eur_no_triangulation", ""), d.get("lc_to_eur", ""),
-             d.get("end_rate_to_lc", "")) for k, d in per_key.items()]
-    db.add_rate_sets(rates)
-    say(f"{src}: {len(sets)} distinct rate patterns across {len(keys):,} keys for {cycle}.")
-    return db.write("fx_key", keys, src, mode, cycle)
+    return db.write("fx_currency", out, src, "full", cycle)
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx"]
+def _div(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
+def calc_fx_key(db: MasterDB, cycle: str) -> int:
+    """Exchange rates at 5 Key for one cycle, from the currency rates and each key's OC and LC (formulas in the
+    module docstring). Replaces the cycle's rates at 5 Key. Returns the number of keys."""
+    from app.currencies import currency_of
+    rates: dict[tuple[str, str], dict[str, float]] = {}
+    for ccy, rt, q, v in db._q("SELECT currency, rate_type, quarter, rate FROM md_fx_currency WHERE cycle = ?", (cycle,)):
+        rates.setdefault((ccy, rt), {})[q] = v or 0.0
+    qs = sorted({q for d in rates.values() for q in d}, key=_qkey)
+    rate = lambda ccy, rt, q: rates.get((ccy, rt), {}).get(q, 0.0)  # noqa: E731
+    keys = db._q("SELECT k.key, k.oc, s.currency, COALESCE(NULLIF(s.country, ''), k.country) "
+                 "FROM md_five_key k LEFT JOIN md_site s ON s.site_code = k.site_code")
+    pairs: dict[tuple[str, str], dict[str, str]] = {}
+    sets: list[tuple] = []
+    rows = []
+    for key, oc, site_ccy, country in keys:
+        oc = (oc or "").upper()
+        lc = (site_ccy or "").upper() or currency_of(country) or oc
+        ids = pairs.get((oc, lc))
+        if ids is None:
+            vecs = {
+                "end_rate_to_lc": [1.0 if oc == lc else _div(rate(lc, "END EUR", q), rate(oc, "END EUR", q)) for q in qs],
+                "lc_to_eur": [_div(1.0, rate(lc, "AVG EUR", q)) for q in qs],
+                "oc_to_eur_no_triangulation": [_div(1.0, rate(oc, "AVG EUR", q)) for q in qs],
+            }
+            vecs["oc_to_eur"] = [a * b for a, b in zip(vecs["end_rate_to_lc"], vecs["lc_to_eur"])]
+            ids = {}
+            for col, vec in vecs.items():
+                sid = f"{cycle}:{col}:{hashlib.sha1(repr(tuple(round(x, 12) for x in vec)).encode()).hexdigest()[:12]}"
+                ids[col] = sid
+                sets += [(sid, col, cycle, q, v) for q, v in zip(qs, vec)]
+            pairs[(oc, lc)] = ids
+        rows.append((cycle, key, ids["oc_to_eur"], ids["oc_to_eur_no_triangulation"], ids["lc_to_eur"], ids["end_rate_to_lc"]))
+    with db.tx() as s:
+        s.ex("DELETE FROM md_fx_rates WHERE cycle = ?", (cycle,))
+    db.add_rate_sets(sets)
+    db.write("fx_key", rows, "calculated from the exchange rates", "full", cycle)
+    return len(rows)
+
+
+def recalc_fx(db: MasterDB, say=print) -> None:
+    """Recalculates the rates at 5 Key for every cycle that has currency rates."""
+    for c in sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}, key=_ckey):
+        t0 = time.time()
+        n = calc_fx_key(db, c)
+        say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
+
+
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "fx": _read_fx}
+           "cpe": _read_cpe, "fx_currency": _read_fx_currency}
+FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 
 def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape
@@ -1029,7 +1142,7 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
-`,r=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
+`,i=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
 server. The FastAPI routes in app/main.py call the same Workspace methods."""
 
 from __future__ import annotations
@@ -1097,7 +1210,7 @@ def call(op: str, args_json: str) -> str:
         return json.dumps({"ok": False, "status": 403, "error": str(e)})
     except service.DataError as e:
         return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,i=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
+`,a=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
 
 A dataset is either
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
@@ -1413,7 +1526,7 @@ def template_zip() -> bytes:
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
-`,a=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
+`,o=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
 planner edits, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
@@ -2078,7 +2191,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
         "sample_removed": [key(k) for k in removed[:20]],
     }
-`,o=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
+`,s=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
 
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
@@ -2155,7 +2268,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,s=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
+`,c=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
 
 Replicates the four steps documented in docs/anaplan_logic.md:
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
@@ -2301,7 +2414,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
 
     return pd.concat(out, ignore_index=True)[OUT]
-`,c=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
+`,l=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
 
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
@@ -2352,7 +2465,7 @@ def final_end_rate(fx: pd.DataFrame, currency: str, region_eu: bool) -> pd.Serie
     col = "end_eur" if region_eu else "end_usd"
     s = fx[fx["currency"] == currency].set_index("quarter")[col]
     return s.astype(float)
-`,l=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
+`,u=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
 quarterly, so a quarter's volume counts from its first month.
@@ -2486,7 +2599,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
     return per_key, per_kq
-`,u=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
+`,d=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
 
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
@@ -2724,7 +2837,7 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,d=`"""Commodity index per cost model (Anaplan 14.04 - 14.21), for one cycle.
+`,f=`"""Commodity index per cost model (Anaplan 14.04 - 14.21), for one cycle.
 
     14.18 Final Index = Price Index                       if the model's Price Index applicability is on
                       = Index Override                    else if an override is entered
@@ -2920,7 +3033,7 @@ def model_index(*, quarters: list[str], models: pd.DataFrame, model_feedstocks: 
             final = p if appl["price_index"] else (io if io != 0 else total)
             rows.append((m.model, quarter_label(qi), fi, ci, ffx, cfx, total, p, final, gfi, fwo, cwo))
     return pd.DataFrame(rows, columns=OUT)
-`,f=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,p=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
@@ -3195,7 +3308,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p["conversion_override"] = _z(pidx, -(pq * ix["idx_cc"] * vq) - p["conversion"])
     p["forex"] = _z(pidx, -pq * ix["idx_forex"] * vq - L["embedded_fx"])
     return _finish(G, L, gate, p, lines)
-`,p=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,m=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
@@ -3561,7 +3674,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
         "price_index_model": g["model"].isin(pidx_models), **{c: g[c] for c in IDX_PARTS},
     })
-`,m=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,h=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -3635,7 +3748,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,h=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,g=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -4154,7 +4267,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,g=`feedstock,type,currency\r
+`,_=`feedstock,type,currency\r
 Aluminium,EA,USD\r
 PET resin,EA,USD\r
 Polyethylene,EA,USD\r
@@ -4164,7 +4277,7 @@ Raw sugar,EA,USD\r
 Corn,EA,USD\r
 Orange juice,EA,USD\r
 Industrial CO2,Non-CRM,EUR\r
-`,_=`cycle,feedstock,quarter,qoq\r
+`,v=`cycle,feedstock,quarter,qoq\r
 Nov-25,Industrial CO2,FY25-Q1,0.0\r
 Nov-25,Industrial CO2,FY25-Q2,0.02\r
 Nov-25,Industrial CO2,FY25-Q3,0.0098\r
@@ -4213,7 +4326,7 @@ Oct-26,Industrial CO2,FY27-Q1,0.0039\r
 Oct-26,Industrial CO2,FY27-Q2,0.01792\r
 Oct-26,Industrial CO2,FY27-Q3,0.01194\r
 Oct-26,Industrial CO2,FY27-Q4,0.00416\r
-`,v=`cycle,feedstock,month,gross,net\r
+`,y=`cycle,feedstock,month,gross,net\r
 Nov-25,Aluminium,2024-01,2439.5,2259.5\r
 Nov-25,Aluminium,2024-02,2448.0,2268.0\r
 Nov-25,Aluminium,2024-03,2456.5,2276.5\r
@@ -5750,7 +5863,7 @@ Oct-26,Orange juice,2027-09,2.5031,0\r
 Oct-26,Orange juice,2027-10,2.4837,0\r
 Oct-26,Orange juice,2027-11,2.49,0\r
 Oct-26,Orange juice,2027-12,2.5284,0\r
-`,y=`cycle,component,country,quarter,qoq\r
+`,b=`cycle,component,country,quarter,qoq\r
 Nov-25,Energy,Germany,FY25-Q1,0.00622\r
 Nov-25,Energy,Germany,FY25-Q2,0.00351\r
 Nov-25,Energy,Germany,FY25-Q3,0.00699\r
@@ -6327,7 +6440,7 @@ Oct-26,Labour,United Kingdom,FY27-Q1,0.00408\r
 Oct-26,Labour,United Kingdom,FY27-Q2,0.00356\r
 Oct-26,Labour,United Kingdom,FY27-Q3,0.00519\r
 Oct-26,Labour,United Kingdom,FY27-Q4,0.00632\r
-`,b=`cycle,key,quarter,cpe_price_oc\r
+`,x=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -6446,21 +6559,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,x=`currency,eu_segment\r
+`,S=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,S=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,C=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,C=`category,min_dev,max_dev\r
+`,w=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,w=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,T=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -7613,7 +7726,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,T=`cycle,key,quarter,forecast_volume\r
+`,E=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -9798,7 +9911,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,E=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,D=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -10087,12 +10200,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,D=`category,percentage\r
+`,O=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,O=`cycle,model,quarter,item,value\r
+`,k=`cycle,model,quarter,item,value\r
 Oct-26,AL-DE,FY26-Q4,Energy,0.02\r
 Oct-26,AL-DE,FY27-Q1,Energy,0.02\r
 Oct-26,AL-GB,FY26-Q4,Energy,0.02\r
@@ -10123,7 +10236,7 @@ Oct-26,PET-PL,FY27-Q2,PET resin,0.015\r
 Oct-26,PET-TR,FY26-Q4,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q1,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q2,PET resin,0.015\r
-`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,A=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,AL-GB,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,AL-TR,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,AL-DE,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -10202,7 +10315,7 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PE-TR,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PE-PL,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAPER-TR,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,A=`model,component,weightage,currency,lag\r
+`,j=`model,component,weightage,currency,lag\r
 AL-DE,Energy,0.08,,No Lag\r
 AL-DE,Labour,0.05,,No Lag\r
 AL-GB,Energy,0.08,,No Lag\r
@@ -10277,7 +10390,7 @@ SUGAR-NL,Energy,0.08,,No Lag\r
 SUGAR-NL,Labour,0.05,,No Lag\r
 SUGAR-TR,Energy,0.08,,No Lag\r
 SUGAR-TR,Labour,0.05,,No Lag\r
-`,j=`model,feedstock,weightage,lag,currency\r
+`,M=`model,feedstock,weightage,lag,currency\r
 AL-DE,Aluminium,0.55,One Quarter,USD\r
 AL-GB,Aluminium,0.55,One Quarter,USD\r
 AL-MX,Aluminium,0.55,One Quarter,USD\r
@@ -10315,7 +10428,7 @@ SUGAR-DE,Raw sugar,0.7,No Lag,USD\r
 SUGAR-GB,Raw sugar,0.7,No Lag,USD\r
 SUGAR-NL,Raw sugar,0.7,No Lag,USD\r
 SUGAR-TR,Raw sugar,0.7,No Lag,USD\r
-`,M=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
+`,N=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
 AL-DE,Germany,EUR,True,True,True,False,False\r
 AL-GB,United Kingdom,GBP,True,True,True,False,False\r
 AL-MX,Mexico,MXN,True,True,True,False,False\r
@@ -10353,12 +10466,12 @@ SUGAR-DE,Germany,EUR,True,True,True,False,False\r
 SUGAR-GB,United Kingdom,GBP,True,True,True,False,False\r
 SUGAR-NL,Netherlands,EUR,True,True,True,False,False\r
 SUGAR-TR,Türkiye,TRY,True,True,True,False,False\r
-`,N=`cycle,key,quarter,override_price_oc\r
+`,P=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,P=`cycle,model,quarter,index\r
+`,F=`cycle,model,quarter,index\r
 Nov-25,PAPER-DE,FY25-Q1,0.0\r
 Nov-25,PAPER-DE,FY25-Q2,-0.004\r
 Nov-25,PAPER-DE,FY25-Q3,-0.00404\r
@@ -10695,7 +10808,7 @@ Oct-26,GLASS-NL,FY27-Q1,-0.002756\r
 Oct-26,GLASS-NL,FY27-Q2,-0.002782\r
 Oct-26,GLASS-NL,FY27-Q3,0.0\r
 Oct-26,GLASS-NL,FY27-Q4,0.002809\r
-`,F=`key,quarter,price_oc,volume,source,gli_type\r
+`,I=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -11632,7 +11745,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,I=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,L=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -11663,10 +11776,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let L=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,R=L,z=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/master.py":n,"../../../backend/app/rpc.py":r,"../../../backend/app/service.py":i,"../../../backend/app/workspace.py":a,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":o,"../../../backend/engine/forecast.py":s,"../../../backend/engine/fx.py":c,"../../../backend/engine/gli.py":l,"../../../backend/engine/impacts.py":u,"../../../backend/engine/index.py":d,"../../../backend/engine/nmci_breakdown.py":f,"../../../backend/engine/pipeline.py":p,"../../../backend/engine/wap.py":m}),B=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":h,"../../../samples/beverages/commodities.csv":g,"../../../samples/beverages/commodity_buyer_input.csv":_,"../../../samples/beverages/commodity_prices.csv":v,"../../../samples/beverages/conversion_cost.csv":y,"../../../samples/beverages/cpe_prices.csv":b,"../../../samples/beverages/currencies.csv":x,"../../../samples/beverages/cycles.csv":S,"../../../samples/beverages/deviation_bands.csv":C,"../../../samples/beverages/embedded_exposure.csv":w,"../../../samples/beverages/forecast_volume.csv":T,"../../../samples/beverages/fx.csv":E,"../../../samples/beverages/gli_parameters.csv":D,"../../../samples/beverages/index_overrides.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/model_conversion.csv":A,"../../../samples/beverages/model_feedstocks.csv":j,"../../../samples/beverages/models.csv":M,"../../../samples/beverages/overrides.csv":N,"../../../samples/beverages/price_index.csv":P,"../../../samples/beverages/snapshot_first_cycle.csv":F,"../../../samples/beverages/validation_limits.csv":I}),V=e=>self.postMessage(e),H=null,U=async()=>{V({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let R=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,z=R,B=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/currencies.py":e,"../../../backend/app/db.py":t,"../../../backend/app/excel.py":n,"../../../backend/app/master.py":r,"../../../backend/app/rpc.py":i,"../../../backend/app/service.py":a,"../../../backend/app/workspace.py":o,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":s,"../../../backend/engine/forecast.py":c,"../../../backend/engine/fx.py":l,"../../../backend/engine/gli.py":u,"../../../backend/engine/impacts.py":d,"../../../backend/engine/index.py":f,"../../../backend/engine/nmci_breakdown.py":p,"../../../backend/engine/pipeline.py":m,"../../../backend/engine/wap.py":h}),V=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":g,"../../../samples/beverages/commodities.csv":_,"../../../samples/beverages/commodity_buyer_input.csv":v,"../../../samples/beverages/commodity_prices.csv":y,"../../../samples/beverages/conversion_cost.csv":b,"../../../samples/beverages/cpe_prices.csv":x,"../../../samples/beverages/currencies.csv":S,"../../../samples/beverages/cycles.csv":C,"../../../samples/beverages/deviation_bands.csv":w,"../../../samples/beverages/embedded_exposure.csv":T,"../../../samples/beverages/forecast_volume.csv":E,"../../../samples/beverages/fx.csv":D,"../../../samples/beverages/gli_parameters.csv":O,"../../../samples/beverages/index_overrides.csv":k,"../../../samples/beverages/keys.csv":A,"../../../samples/beverages/model_conversion.csv":j,"../../../samples/beverages/model_feedstocks.csv":M,"../../../samples/beverages/models.csv":N,"../../../samples/beverages/overrides.csv":P,"../../../samples/beverages/price_index.csv":F,"../../../samples/beverages/snapshot_first_cycle.csv":I,"../../../samples/beverages/validation_limits.csv":L}),H=e=>self.postMessage(e),U=null,W=async()=>{H({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${R}pyodide.mjs`)).loadPyodide({indexURL:R,stdLibURL:`${L}python_stdlib.zip`,packageBaseUrl:L});V({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),V({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(B,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${z}pyodide.mjs`)).loadPyodide({indexURL:z,stdLibURL:`${R}python_stdlib.zip`,packageBaseUrl:R});H({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),H({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(B).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(B).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(V,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),H=e.globals.get(`_call`),V({type:`ready`})},W=(()=>{try{return new URL(L).host}catch{return L}})(),G=Promise.race([U(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${W}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw V({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${W}`:t}),e});self.addEventListener(`error`,e=>V({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await G;let e=performance.now(),i=JSON.parse(H(n,JSON.stringify(r??{})));V({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){V({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),U=e.globals.get(`_call`),H({type:`ready`})},G=(()=>{try{return new URL(R).host}catch{return R}})(),K=Promise.race([W(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${G}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw H({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${G}`:t}),e});self.addEventListener(`error`,e=>H({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await K;let e=performance.now(),i=JSON.parse(U(n,JSON.stringify(r??{})));H({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){H({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

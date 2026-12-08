@@ -7,7 +7,8 @@ Tables:
     five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
-    fx_key      Exchange rates          cycle, key -> one rate set per rate type
+    fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
+    fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
 
 Loading (`load_file`):
@@ -20,8 +21,19 @@ Loading (`load_file`):
 - a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing
   master rows are never overwritten by it).
 
-Exchange rates at 5 Key level repeat a few hundred patterns across 100k+ keys, so each pattern is stored once
-(fx_rates) and every key points at its patterns (fx_key).
+Exchange rates at 5 Key level are calculated from the currency rates (`calc_fx_key`), per cycle, after every load
+of exchange rates, sites or 5 Keys. A key's local currency (LC) is its site's currency, else the currency of the
+site's country (app/currencies.py), else its order currency (OC):
+
+    End Rate to LC  = 1 if OC = LC, else END EUR[LC] / END EUR[OC]
+    LC to EUR       = 1 / AVG EUR[LC]
+    OC to EUR       = End Rate to LC x LC to EUR
+    OC to EUR (w/o triangulation) = 1 / AVG EUR[OC]
+    (rates are units of currency per 1 EUR; a division by zero gives 0)
+
+They repeat a few hundred patterns across 100k+ keys (one per OC / LC pair), so each pattern is stored once
+(fx_rates) and every key points at its patterns (fx_key). The large exchange-rates-at-5-Key-level file is no longer
+needed and is skipped if loaded.
 
 Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of
 the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....
@@ -43,7 +55,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 2
 SCHEMA = {
-    "site": ("Site master", "master", ["site_code", "name", "country", "bu"]),
+    "site": ("Site master", "master", ["site_code", "name", "country", "bu", "currency"]),
     "gli": ("GLI / FG master", "master",
             ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",
              "interspec_description"]),
@@ -54,11 +66,14 @@ SCHEMA = {
     "actuals": ("Actuals", "transaction",
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
-    "fx_key": ("Exchange rates (5 Key level)", "transaction",
+    "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
+    "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key"}
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key",
+      "fx_currency": "currency"}
+RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
 NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
@@ -219,9 +234,15 @@ class MasterDB:
             for name, (_, _, cols) in SCHEMA.items():
                 coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
                 s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
+                have = ({r[1] for r in s.ex(f"PRAGMA table_info(md_{name})").fetchall()} if self.kind == "sqlite" else
+                        {r[0] for r in s.ex("SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                                            (f"md_{name}",)).fetchall()})
+                for c in cols:   # columns added since the table was made (e.g. the site's currency)
+                    if c not in have:
+                        s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
-                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -296,7 +317,7 @@ class MasterDB:
     # ----- reading -----
     def cycles(self) -> list[str]:
         out: set[str] = set()
-        for t in ("actuals", "cpe", "fx_key"):
+        for t in ("actuals", "cpe", "fx_currency", "fx_key"):
             out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
         return sorted(out, key=_ckey)
 
@@ -449,8 +470,11 @@ class Job:
 
     def _run(self, db, files, mode, cycle) -> None:
         try:
+            changed: set[str] = set()
             for name, path in files:
-                load_file(db, name, path, mode, cycle, self.say)
+                changed |= set(load_file(db, name, path, mode, cycle, self.say))
+            if changed & FX_INPUTS:
+                recalc_fx(db, self.say)
             self.say("Done.")
         except Exception as e:  # noqa: BLE001
             with self.lock:
@@ -484,6 +508,11 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
             continue
         it = wb[real].iter_rows(values_only=True)
         kind = _detect(low, [next(it, ()) for _ in range(2)])
+        if kind == "fx":
+            say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "
+                "not needed. Skipped.")
+            done.append("skipped")
+            continue
         if kind is None:
             say(f"{filename}: sheet '{real}' not recognised, skipped.")
         else:
@@ -492,7 +521,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
     for _, real, kind in sorted(found):
         rows = wb[real].iter_rows(values_only=True)
         head = [next(rows, ()) for _ in range(2)]
-        table = "fx_key" if kind == "fx" else kind
+        table = kind
         scoped = "cycle" in SCHEMA[table][2]
         say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
@@ -501,6 +530,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
         say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")
         done.append(table)
     wb.close()
+    done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
         raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE or Exchange rate file.")
     return done
@@ -519,8 +549,10 @@ def _detect(sheet: str, head: list[tuple]) -> str | None:
         return "actuals"
     if "oc price" in h0 and "network" in h1:
         return "cpe"
+    if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h0):
+        return "fx_currency"
     if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h1):
-        return "fx"
+        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
     return None
 
 
@@ -546,7 +578,8 @@ def _read_site(db, head, rows, src, mode, cycle, say):
         if not code or code in seen or _is_total(r[0]):
             continue
         seen.add(code)
-        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu")))
+        ccy = get(r, "currency") or get(r, "local currency") or get(r, "lc")
+        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu"), ccy.upper()))
     return db.write("site", out, src, mode)
 
 
@@ -596,7 +629,7 @@ def _read_five_key(db, head, rows, src, mode, cycle, say):
     n = db.write("five_key", out, src, mode)
     # the masters this file implies: add the sites and GLIs that are not there yet
     f = {k: names.index(k) for k in names}
-    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]]) for r in out]
+    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]], "") for r in out]
     glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]
     ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)
     if ns or ng:
@@ -665,48 +698,84 @@ def _read_cpe(db, head, rows, src, mode, cycle, say):
     return db.write("cpe", out, src, mode, cycle)
 
 
-def _read_fx(db, head, rows, src, mode, cycle, say):
-    cyc, cols, found = "", [], []
-    for i, (cl, q) in enumerate(zip(head[0], head[1])):
-        if _txt(cl):
-            cyc = cycle_name(cl)
-            if cyc not in found:
-                found.append(cyc)
-        if i >= 2 and re.fullmatch(r"q[1-4] fy\d\d", _norm(q)):
-            cols.append((i, cyc, quarter(q)))
+def _read_fx_currency(db, head, rows, src, mode, cycle, say):
+    """Rates per currency: one row per cycle x currency x rate type (AVG EUR, END EUR, AVG USD, END USD), one column
+    per quarter (year columns are ignored). Only the rows of the cycle being loaded are read."""
+    qcols = [(i, quarter(h)) for i, h in enumerate(head[0]) if re.fullmatch(r"q[1-4] fy\d\d", _norm(h))]
+    found: list[str] = []
+    out = []
+    for r in [head[1], *rows]:
+        if not r or len(r) < 3 or not _txt(r[0]) or not _txt(r[1]):
+            continue
+        c = cycle_name(r[0])
+        if c not in found:
+            found.append(c)
+        rt = RATE_TYPES.get(_norm(r[2]))
+        if rt is None or c != cycle:
+            continue
+        out += [(c, _txt(r[1]).upper(), rt, q, _num(r[i]) if i < len(r) else 0.0) for i, q in qcols]
     if not cycle:
         raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")
-    if cycle not in found:
+    if not out:
         raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")
-    cols = [(i, q) for i, c, q in cols if c == cycle]
-    sets: dict[tuple, str] = {}
-    rates: list[tuple] = []
-    per_key: dict[str, dict[str, str]] = {}
-    for n, r in enumerate(rows, 1):
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        col = FX_TYPES.get(_txt(r[1]))
-        if col is None:
-            continue
-        vec = tuple(_num(r[i]) if i < len(r) else 0.0 for i, _ in cols)
-        sid = sets.get((col, vec))
-        if sid is None:     # the same rates always get the same id, so later loads reuse stored patterns
-            sid = f"{cycle}:{col}:{hashlib.sha1(repr(vec).encode()).hexdigest()[:12]}"
-            sets[(col, vec)] = sid
-            rates += [(sid, col, cycle, q, v) for (_, q), v in zip(cols, vec)]
-        per_key.setdefault(_txt(r[0]), {})[col] = sid
-        if n % 200000 == 0:
-            say(f"{src}: {n:,} rows read…")
-    keys = [(cycle, k, d.get("oc_to_eur", ""), d.get("oc_to_eur_no_triangulation", ""), d.get("lc_to_eur", ""),
-             d.get("end_rate_to_lc", "")) for k, d in per_key.items()]
-    db.add_rate_sets(rates)
-    say(f"{src}: {len(sets)} distinct rate patterns across {len(keys):,} keys for {cycle}.")
-    return db.write("fx_key", keys, src, mode, cycle)
+    return db.write("fx_currency", out, src, "full", cycle)
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx"]
+def _div(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
+def calc_fx_key(db: MasterDB, cycle: str) -> int:
+    """Exchange rates at 5 Key for one cycle, from the currency rates and each key's OC and LC (formulas in the
+    module docstring). Replaces the cycle's rates at 5 Key. Returns the number of keys."""
+    from app.currencies import currency_of
+    rates: dict[tuple[str, str], dict[str, float]] = {}
+    for ccy, rt, q, v in db._q("SELECT currency, rate_type, quarter, rate FROM md_fx_currency WHERE cycle = ?", (cycle,)):
+        rates.setdefault((ccy, rt), {})[q] = v or 0.0
+    qs = sorted({q for d in rates.values() for q in d}, key=_qkey)
+    rate = lambda ccy, rt, q: rates.get((ccy, rt), {}).get(q, 0.0)  # noqa: E731
+    keys = db._q("SELECT k.key, k.oc, s.currency, COALESCE(NULLIF(s.country, ''), k.country) "
+                 "FROM md_five_key k LEFT JOIN md_site s ON s.site_code = k.site_code")
+    pairs: dict[tuple[str, str], dict[str, str]] = {}
+    sets: list[tuple] = []
+    rows = []
+    for key, oc, site_ccy, country in keys:
+        oc = (oc or "").upper()
+        lc = (site_ccy or "").upper() or currency_of(country) or oc
+        ids = pairs.get((oc, lc))
+        if ids is None:
+            vecs = {
+                "end_rate_to_lc": [1.0 if oc == lc else _div(rate(lc, "END EUR", q), rate(oc, "END EUR", q)) for q in qs],
+                "lc_to_eur": [_div(1.0, rate(lc, "AVG EUR", q)) for q in qs],
+                "oc_to_eur_no_triangulation": [_div(1.0, rate(oc, "AVG EUR", q)) for q in qs],
+            }
+            vecs["oc_to_eur"] = [a * b for a, b in zip(vecs["end_rate_to_lc"], vecs["lc_to_eur"])]
+            ids = {}
+            for col, vec in vecs.items():
+                sid = f"{cycle}:{col}:{hashlib.sha1(repr(tuple(round(x, 12) for x in vec)).encode()).hexdigest()[:12]}"
+                ids[col] = sid
+                sets += [(sid, col, cycle, q, v) for q, v in zip(qs, vec)]
+            pairs[(oc, lc)] = ids
+        rows.append((cycle, key, ids["oc_to_eur"], ids["oc_to_eur_no_triangulation"], ids["lc_to_eur"], ids["end_rate_to_lc"]))
+    with db.tx() as s:
+        s.ex("DELETE FROM md_fx_rates WHERE cycle = ?", (cycle,))
+    db.add_rate_sets(sets)
+    db.write("fx_key", rows, "calculated from the exchange rates", "full", cycle)
+    return len(rows)
+
+
+def recalc_fx(db: MasterDB, say=print) -> None:
+    """Recalculates the rates at 5 Key for every cycle that has currency rates."""
+    for c in sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}, key=_ckey):
+        t0 = time.time()
+        n = calc_fx_key(db, c)
+        say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
+
+
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "fx": _read_fx}
+           "cpe": _read_cpe, "fx_currency": _read_fx_currency}
+FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 
 def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape

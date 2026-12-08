@@ -147,23 +147,45 @@ def test_incremental_transaction_load(db, tmp_path):
     assert db.page("cpe")["total"] == 1
 
 
-def test_fx_reads_only_the_chosen_cycle(db, tmp_path):
+RATES = book({"Sheet 1": [["", "", "", "Q1 FY25", "Q2 FY25", "FY25"],
+                          *[[f"{c} Cycle", ccy, rt, *v, 0] for c in ("Aug 26", "Oct 26") for ccy, rt, v in (
+                              ("EUR", "AVG EUR", (1, 1)), ("EUR", "END EUR", (1, 1)),
+                              ("USD", "AVG EUR", (1.1, 1.2)), ("USD", "END EUR", (1.05, 1.15)), ("USD", "AVG USD", (1, 1)),
+                              ("GBP", "AVG EUR", (0.85, 0.8)), ("GBP", "END EUR", (0.86, 0.9)))]]})
+SITE_CCY = book({"Sheet 1": [["", "Site Code", "Name", "Country", "BU", "Currency"], ["Site 1", "STX001", "Site 1", "Country A", "Region A", ""],
+                             ["Site 2", "STX002", "Site 2", "Country B", "Region B", "GBP"]]})
+
+
+def test_rates_at_5_key_are_calculated(db, tmp_path):
     with pytest.raises(m.LoadError, match="no open cycle"):
-        load(db, tmp_path, "fx.xlsx", FX)
+        load(db, tmp_path, "rates.xlsx", RATES)
     with pytest.raises(m.LoadError, match="no rates for the current cycle, Dec-26"):
-        load(db, tmp_path, "fx.xlsx", FX, cycle="Dec-26")
-    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")
-    rows = db.page("fx_key")["rows"]                     # one row per key and rate type
-    assert len(rows) == 8
-    k2 = next(r for r in rows if r["key"] == K2 and r["rate_type"] == "oc_to_eur")
-    assert k2["FY25-Q1"] == 0.92 and k2["FY25-Q2"] == 0.93 and k2["cycle"] == "Oct-26"
-    assert len(db._q("SELECT DISTINCT rate_set FROM md_fx_rates")) == 8      # 2 patterns × 4 rate types
-    load(db, tmp_path, "fx.xlsx", FX, cycle="Aug-26")
-    assert {x["name"]: x for x in db.tables()}["fx_key"]["by_cycle"] == {"Aug-26": 2, "Oct-26": 2}
-    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")                         # reloading reuses the stored patterns
-    assert len(db._q("SELECT DISTINCT rate_set FROM md_fx_rates")) == 16
-    csv = m.to_csv_bytes(db, "fx_key", "Oct-26").decode("utf-8-sig").splitlines()
-    assert csv[0] == "cycle,key,rate_type,FY25-Q1,FY25-Q2" and len(csv) == 9
+        load(db, tmp_path, "rates.xlsx", RATES, cycle="Dec-26")
+    load(db, tmp_path, "5key.xlsx", FIVE_KEY)
+    load(db, tmp_path, "site.xlsx", SITE_CCY)                         # K2's site uses GBP; K1's site has none: LC = OC
+    assert load(db, tmp_path, "rates.xlsx", RATES, cycle="Oct-26") == ["fx_currency"]
+    assert db.page("fx_currency", cycle="Oct-26")["total"] == 14 and db.page("fx_currency", cycle="Aug-26")["total"] == 0
+    m.recalc_fx(db, lambda _: None)
+    r = {(x["key"], x["rate_type"]): x for x in db.page("fx_key", cycle="Oct-26")["rows"]}
+    assert r[(K1, "oc_to_eur")]["FY25-Q1"] == 1 and r[(K1, "end_rate_to_lc")]["FY25-Q2"] == 1
+    assert r[(K2, "end_rate_to_lc")]["FY25-Q1"] == pytest.approx(0.86 / 1.05)           # END EUR[LC] / END EUR[OC]
+    assert r[(K2, "lc_to_eur")]["FY25-Q2"] == pytest.approx(1 / 0.8)                     # 1 / AVG EUR[LC]
+    assert r[(K2, "oc_to_eur")]["FY25-Q1"] == pytest.approx(0.86 / 1.05 / 0.85)
+    assert r[(K2, "oc_to_eur_no_triangulation")]["FY25-Q2"] == pytest.approx(1 / 1.2)   # 1 / AVG EUR[OC]
+    assert {x["name"]: x for x in db.tables()}["fx_key"]["by_cycle"] == {"Oct-26": 2}
+
+
+def test_rates_file_at_5_key_level_is_skipped(db, tmp_path):
+    log = []
+    p = tmp_path / "fx.xlsx"
+    p.write_bytes(FX)
+    assert m.load_file(db, "fx.xlsx", p, cycle="Oct-26", say=log.append) == ["skipped"]
+    assert "calculated" in log[-1] and db.page("fx_key")["total"] == 0
+
+
+def test_country_gives_the_local_currency(db, tmp_path):
+    from app.currencies import currency_of
+    assert currency_of("Germany") == "EUR" and currency_of(" india ") == "INR" and currency_of("Country A") is None
 
 
 def test_unknown_workbook_is_refused(db, tmp_path):
@@ -223,10 +245,12 @@ def test_load_through_the_api():
 def test_rate_check_is_per_cycle(db, tmp_path):
     load(db, tmp_path, "5key.xlsx", FIVE_KEY)
     load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Oct-26")
-    load(db, tmp_path, "fx.xlsx", FX, cycle="Aug-26")                # rates only for another cycle
+    load(db, tmp_path, "rates.xlsx", RATES, cycle="Aug-26")              # rates only for another cycle
+    m.recalc_fx(db, lambda _: None)
     rate = lambda: next(c for c in db.checks() if "exchange rates" in c["title"])  # noqa: E731
     assert rate()["status"] == "issue" and rate()["examples"] == [f"Oct-26: {K1}"]
-    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")
+    load(db, tmp_path, "rates.xlsx", RATES, cycle="Oct-26")
+    m.recalc_fx(db, lambda _: None)
     assert rate()["status"] == "ok"
 
 

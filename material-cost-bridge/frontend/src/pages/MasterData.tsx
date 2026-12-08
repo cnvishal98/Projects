@@ -83,7 +83,7 @@ export default function MasterDataPage() {
   return (
     <>
       <PageTitle title="Data"
-        sub={<>Master data (Site, GLI / FG, 5 Key) and transaction data (Actuals, CPE, exchange rates). Load a file whenever it
+        sub={<>Master data (Site, GLI / FG, 5 Key) and transaction data (Actuals, CPE, exchange rates per currency; the rates at 5 Key are calculated). Load a file whenever it
           changes: the app sees whether it is a full extract or a few changes, and transaction data goes to the current
           cycle{ov?.current_cycle ? <>, <b className="font-semibold text-ink">{ov.current_cycle}</b></> : ""}.</>}
         right={<>
@@ -105,7 +105,7 @@ export default function MasterDataPage() {
         <section className="card mb-5 p-6 text-[14px] leading-relaxed text-ink-2">
           <p className="mb-2 text-[15px] font-semibold text-ink">Nothing loaded yet</p>
           Click <b>Load files</b> and pick your workbooks (several at once is fine): Site master, 5 Key attributes (5 Key and GLI
-          master), Actuals, CPE prices and exchange rates at 5 Key level. The app recognises each file from its headers. A 5 Key
+          master), Actuals, CPE prices and the Exchange rate file (rates per currency). The app recognises each file from its headers. Exchange rates at 5 Key level are calculated from the currency rates and each key's order and local currency. A 5 Key
           file also adds any sites and GLIs it uses that are not in their masters yet. A <i>Mapping</i> sheet and the old-code{" "}
           <i>Sheet 1</i> are skipped, and buyer e-mail addresses are stored as Buyer 1, Buyer 2, …
         </section>
