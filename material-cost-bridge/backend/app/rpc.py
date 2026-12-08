@@ -52,8 +52,6 @@ def call(op: str, args_json: str) -> str:
             out = w.flags(a["cycle"])
         elif op == "act":
             out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))
-        elif op == "new_cycle":
-            out = w.new_cycle(a["cycle"], a["cycle_month"], int(a.get("actualised_quarters") or 0), a.get("copy_from"), user, role)
         elif op == "audit":
             out = w.audit()
         elif op == "reset":

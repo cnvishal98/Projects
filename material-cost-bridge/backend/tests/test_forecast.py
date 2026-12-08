@@ -79,12 +79,9 @@ def test_final_price_formulas():
     e = run(grid(category="Packaging", oc_eq_lc=True, emb_factor_coc=0.05))
     assert e.loc["FY26-Q3", "forecast_price"] == pytest.approx(10.0 * 1.02)
     assert e.loc["FY26-Q4", "forecast_price"] == pytest.approx(10.0 * 1.02 * 1.02)
-    # Packaging Tail with Index on Pre. Quarter: divided by embedded factor; index only if 14.18 Price Index <> 0
-    e = run(grid(category="Packaging", gli_tier="Tail", oc_eq_lc=True, emb_factor_coc=0.05, price_index=0.03))
-    assert e.loc["FY26-Q4", "forecast_price"] == pytest.approx(e.loc["FY26-Q3", "forecast_price"] * 1.02 / 0.95)
+    # Packaging Tail with Index on Pre. Quarter: x (1 + index), divided by the embedded factor
     e = run(grid(category="Packaging", gli_tier="Tail", oc_eq_lc=True, emb_factor_coc=0.05))
-    assert e.loc["FY26-Q4", "final_net_index"] == 0
-    assert e.loc["FY26-Q4", "forecast_price"] == pytest.approx(e.loc["FY26-Q3", "forecast_price"] / 0.95)
+    assert e.loc["FY26-Q4", "forecast_price"] == pytest.approx(e.loc["FY26-Q3", "forecast_price"] * 1.02 / 0.95)
     # embedded factor of exactly 1 is ignored (would divide by zero)
     e = run(grid(oc_eq_lc=True, emb_factor_coc=1.0))
     assert e.loc["FY26-Q4", "embedded_factor"] == 1.0

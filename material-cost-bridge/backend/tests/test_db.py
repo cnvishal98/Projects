@@ -27,9 +27,9 @@ def fresh():
 
 
 def qoq_row(w):
-    t = w.tables["commodity_buyer_input"]
+    t = w.tables["cost_model_index"]
     r = t[t["cycle"] == "Oct-26"].iloc[-1]
-    return {"cycle": "Oct-26", "feedstock": r["feedstock"], "quarter": r["quarter"]}, r["qoq"]
+    return {"cycle": "Oct-26", "key": r["key"], "quarter": r["quarter"]}, r["index"]
 
 
 def test_seed_and_reload_give_the_same_workspace(store):
@@ -45,11 +45,11 @@ def test_seed_and_reload_give_the_same_workspace(store):
 def test_an_edit_and_its_audit_survive_a_restart(store):
     w = Workspace(store)
     key, old = qoq_row(w)
-    w.upsert("commodity_buyer_input", {**key, "qoq": "0.0321"}, "supplier letter", "Bea", "buyer")
+    w.upsert("cost_model_index", {**key, "index": "0.0321"}, "supplier letter", "Bea", "buyer")
     w2 = Workspace(fresh())
-    t = w2.tables["commodity_buyer_input"]
-    hit = t[(t["cycle"] == key["cycle"]) & (t["feedstock"] == key["feedstock"]) & (t["quarter"] == key["quarter"])]
-    assert hit["qoq"].iloc[0] == "0.0321"
+    t = w2.tables["cost_model_index"]
+    hit = t[(t["cycle"] == key["cycle"]) & (t["key"] == key["key"]) & (t["quarter"] == key["quarter"])]
+    assert hit["index"].iloc[0] == "0.0321"
     a = w2.audit(10)
     assert a[0]["user"] == "Bea" and a[0]["reason"] == "supplier letter"
 
@@ -58,10 +58,10 @@ def test_a_refused_change_leaves_the_database_unchanged(store):
     w = Workspace(store)
     key, old = qoq_row(w)
     with pytest.raises(service.DataError):
-        w.upsert("commodity_buyer_input", {**key, "qoq": "0.5"}, "", "Bea", "buyer")      # no reason
+        w.upsert("cost_model_index", {**key, "index": "0.5"}, "", "Bea", "buyer")      # no reason
     w2 = Workspace(fresh())
-    t = w2.tables["commodity_buyer_input"]
-    assert (t["qoq"] == "0.5").sum() == 0
+    t = w2.tables["cost_model_index"]
+    assert (t["index"] == "0.5").sum() == 0
     assert w2.audit(10) == []
 
 
@@ -73,23 +73,23 @@ def test_a_failure_halfway_rolls_back_every_write(store, monkeypatch):
         raise RuntimeError("database went away")
     monkeypatch.setattr(w, "_audit", boom)          # fails after the table was written
     with pytest.raises(RuntimeError):
-        w.upsert("commodity_buyer_input", {**key, "qoq": "0.0777"}, "test", "Bea", "buyer")
+        w.upsert("cost_model_index", {**key, "index": "0.0777"}, "test", "Bea", "buyer")
     w2 = Workspace(fresh())
-    t = w2.tables["commodity_buyer_input"]
-    assert (t["qoq"] == "0.0777").sum() == 0       # the table write was rolled back with the rest
-    assert (w.tables["commodity_buyer_input"]["qoq"] == "0.0777").sum() == 0   # and memory re-read
+    t = w2.tables["cost_model_index"]
+    assert (t["index"] == "0.0777").sum() == 0       # the table write was rolled back with the rest
+    assert (w.tables["cost_model_index"]["index"] == "0.0777").sum() == 0   # and memory re-read
 
 
 def test_two_people_saving_at_once_both_land(store):
     w = Workspace(store)
-    t = w.tables["commodity_buyer_input"]
+    t = w.tables["cost_model_index"]
     rows = t[t["cycle"] == "Oct-26"].tail(2).to_dict("records")
     errs = []
 
     def save(r, v, who):
         try:
-            w.upsert("commodity_buyer_input", {"cycle": r["cycle"], "feedstock": r["feedstock"], "quarter": r["quarter"],
-                                               "qoq": v}, "parallel", who, "buyer")
+            w.upsert("cost_model_index", {"cycle": r["cycle"], "key": r["key"], "quarter": r["quarter"],
+                                               "index": v}, "parallel", who, "buyer")
         except Exception as e:  # noqa: BLE001
             errs.append(e)
     th = [threading.Thread(target=save, args=(rows[0], "0.011", "A")),
@@ -98,6 +98,6 @@ def test_two_people_saving_at_once_both_land(store):
     [x.join() for x in th]
     assert not errs
     w2 = Workspace(fresh())
-    vals = set(w2.tables["commodity_buyer_input"]["qoq"])
+    vals = set(w2.tables["cost_model_index"]["index"])
     assert {"0.011", "0.022"} <= vals
     assert {a["user"] for a in w2.audit(10)} == {"A", "B"}

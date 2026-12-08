@@ -23,8 +23,8 @@ def roles_on(monkeypatch):
 
 def test_roles_off_lets_anyone_edit(w, monkeypatch):
     monkeypatch.setattr(workspace, "ENFORCE_ROLES", False)
-    row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
-    w.upsert("commodity_buyer_input", row, "why", "x", "viewer")
+    row = {"cycle": "Oct-26", "key": "PKG-1001-GB03-TH-N90-GBP", "quarter": "FY27-Q1", "index": "0.03"}
+    w.upsert("cost_model_index", row, "why", "x", "viewer")
     w.act("Oct-26", "lock", "x", "viewer")
     assert w.state_of("Oct-26") == "locked"
 
@@ -61,17 +61,17 @@ def test_buyer_edit_recalculates_and_is_audited(w):
 
 
 def test_edit_rules(w):
-    row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
+    row = {"cycle": "Oct-26", "key": "PKG-1001-GB03-TH-N90-GBP", "quarter": "FY27-Q1", "index": "0.03"}
     with pytest.raises(Denied):
-        w.upsert("commodity_buyer_input", row, "why", "x", "viewer")
+        w.upsert("cost_model_index", row, "why", "x", "viewer")
     with pytest.raises(DataError, match="reason"):
-        w.upsert("commodity_buyer_input", row, " ", "x", "buyer")
+        w.upsert("cost_model_index", row, " ", "x", "data")
     with pytest.raises(DataError, match="not a number"):
-        w.upsert("commodity_buyer_input", {**row, "qoq": "abc"}, "why", "x", "buyer")
+        w.upsert("cost_model_index", {**row, "index": "abc"}, "why", "x", "data")
     with pytest.raises(Denied, match="Closed"):
-        w.upsert("commodity_buyer_input", {**row, "cycle": "Aug-26"}, "why", "x", "buyer")
-    w.upsert("commodity_buyer_input", row, "why", "x", "buyer")
-    w.delete_row("commodity_buyer_input", row, "typo", "x", "buyer")
+        w.upsert("cost_model_index", {**row, "cycle": "Aug-26"}, "why", "x", "data")
+    w.upsert("cost_model_index", row, "why", "x", "data")
+    w.delete_row("cost_model_index", row, "typo", "x", "data")
     assert w.audit()[0]["action"] == "delete_row"
 
 
@@ -141,22 +141,6 @@ def test_old_stages_read_as_open(w):
     cs["Oct-26"]["state"] = "validation"
     w.store.write_doc("cycle_state", cs)
     assert w.state_of("Oct-26") == "open"
-
-
-def test_new_cycle_needs_data_before_calculation(w):
-    with pytest.raises(Denied):
-        w.new_cycle("Dec-26", "2026-12", 7, None, "b", "buyer")
-    out = w.new_cycle("Dec-26", "2026-12", 7, "Oct-26", "fp", "fpa")
-    assert out["copied"]["commodity_buyer_input"] > 0
-    assert w.state_of("Dec-26") == "open" and "Dec-26" not in w.dataset().cycles
-    with pytest.raises(DataError, match="no data yet"):
-        w.act("Dec-26", "lock", "fp", "fpa")
-    for n in ("forecast_volume", "fx", "commodity_prices"):
-        df = w.tables[n]
-        p = w.preview(n, f"{n}.csv", df[df.cycle == "Oct-26"].assign(cycle="Dec-26").to_csv(index=False).encode(), "d", "admin")
-        assert p["counts"]["added"] == p["counts"]["rows"] and not p["errors"], p["errors"]
-        w.accept(p["id"], "d", "admin")
-    assert "Dec-26" in w.dataset().cycles                              # calculated as soon as its data is in
 
 
 def test_file_store_round_trip(tmp_path, base):

@@ -53,22 +53,14 @@ TABLES: dict[str, dict] = {
     "gli_parameters": T(label="GLI Top/Tail cut-off by category", kind="master", owners={"admin"}, nk=["category"]),
     "validation_limits": T(label="Price validation limits", kind="master", owners={"admin"}, nk=["table", "country", "group"]),
     "deviation_bands": T(label="Code churn deviation bands", kind="master", owners={"admin"}, nk=["category"]),
-    "models": T(label="Cost models", kind="master", owners={"analyst"}, nk=["model"]),
-    "model_feedstocks": T(label="Cost model recipes (feedstocks)", kind="master", owners={"analyst"}, nk=["model", "feedstock"]),
-    "model_conversion": T(label="Cost model conversion weights", kind="master", owners={"analyst"}, nk=["model", "component"]),
-    "commodities": T(label="Commodities", kind="master", owners={"analyst"}, nk=["feedstock"]),
     "snapshot_first_cycle": T(label="Opening snapshot (first cycle)", kind="master", owners={"admin"}, nk=["key", "quarter"]),
     "actuals": T(label="Actual purchases", kind="transaction", owners={"data"}, nk=["key", "quarter"]),
     "forecast_volume": T(label="Forecast volume", kind="transaction", owners={"data"}, nk=["cycle", "key", "quarter"]),
     "fx": T(label="FX rates", kind="transaction", owners={"data"}, nk=["cycle", "currency", "quarter"]),
     "cpe_prices": T(label="Contract prices (CPE)", kind="transaction", owners={"buyer", "data"}, nk=["cycle", "key", "quarter"]),
-    "commodity_prices": T(label="Commodity prices", kind="transaction", owners={"analyst"}, nk=["cycle", "feedstock", "month"]),
-    "conversion_cost": T(label="Conversion cost movement", kind="transaction", owners={"analyst"}, nk=["cycle", "component", "country", "quarter"]),
-    "price_index": T(label="Price indices", kind="transaction", owners={"analyst"}, nk=["cycle", "model", "quarter"]),
+    "cost_model_index": T(label="Cost model index", kind="transaction", owners={"analyst", "data"}, nk=["cycle", "key", "quarter"]),
     "embedded_exposure": T(label="Embedded currency exposure", kind="transaction", owners={"analyst"}, nk=["cycle", "embedded_key", "currency", "quarter"]),
-    "commodity_buyer_input": T(label="Buyer quarter-on-quarter %", kind="planner", owners={"buyer"}, nk=["cycle", "feedstock", "quarter"]),
     "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),
-    "index_overrides": T(label="Index overrides", kind="planner", owners={"analyst"}, nk=["cycle", "model", "quarter", "item"]),
     "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),
     "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),
 }
@@ -76,10 +68,11 @@ COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 # when each kind of cycle-scoped table may change, by the cycle's state
 OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
-REQUIRED_FOR_RUN = ["forecast_volume", "fx", "commodity_prices", "conversion_cost", "price_index", "embedded_exposure",
-                    "commodity_buyer_input"]
-CARRY_FORWARD = ["commodity_buyer_input", "conversion_cost", "price_index", "embedded_exposure", "index_overrides",
-                 "gli_overrides"]
+REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]
+# Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold
+# these tables; they are ignored.
+RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",
+           "price_index", "commodity_buyer_input", "index_overrides"}
 
 NUMERIC = set(pipeline.NUMERIC)
 BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",
@@ -228,6 +221,13 @@ class Workspace:
             store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
                                      "is_demo": demo, "created": now()})
         self.tables = self._read()
+        missing = [n for n in pipeline.INPUTS if n not in self.tables]
+        if missing and store.read_doc("meta", {}).get("is_demo"):     # a demo workspace from an older version: start again
+            store.clear()
+            return self._seed(None, None, None)
+        for n in missing:                                          # an older own workspace: add the new table, empty
+            store.write_table(n, pd.DataFrame(columns=pipeline.INPUTS[n]))
+            self.tables[n] = pd.DataFrame(columns=pipeline.INPUTS[n])
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
             st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}
@@ -424,10 +424,6 @@ class Workspace:
             flag(~df["key"].isin(set(self.tables["keys"]["key"])), "key not in the material keys table")
         if "cycle" in df.columns and name != "cycles":
             flag(~df["cycle"].isin(set(self.tables["cycles"]["cycle"])), "cycle not set up yet")
-        if "model" in df.columns and name not in ("models",):
-            flag((df["model"] != "") & ~df["model"].isin(set(self.tables["models"]["model"])), "cost model not in the cost models table")
-        if "feedstock" in df.columns and name not in ("commodities", "model_feedstocks"):
-            flag(~df["feedstock"].isin(set(self.tables["commodities"]["feedstock"])), "commodity not in the commodities table")
         if "currency" in df.columns and name in ("fx",):
             flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")
         return errs
@@ -597,37 +593,6 @@ class Workspace:
         self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",
                     reason=note or None)
         return {"ok": True, "state": to}
-
-    @_action
-    def new_cycle(self, cycle: str, cycle_month: str, actualised_quarters: int, copy_from: str | None,
-                  user: str, role: str) -> dict:
-        self._check_role(role, {"fpa"})
-        cycle = cycle.strip()
-        cyc = self.tables["cycles"]
-        if not re.match(r"^[A-Za-z]{3}-\d{2}$", cycle):
-            raise service.DataError("Name the cycle like Dec-26.")
-        if cycle in set(cyc["cycle"]):
-            raise service.DataError(f"{cycle} already exists.")
-        if not M_RX.match(cycle_month):
-            raise service.DataError("Cycle month must look like 2026-12.")
-        src = copy_from or cyc["cycle"].iloc[-1]
-        if src not in set(cyc["cycle"]):
-            raise service.DataError(f"Unknown cycle '{src}'.")
-        base = cyc[cyc["cycle"] == src].iloc[0].to_dict()
-        row = {**base, "cycle": cycle, "cycle_month": cycle_month, "actualised_quarters": str(int(actualised_quarters)),
-               "snapshot_only": "False"}
-        self._save("cycles", pd.concat([cyc, pd.DataFrame([row])], ignore_index=True))
-        copied = {}
-        for n in CARRY_FORWARD:
-            df = self.tables[n]
-            part = df[df["cycle"] == src].assign(cycle=cycle)
-            if len(part):
-                self._save(n, pd.concat([df, part], ignore_index=True))
-                copied[n] = int(len(part))
-        self._set_state(cycle, "open", user, f"copied settings from {src}")
-        self._audit(user, role, "new_cycle", cycle=cycle, detail=f"Started from {src}; carried forward "
-                    + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
-        return {"ok": True, "copied": copied}
 
     @_action
     def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:

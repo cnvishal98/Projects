@@ -3,7 +3,7 @@
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
     04.03 GLI type, Top / Tail  engine/gli.py
-    14.xx index per cost model  engine/index.py
+    cost model index            given per cycle x key x quarter (table cost_model_index), not calculated here
     06.02 embedded factors      engine/embedded.py
     16.01 / 05.03 weighted-average prices   engine/wap.py
     04.02 Forecast Engine       engine/forecast.py
@@ -17,10 +17,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from engine import embedded, fx as fxm, gli, impacts, index as idxm, wap as wapm
+from engine import embedded, fx as fxm, gli, impacts, wap as wapm
 from engine.forecast import FP, forecast_cycle
-from engine.impacts import quarter_index
-from engine.index import month_ord
+from engine.impacts import month_ord, quarter_index, quarter_label
 
 INPUTS: dict[str, list[str]] = {
     # parameters (01.01 / 01.02 per cycle)
@@ -30,7 +29,7 @@ INPUTS: dict[str, list[str]] = {
     "fx": ["cycle", "currency", "quarter", "avg_eur", "end_eur", "avg_usd", "end_usd"],
     # master data
     "keys": ["key", "material_code", "material", "category", "site", "country", "country_code", "uom", "payment_term",
-             "oc", "lc", "supplier", "supplier_code", "market", "model", "pam_key", "creation_date", "purchase_commodity",
+             "oc", "lc", "supplier", "supplier_code", "market", "pam_key", "creation_date", "purchase_commodity",
              "muc", "gli_excluded"],
     "gli_parameters": ["category", "percentage"],
     # transactions
@@ -39,15 +38,10 @@ INPUTS: dict[str, list[str]] = {
     "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],
     "overrides": ["cycle", "key", "quarter", "override_price_oc"],
     "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],
-    # index (14.xx)
-    "models": ["model", "country", "currency", "feedstock", "conversion_cost", "feedstock_forex", "conversion_forex", "price_index"],
-    "model_feedstocks": ["model", "feedstock", "weightage", "lag", "currency"],
-    "commodities": ["feedstock", "type", "currency"],
-    "commodity_prices": ["cycle", "feedstock", "month", "gross", "net"],
-    "commodity_buyer_input": ["cycle", "feedstock", "quarter", "qoq"],
-    "model_conversion": ["model", "component", "weightage", "currency", "lag"],
-    "conversion_cost": ["cycle", "component", "country", "quarter", "qoq"],
-    "price_index": ["cycle", "model", "quarter", "index"],
+    # cost model index: the quarter's price movement from the cost model, given as data (not calculated here).
+    # A key with a row in the cycle counts as having a cost model. feedstock / conversion / forex are the index's
+    # parts for the NMCI breakdown (blank = 0; what they don't cover shows as Others).
+    "cost_model_index": ["cycle", "key", "quarter", "index", "feedstock", "conversion", "forex"],
     # embedded exposure (06.02)
     "embedded_exposure": ["cycle", "embedded_key", "currency", "quarter", "exposure_pct"],
     # validation (03.10 - 03.12, 02.10 / 02.11)
@@ -56,21 +50,20 @@ INPUTS: dict[str, list[str]] = {
 }
 OPTIONAL: dict[str, list[str]] = {
     "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals
-    "index_overrides": ["cycle", "model", "quarter", "item", "value"],
     "gli_overrides": ["cycle", "country", "material_code", "classification"],
 }
 ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]
-IDX_PARTS = ["idx_gross", "idx_fs_wo", "idx_fs", "idx_cc_wo", "idx_cc", "idx_forex", "idx_final"]
-BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "price_index_model",
-                "pyq3", *IDX_PARTS]
+IDX_PARTS = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
+INDEX_PARTS = {"feedstock": "idx_fs", "conversion": "idx_cc", "forex": "idx_forex", "index": "idx_final"}
+BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "pyq3", *IDX_PARTS]
 TRACE = ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "forecast_price",
          "prev_price_oc", "coc_movement", "qoq_movement", "nmci_pre_validation", "coc_outlier", "nmci_outlier", "approved",
          "gli_tier", "gli_status", "wap_oc", "latest4q_price_oc"]
 
 
 NUMERIC = {"actual_volume", "actual_spend_oc", "actual_spend_eur", "forecast_volume", "cpe_price_oc", "override_price_oc",
-           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "weightage", "gross", "net", "qoq", "index",
-           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev", "value",
+           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "index", "feedstock", "conversion", "forex",
+           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev",
            "actualised_quarters"}
 
 
@@ -136,8 +129,6 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
     keys = t["keys"].copy()
     keys["gli_excluded"] = _bool(keys["gli_excluded"])
-    keys["model"] = keys["model"].fillna("").astype(str).replace("nan", "")
-    keys["has_cost_model"] = keys["model"] != ""
     keys["oc_eq_lc"] = keys["oc"] == keys["lc"]
     keys["org_currency"], keys["local_currency"] = keys["oc"], keys["lc"]
     keys["embedded_key"] = embedded.embedded_key(keys)
@@ -165,19 +156,14 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     def by_cycle(df: pd.DataFrame, name: str) -> pd.DataFrame:
         return df[df["cycle"] == name].drop(columns="cycle")
 
-    pidx_models = set(t["models"].loc[_bool(t["models"]["price_index"]), "model"])
+    cmi = t["cost_model_index"].copy()
+    for c in INDEX_PARTS:
+        cmi[c] = pd.to_numeric(cmi[c], errors="coerce").fillna(0.0) if c in cmi else 0.0
 
     def cycle_index(name: str) -> pd.DataFrame:
-        """14.18 per model x quarter for one cycle, with the NMCI-breakdown parts (14.26) as idx_* columns."""
-        i = idxm.model_index(
-            quarters=quarters, models=t["models"], model_feedstocks=t["model_feedstocks"], commodities=t["commodities"],
-            commodity_prices=by_cycle(t["commodity_prices"], name), buyer_input=by_cycle(t["commodity_buyer_input"], name),
-            model_conversion=t["model_conversion"], conversion_cost=by_cycle(t["conversion_cost"], name),
-            price_index=by_cycle(t["price_index"], name), overrides=by_cycle(opt["index_overrides"], name),
-            fx=by_cycle(fx_all, name), currencies=t["currencies"])
-        return i.assign(idx_gross=i["gross_feedstock_index"], idx_fs_wo=i["feedstock_index_wo"], idx_fs=i["feedstock_index"],
-                        idx_cc_wo=i["conversion_index_wo"], idx_cc=i["conversion_index"],
-                        idx_forex=i["feedstock_forex"] + i["conversion_forex"], idx_final=i["final_index"])
+        """The cost model index per key x quarter for one cycle, with its NMCI-breakdown parts as idx_* columns."""
+        i = by_cycle(cmi, name)[["key", "quarter", *INDEX_PARTS]].drop_duplicates(["key", "quarter"], keep="last")
+        return i.rename(columns=INDEX_PARTS).assign(final_index=lambda d: d["idx_final"])
 
     # ---------- the first cycle's snapshot ----------
     first = cycles.iloc[0]
@@ -189,7 +175,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     s0 = s0.merge(kr0, on=["key", "quarter"], how="left").fillna({"oc_to_eur": 0.0, "end_rate_to_lc": 0.0, "avg_eur_lc": 0.0})
     s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]
     snaps[first["cycle"]] = s0
-    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]), pidx_models)
+    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
     out = []
 
     for i, cyc in cycles.iterrows():
@@ -218,7 +204,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             new_gli_after=new_after, segregation_basis=_segregation_basis(cyc), percentage=pct,
             overrides=by_cycle(opt["gli_overrides"], name) if len(opt["gli_overrides"]) else None)
 
-        # ---------- 14.xx index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------
+        # ---------- cost model index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------
         idx = cycle_index(name)
         if not bool(cyc["model_logic"]):         # 04.02 Net Index = 0 when Model Logic is off
             idx["final_index"] = 0.0
@@ -239,7 +225,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
              .merge(by_cycle(t["overrides"], name), on=["key", "quarter"], how="left")
              .merge(w16, on=["key", "quarter"], how="left")
              .merge(w05.rename(columns={"top_avg_oc": "wap_0503_oc"}), on=["key", "quarter"], how="left")
-             .merge(idx[["model", "quarter", "final_index", "price_index", *IDX_PARTS]], on=["model", "quarter"], how="left")
+             .merge(idx[["key", "quarter", "final_index", *IDX_PARTS]], on=["key", "quarter"], how="left")
              .merge(emb.rename(columns={"coc_oc": "emb_factor_coc_oc", "coc_eur": "emb_factor_coc", "yoy": "emb_factor_yoy",
                                         "qoq": "emb_factor_qoq"}), on=["embedded_key", "quarter"], how="left")
              .merge(snap[["key", "quarter", "price_oc", "volume", "source"]].rename(
@@ -247,7 +233,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
              .merge(kr, on=["key", "quarter"], how="left")
              .merge(kr_p[["key", "quarter", "oc_to_eur"]].rename(columns={"oc_to_eur": "oc_to_eur_prev"}), on=["key", "quarter"], how="left"))
         num = ["actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur", "latest4q_price_oc", "forecast_volume",
-               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index", "price_index",
+               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index",
                "emb_factor_coc_oc", "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "prev_price_oc", "prev_volume",
                "end_rate_to_lc", "oc_to_eur", "avg_eur_lc", "oc_to_eur_prev", *IDX_PARTS]
         g = _num(g, num)
@@ -255,10 +241,10 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         g["gli_tier"] = g["gli_tier"].fillna("Tail").astype(str)
         g["gli_type_yoy"] = g["gli_type_yoy"].fillna(False).astype(bool)
         g["wap_1601_oc"] = g["wap_oc"]
+        g["has_cost_model"] = g["key"].isin(set(idx["key"]))
 
         eng = forecast_cycle(g.assign(emb_factor_coc=g["emb_factor_coc_oc"]), heavy=bool(cyc["heavy"]))
         g = g.drop(columns=["actualised"]).merge(eng.drop(columns=["prev_price_oc"]), on=["key", "quarter"], how="left")
-        g["price_index_model"] = g["model"].isin(pidx_models)
         g["pyq3"] = _previous_year_q3(cyc)
         rows = _impact_rows(g, name, n_act, quarters)
 
@@ -270,7 +256,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         cp_ = rows["_cur_price"].to_numpy(float)
         ref_coc = (g["wap_oc"] * g["oc_to_eur_prev"]).to_numpy(float)
         wy = rows[["key", "quarter"]].merge(
-            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: idxm.quarter_label(quarter_index(q) + 4))),
+            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: quarter_label(quarter_index(q) + 4))),
             on=["key", "quarter"], how="left")["wap_eur"].fillna(0.0).to_numpy(float)
 
         def deviation(ref):
@@ -347,11 +333,11 @@ def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -
 
 
 def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: pd.DataFrame, quarters: list[str],
-                   idx: pd.DataFrame, pidx_models: set[str]) -> pd.DataFrame:
+                   idx: pd.DataFrame) -> pd.DataFrame:
     """Impact-input rows for the snapshot cycle, so the first real cycle has a COC base (and an index snapshot)."""
     n_act = int(cyc["actualised_quarters"])
-    g = (snap.merge(keys[["key", "oc_eq_lc", "model"]], on="key", how="left")
-         .merge(idx[["model", "quarter", *IDX_PARTS]], on=["model", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})
+    g = (snap.merge(keys[["key", "oc_eq_lc"]], on="key", how="left")
+         .merge(idx[["key", "quarter", *IDX_PARTS]], on=["key", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})
          .merge(act[["key", "quarter", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")
          ).fillna({"actual_price_eur": 0, "actual_volume": 0, "actual_spend_eur": 0})
     a = g["quarter"].map(lambda q: quarters.index(q) < n_act)
@@ -362,5 +348,5 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "forecast_volume": g["volume"], "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"],
         "oc_eq_lc": g["oc_eq_lc"], "emb_factor_coc": 0.0, "emb_factor_yoy": 0.0, "emb_factor_qoq": 0.0, "price_validation": 0,
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
-        "price_index_model": g["model"].isin(pidx_models), **{c: g[c] for c in IDX_PARTS},
+        **{c: g[c] for c in IDX_PARTS},
     })

@@ -38,7 +38,7 @@ TRACE_BOOL = ["coc_outlier", "nmci_outlier", "approved"]
 MODES = ("coc", "yoy", "qoq")
 ID_COLS = {c: str for c in [
     "cycle", "key", "quarter", "currency", "table", "group", "category", "country", "market", "source", "month",
-    "feedstock", "component", "model", "lag", "item", "embedded_key", "pam_key", "country_code", "supplier_code", "muc",
+    "embedded_key", "pam_key", "country_code", "supplier_code", "muc",
     "purchase_commodity", "oc", "lc", "creation_date", "classification", "eu_segment", "type", "material_code",
     "cycle_month", "gli_type", "uom", "payment_term", "supplier", "site", "material", "segregation_cycle",
     "segregation_basis", "new_gli_after"]}
@@ -297,14 +297,13 @@ def template_zip() -> bytes:
     """A small, self-consistent slice of the demo inputs (a few keys and everything they need), as a starting point."""
     t = {n: pd.read_csv(DEMO_DIR / f"{n}.csv", dtype=str, keep_default_na=False) for n in pipeline.INPUTS}
     k = t["keys"]
-    pick = pd.concat([k[k["model"] != ""].groupby("category").head(2), k[k["model"] == ""].head(2)])
-    keys, models = set(pick["key"]), set(pick["model"]) - {""}
+    cm = k["key"].isin(set(t["cost_model_index"]["key"]))
+    pick = pd.concat([k[cm].groupby("category").head(2), k[~cm].head(2)])
+    keys = set(pick["key"])
     emb = set(embedded_key(pick))
     for n, df in t.items():
         if "key" in df.columns:
             t[n] = df[df["key"].isin(keys)]
-        elif n in ("models", "model_feedstocks", "model_conversion", "price_index"):
-            t[n] = df[df["model"].isin(models)]
         elif n == "embedded_exposure":
             t[n] = df[df["embedded_key"].isin(emb)]
     buf = io.BytesIO()

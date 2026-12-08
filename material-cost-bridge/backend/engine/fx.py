@@ -43,9 +43,3 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
 
-
-def final_end_rate(fx: pd.DataFrame, currency: str, region_eu: bool) -> pd.Series:
-    """'Final End rate' of a currency by quarter, for one cycle: END EUR in the EU region, else END USD."""
-    col = "end_eur" if region_eu else "end_usd"
-    s = fx[fx["currency"] == currency].set_index("quarter")[col]
-    return s.astype(float)

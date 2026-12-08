@@ -60,10 +60,10 @@ def test_planning_endpoints():
     t = {x["name"]: x for x in c.get("/api/tables").json()}
     assert t["overrides"]["kind"] == "planner" and t["overrides"]["rows"] > 0
     assert c.get("/api/tables/overrides?cycle=Oct-26").json()["total"] == t["overrides"]["rows"]
-    row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
-    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": row, "reason": "x"}, headers={"x-role": "viewer"})
+    row = {"cycle": "Oct-26", "key": "PKG-1001-GB03-TH-N90-GBP", "quarter": "FY27-Q1", "index": "0.03"}
+    r = c.put("/api/tables/cost_model_index/row", json={"row": row, "reason": "x"}, headers={"x-role": "viewer"})
     assert r.status_code == 200          # roles are switched off for now
-    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": {**row, "qoq": "0.04"}, "reason": "market view"},
+    r = c.put("/api/tables/cost_model_index/row", json={"row": {**row, "index": "0.04"}, "reason": "market view"},
               headers={"x-role": "buyer", "x-user": "ann"})
     assert r.status_code == 200, r.text
     assert c.get("/api/audit").json()[0]["user"] == "ann"

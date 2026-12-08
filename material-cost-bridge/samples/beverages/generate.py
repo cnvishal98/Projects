@@ -10,9 +10,10 @@ Key = Material Code - Site Code - UOM - Payment Term - Org Currency.
 FY = calendar year (Jan-Dec). Quarters FY25-Q1 .. FY27-Q4.
 Cycles: Nov-25 (snapshot only, the previous cycle for Feb-26), Feb-26, Aug-26, Oct-26 (current); all heavy.
 
-Only RAW data is written: master data, actuals, forecast volumes, monthly commodity prices, FX rates, buyer and
-conversion-cost inputs, embedded exposure %, the first cycle's snapshot and parameters. Indices, embedded factors,
-weighted-average prices and GLI Top/Tail are all CALCULATED by the engine (backend/engine/*).
+Written: master data, actuals, forecast volumes, FX rates, contract and override prices, the cost model index per
+key x quarter (cost models are not built in the app for now, so their result is an input), embedded exposure %, the
+first cycle's snapshot and parameters. Embedded factors, weighted-average prices and GLI Top/Tail are CALCULATED by
+the engine (backend/engine/*). The cost model index is simulated here from made-up commodity paths.
 """
 
 from __future__ import annotations
@@ -128,6 +129,58 @@ def monthly(path: list[float], mi: int) -> float:
     return path[i] + (path[i + 1] - path[i]) * (x - i)
 
 
+def cost_model_index(keys, used, cprice, buyer, conv, pidx, fx_rows, lag_m) -> list[dict]:
+    """The quarter-on-quarter cost model index per cycle x key x quarter, with its parts (a simple simulation:
+    lagged 3-month average commodity price movement x weight, conversion inflation x weight, and the commodity's
+    currency moving against the model's currency on the feedstock share). Models on a supplier price index give
+    the index only."""
+    px = {(r["cycle"], r["feedstock"], r["month"]): r["gross"] for r in cprice}
+    bq = {(r["cycle"], r["feedstock"], r["quarter"]): r["qoq"] for r in buyer}
+    cv = {(r["cycle"], r["component"], r["country"], r["quarter"]): r["qoq"] for r in conv}
+    pi = {(r["cycle"], r["model"], r["quarter"]): r["index"] for r in pidx}
+    end = {(r["cycle"], r["currency"], r["quarter"]): r["end_eur"] for r in fx_rows}
+    months = {month_index(m): m for m in MONTHS}
+
+    def avg(c, f, last):           # average gross price of the 3 months ending at month index `last`
+        v = [px.get((c, f, months.get(x)), 0.0) for x in (last - 2, last - 1, last)]
+        return sum(v) / 3
+
+    by_model = {}
+    for c, *_r in CYCLES:
+        for cm, m, country, lc in used:
+            f, w, lag, typ, ccy = RECIPE[cm][0]
+            for i, q in enumerate(Q):
+                if i == 0:
+                    continue
+                if cm in PRICE_INDEX_MODELS:
+                    by_model[(c, m, q)] = (pi.get((c, m, q), 0.0), 0.0, 0.0, 0.0)
+                    continue
+                qend = i * 3 + 2 - lag_m[lag]
+                if typ == "Non-CRM":
+                    fs = w * bq.get((c, f, q), 0.0)
+                else:
+                    a1, a0 = avg(c, f, qend), avg(c, f, qend - 3)
+                    fs = w * (a1 / a0 - 1) if a0 else 0.0
+                cc = sum(cw * cv.get((c, comp, country, q), 0.0) for comp, cw, _l in CONVERSION)
+                fx_mv = 0.0
+                if ccy != lc:          # units of the model currency per unit of the commodity currency
+                    r1 = end.get((c, lc, q), 0) / end.get((c, ccy, q), 1)
+                    r0 = end.get((c, lc, Q[i - 1]), 0) / end.get((c, ccy, Q[i - 1]), 1)
+                    fx_mv = w * (r1 / r0 - 1) if r0 else 0.0
+                by_model[(c, m, q)] = (fs + cc + fx_mv, fs, cc, fx_mv)
+    out = []
+    for k in keys:
+        if not k["_cm"]:
+            continue
+        for c, *_r in CYCLES:
+            for q in Q:
+                v = by_model.get((c, k["model"], q))
+                if v and any(v):
+                    out.append(dict(cycle=c, key=k["key"], quarter=q, index=round(v[0], 6), feedstock=round(v[1], 6),
+                                    conversion=round(v[2], 6), forex=round(v[3], 6)))
+    return out
+
+
 def main():
     rnd = random.Random(2026)
     W = {}
@@ -184,25 +237,13 @@ def main():
     for k in rnd.sample([k for k in keys if k["_end"] == 12 and k["_start"] == 0 and k["category"] != "Packaging"], 2):
         k.update(_end=7, _ends_known=3)
     put("keys.csv", keys, ["key", "material_code", "material", "category", "site", "country", "country_code", "uom",
-                            "payment_term", "oc", "lc", "supplier", "supplier_code", "market", "model", "pam_key",
+                            "payment_term", "oc", "lc", "supplier", "supplier_code", "market", "pam_key",
                             "creation_date", "purchase_commodity", "muc", "gli_excluded"])
 
-    # ---------- cost models (14.03 applicability, 14.06 / 14.07 recipe) ----------
     used = sorted({(k["_cm"], k["model"], k["country"], k["lc"]) for k in keys if k["_cm"]}, key=lambda r: r[1])
-    put("models.csv", [dict(model=m, country=country, currency=lc, feedstock=True, conversion_cost=True,
-                            feedstock_forex=lc != "USD", conversion_forex=False, price_index=cm in PRICE_INDEX_MODELS)
-                       for cm, m, country, lc in used],
-        ["model", "country", "currency", "feedstock", "conversion_cost", "feedstock_forex", "conversion_forex", "price_index"])
-    put("model_feedstocks.csv", [dict(model=m, feedstock=f, weightage=w, lag=lag, currency=ccy)
-                                 for cm, m, _, _ in used for f, w, lag, _t, ccy in RECIPE[cm]],
-        ["model", "feedstock", "weightage", "lag", "currency"])
-    put("model_conversion.csv", [dict(model=m, component=c, weightage=w, currency="", lag=lag)
-                                 for _, m, _, _ in used for c, w, lag in CONVERSION],
-        ["model", "component", "weightage", "currency", "lag"])
-    put("commodities.csv", [dict(feedstock=f, type=t, currency=ccy) for r in RECIPE.values() for f, _w, _l, t, ccy in r],
-        ["feedstock", "type", "currency"])
+    LAG_M = {"No Lag": 0, "One Quarter": 3, "Quarter+1": 4, "Quarter+2": 5, "Two Quarters": 6}
 
-    # ---------- per-cycle market views: commodity prices (monthly), FX, buyer / conversion inputs ----------
+    # ---------- per-cycle market views (simulated), FX; the cost model index per key x quarter is built from them ----------
     cprice, fx_rows, buyer, conv, pidx = [], [], [], [], []
     countries = sorted({s[1] for s in SITES.values()})
     for ci, (c, cmonth, n_act, *_r) in enumerate(CYCLES):
@@ -249,18 +290,8 @@ def main():
         r["end_usd"] = round(r["end_eur"] / usd_end[(r["cycle"], r["quarter"])], 6)
         r["avg_usd"] = round(r["avg_eur"] / usd_avg[(r["cycle"], r["quarter"])], 6)
     put("fx.csv", fx_rows, ["cycle", "currency", "quarter", "avg_eur", "end_eur", "avg_usd", "end_usd"])
-    put("commodity_prices.csv", cprice, ["cycle", "feedstock", "month", "gross", "net"])
-    put("commodity_buyer_input.csv", buyer, ["cycle", "feedstock", "quarter", "qoq"])
-    put("conversion_cost.csv", conv, ["cycle", "component", "country", "quarter", "qoq"])
-    put("price_index.csv", pidx, ["cycle", "model", "quarter", "index"])
-    # Buyer overrides in the current cycle (14.09 feedstock QoQ override, 14.15 conversion override)
-    io = []
-    for _, m, _, _ in used:
-        if m.startswith("PET-"):
-            io += [dict(cycle="Oct-26", model=m, quarter=q, item="PET resin", value=0.015) for q in Q[7:10]]
-        if m.startswith("AL-"):
-            io += [dict(cycle="Oct-26", model=m, quarter=q, item="Energy", value=0.02) for q in Q[7:9]]
-    put("index_overrides.csv", io, ["cycle", "model", "quarter", "item", "value"])
+    put("cost_model_index.csv", cost_model_index(keys, used, cprice, buyer, conv, pidx, fx_rows, LAG_M),
+        ["cycle", "key", "quarter", "index", "feedstock", "conversion", "forex"])
 
     # ---------- actuals (00.03): one truth for all cycles ----------
     act_rows, true_price_oc, true_vol = [], {}, {}
@@ -350,7 +381,9 @@ def main():
     put("validation_limits.csv", lim, ["table", "country", "group", "coc_min", "coc_max", "nmci_min", "nmci_max", "applicable"])
     put("deviation_bands.csv", [dict(category="All", min_dev=-0.15, max_dev=0.15)], ["category", "min_dev", "max_dev"])  # 03.10: one band
 
-    for old in ("wap.csv", "index.csv", "embedded_factors.csv", "cost_models.csv"):
+    for old in ("wap.csv", "index.csv", "embedded_factors.csv", "cost_models.csv", "models.csv", "model_feedstocks.csv",
+                "model_conversion.csv", "commodities.csv", "commodity_prices.csv", "commodity_buyer_input.csv",
+                "conversion_cost.csv", "price_index.csv", "index_overrides.csv"):
         (HERE / old).unlink(missing_ok=True)
     for name, (cols, rows) in W.items():
         with (HERE / name).open("w", newline="", encoding="utf-8") as fh:

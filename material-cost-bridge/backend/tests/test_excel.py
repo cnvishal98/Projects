@@ -28,9 +28,9 @@ def sheets(resp):
 def test_table_round_trip_through_excel_changes_nothing(client):
     cyc = client.get("/api/workspace").json()["cycles"]
     open_cycle = next(c["cycle"] for c in cyc if c["state"] == "open")
-    r = client.get(f"/api/download/table/commodity_buyer_input?cycle={open_cycle}")
-    assert sheets(r) == ["commodity_buyer_input"]
-    p = client.post("/api/tables/commodity_buyer_input/preview", files={"file": ("buyer.xlsx", r.content)},
+    r = client.get(f"/api/download/table/cost_model_index?cycle={open_cycle}")
+    assert sheets(r) == ["cost_model_index"]
+    p = client.post("/api/tables/cost_model_index/preview", files={"file": ("buyer.xlsx", r.content)},
                     headers={"X-User": "Bea", "X-Role": "buyer"})
     assert p.status_code == 200, p.text
     c = p.json()["counts"]
@@ -39,14 +39,14 @@ def test_table_round_trip_through_excel_changes_nothing(client):
 
 def test_an_edited_excel_cell_shows_as_one_change(client):
     from openpyxl import load_workbook as lw
-    r = client.get("/api/download/table/commodity_buyer_input?cycle=Oct-26")
+    r = client.get("/api/download/table/cost_model_index?cycle=Oct-26")
     wb = lw(io.BytesIO(r.content))
     ws = wb.active
-    col = [c.value for c in ws[1]].index("qoq") + 1
+    col = [c.value for c in ws[1]].index("index") + 1
     ws.cell(ws.max_row, col).value = 0.0999
     buf = io.BytesIO()
     wb.save(buf)
-    p = client.post("/api/tables/commodity_buyer_input/preview", files={"file": ("buyer.xlsx", buf.getvalue())},
+    p = client.post("/api/tables/cost_model_index/preview", files={"file": ("buyer.xlsx", buf.getvalue())},
                     headers={"X-User": "Bea", "X-Role": "buyer"}).json()
     assert p["counts"]["changed"] == 1 and p["counts"]["added"] == 0 and p["counts"]["removed"] == 0
 

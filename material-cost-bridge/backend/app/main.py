@@ -224,12 +224,6 @@ def act(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_r
     return guard(ws().act, cycle, body.get("action", ""), x_user, x_role, body.get("note", ""))
 
 
-@app.post("/api/cycles")
-def new_cycle(body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
-    return guard(ws().new_cycle, str(body.get("cycle", "")), str(body.get("cycle_month", "")),
-                 int(body.get("actualised_quarters") or 0), body.get("copy_from"), x_user, x_role)
-
-
 @app.get("/api/version")
 def version():
     """The code version (set by run_local.py's updater), so an open page can offer a refresh after an update."""

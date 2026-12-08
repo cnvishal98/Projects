@@ -69,19 +69,16 @@ export interface Line {
   nmci_contract_actualization?: number;
   nmci_baseline?: number;
   nmci_base_actualization?: number;
-  nmci_gross_feedstock?: number;
-  nmci_net_feedstock?: number;
-  nmci_feedstock_override?: number;
+  nmci_feedstock?: number;
   nmci_conversion?: number;
-  nmci_conversion_override?: number;
   nmci_forex?: number;
   nmci_others?: number;
 }
 
-export type NmciPart = "actualization" | "contract_actualization" | "baseline" | "base_actualization" | "gross_feedstock"
-  | "net_feedstock" | "feedstock_override" | "conversion" | "conversion_override" | "forex" | "others";
-const FEED: NmciPart[] = ["gross_feedstock", "net_feedstock", "feedstock_override", "conversion", "conversion_override", "forex", "others"];
-/** Which parts each impact module reports, in its order. */
+export type NmciPart = "actualization" | "contract_actualization" | "baseline" | "base_actualization" | "feedstock"
+  | "conversion" | "forex" | "others";
+const FEED: NmciPart[] = ["feedstock", "conversion", "forex", "others"];
+/** Which parts each comparison reports, in its order. */
 export const NMCI_PARTS: Record<Mode, NmciPart[]> = {
   coc: ["actualization", "contract_actualization", "baseline", ...FEED],
   yoy: ["base_actualization", ...FEED],
@@ -89,8 +86,7 @@ export const NMCI_PARTS: Record<Mode, NmciPart[]> = {
 };
 export const NMCI_LABEL: Record<NmciPart, string> = {
   actualization: "Actualisation", contract_actualization: "Contract actualisation", baseline: "Baseline",
-  base_actualization: "Base actualisation", gross_feedstock: "Feedstock (gross price)", net_feedstock: "Feedstock (net vs gross)",
-  feedstock_override: "Feedstock overrides", conversion: "Conversion cost", conversion_override: "Conversion overrides",
+  base_actualization: "Base actualisation", feedstock: "Feedstock", conversion: "Conversion cost",
   forex: "Forex in the index", others: "Others",
 };
 export const NMCI_HELP: Record<NmciPart, string> = {
@@ -98,13 +94,10 @@ export const NMCI_HELP: Record<NmciPart, string> = {
   contract_actualization: "Base quarter where a contract (CPE) price applies with an override: that quarter's price change.",
   baseline: "The starting-price gap at the base quarter (previous cycle versus now), carried into later quarters with the previous cycle's index.",
   base_actualization: "How actual prices in the four quarters before beat or missed the index path, carried forward to this quarter.",
-  gross_feedstock: "Movement of the market (gross) commodity prices, times each feedstock's weight in the cost model.",
-  net_feedstock: "Extra effect of net prices (after premiums or discounts) compared with gross prices.",
-  feedstock_override: "Effect of buyers' manual QoQ overrides on feedstock movements.",
-  conversion: "Conversion-cost inflation (energy, labour) times its weight in the cost model.",
-  conversion_override: "Effect of manual overrides on conversion-cost inflation.",
-  forex: "Currency movement inside the cost-model index, minus the embedded FX that is shown as its own bar.",
-  others: "The rest of NMCI: lines priced from a supplier price index, lines without a cost model, and price changes the index does not explain.",
+  feedstock: "Raw material (feedstock) part of the cost model index, as loaded with the index.",
+  conversion: "Conversion-cost part of the cost model index (energy, labour), as loaded with the index.",
+  forex: "Currency part of the cost model index, minus the embedded FX that is shown as its own bar.",
+  others: "The rest of NMCI: keys with no index parts loaded, keys without a cost model index, and price changes the index does not explain.",
 };
 export const nmciPart = (l: Line, p: NmciPart): number => (l[`nmci_${p}` as keyof Line] as number | undefined) ?? 0;
 

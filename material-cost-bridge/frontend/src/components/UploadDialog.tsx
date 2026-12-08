@@ -6,17 +6,16 @@ import { Button, cx } from "./ui";
 
 const COLUMNS = [
   ["cycles · currencies", "Cycle order, actualised quarters and the 01.01 switches (heavy, GLI code churn, price validation, model logic); EU / Non EU currency region"],
-  ["keys", "5-key (Material · Site · UOM · Payment term · Org currency) with original and local currency, supplier, cost model, PAM key, creation date, purchase commodity, MUC"],
+  ["keys", "5-key (Material · Site · UOM · Payment term · Org currency) with original and local currency, supplier, PAM key, creation date, purchase commodity, MUC"],
   ["actuals", "00.03 actual volume and spend, in original currency and in EUR"],
   ["forecast_volume · cpe_prices · overrides", "00.04 forecast volume, 00.02 CPE and override prices per cycle"],
   ["fx", "00.05 AVG / END rates per EUR and per USD, per quarter × cycle"],
   ["gli_parameters", "Top-GLI spend percentage per category (Top / Tail is calculated)"],
-  ["models · model_feedstocks · model_conversion · commodities", "Cost model recipe: applicability switches, feedstock weightage and lag, conversion components"],
-  ["commodity_prices · commodity_buyer_input · conversion_cost · price_index", "Monthly market prices, buyer QoQ % for non-market feedstocks, conversion-cost QoQ %, supplier price indices (the index is calculated)"],
+  ["cost_model_index", "Cost model index per cycle × key × quarter (quarter-on-quarter %), with its feedstock / conversion / forex parts"],
   ["embedded_exposure", "06.02 embedded currency exposure % (the factors are calculated)"],
   ["validation_limits · deviation_bands", "03.11 / 03.12 limits with the 02.10 / 02.11 applicability flag; 03.10 deviation band (category 'All')"],
   ["snapshot_first_cycle", "Price, volume, source and GLI type of the cycle before the first one"],
-  ["index_overrides · gli_overrides (optional)", "Manual index or QoQ overrides; manual Top / Tail classification"],
+  ["gli_overrides (optional)", "Manual Top / Tail classification"],
 ];
 
 export function UploadDialog({ source, meta, onClose, onLoaded }: {

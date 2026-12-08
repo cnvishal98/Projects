@@ -3,7 +3,6 @@ import { eur, pct } from "../lib/format";
 import { NMCI_HELP, NMCI_LABEL, NMCI_PARTS, nmciPart, type Line, type Mode, type NmciPart, type SignMode } from "../lib/types";
 import { cx } from "./ui";
 
-const MODULE: Record<Mode, string> = { coc: "07.02", yoy: "07.01", qoq: "07.03" };
 
 /** NMCI split into its causes for the selected lines. Values kept in the Anaplan sign; shown per `sign`. */
 export function NmciBreakdown({ lines, mode, sign, baseSpend }: { lines: Line[]; mode: Mode; sign: SignMode; baseSpend: number }) {
@@ -57,16 +56,10 @@ export function NmciBreakdown({ lines, mode, sign, baseSpend }: { lines: Line[];
             </div>
             {Math.abs(fv) >= 0.5 && baseSpend !== 0 && <div className="text-[12px] text-muted">{pct(-fv / baseSpend)} of base spend</div>}
             <p className="mt-2 text-ink-2">{NMCI_HELP[focus]}</p>
-            {mode === "qoq" && focus === "feedstock_override" && (
-              <p className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-[12px] text-warn-text">
-                Open question for the model owner: in the QOQ formula the −1 covers the whole IF, so this part equals
-                −2 × previous price × feedstock index × volume even with no override. Others offsets it, so NMCI is unaffected.
-              </p>
-            )}
           </>
         ) : <p className="text-muted">NMCI is zero in this selection.</p>}
         <p className="mt-3 border-t border-line pt-3 text-[12px] text-muted">
-          Parts follow the {MODULE[mode]} impact rules and always add up to NMCI; "Others" is what the named parts don't cover. Hover a row to read what it means.
+          Parts follow the {MODE_LABEL[mode].toLowerCase()} rules and always add up to NMCI; "Others" is what the named parts don't cover. Hover a row to read what it means.
         </p>
       </aside>
     </div>

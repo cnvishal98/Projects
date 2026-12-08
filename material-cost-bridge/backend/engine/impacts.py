@@ -62,6 +62,16 @@ def quarter_index(label: str) -> int:
     return int(m.group(1)) * 4 + int(m.group(2)) - 1
 
 
+def quarter_label(qi: int) -> str:
+    return f"FY{qi // 4}-Q{qi % 4 + 1}"
+
+
+def month_ord(m: str) -> int:
+    """Month 'YYYY-MM' as an ordinal (months since year 2000)."""
+    y, mm = str(m).split("-")[:2]
+    return (int(y) % 100) * 12 + int(mm) - 1
+
+
 def _num(s: pd.Series) -> np.ndarray:
     return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=float)
 

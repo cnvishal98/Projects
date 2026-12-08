@@ -5,13 +5,10 @@ line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and t
 Sign convention as everywhere: positive = saving. Every part is gated by "base spend = 0 or current spend = 0 -> 0",
 and Others = NMCI - the sum of the named parts, so the parts always add up to NMCI.
 
-Index parts per model x quarter (14.18 / 14.26), from engine/index.py:
-    gross    Gross Feedstock Index       (gross commodity price movement x weight; buyer QoQ for non-market feedstocks)
-    fs_wo    Feedstock Index w/o override (net price movement x weight)
-    fs       Feedstock Index with override (and gated by the feedstock applicability)
-    cc_wo    Conversion Cost Index w/o override;   cc  with override
-    forex    Feedstock Forex + Conversion Forex;    final  14.18 Final Index
-Models with a supplier Price Index get 0 for every factor, so their NMCI lands in Others / (Contract) Actualization.
+Index parts per key x quarter, given as data with the cost model index (table cost_model_index):
+    fs       feedstock part     cc  conversion part     forex  currency part     final  the whole index
+Cost models are not built in this app for now, so there is no gross / net / override split: a part that is not given
+is 0, and whatever the parts do not explain lands in Others.
 
 COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot), BQ = base quarter:
     Actualization           t < BQ:  (Pp - Pc) x Vc - Direct - Embedded
@@ -26,8 +23,7 @@ COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot)
       (1 + previous cycle's Final Index), 0 if d <= 0.
   CF (d = 1..5) = prod over FBQ+1..t of (1 + previous cycle's part) - prod of (1 + this cycle's part); 0 otherwise.
       Conversion factors are ROUNDed to 2 decimals when d = 1 (as in the blueprint).
-  Gross = CF_gross x ..;  Net = CF_fs_wo x .. - Gross;  Feedstock override = CF_fs x .. - Gross - Net;
-  Conversion = CF_cc_wo x ..;  Conversion override = CF_cc x .. - Conversion.
+  Feedstock = CF_fs x ..;  Conversion = CF_cc x .. .
 
 YOY (07.01), against the same quarter last year:
     Base Actualization = C1 + C2 + C3 + C4 (14.28): the gap between each of the last four quarters' price and the
@@ -36,16 +32,13 @@ YOY (07.01), against the same quarter last year:
         C(m), a = t - m (m = 3, 2, 1, 0 for C1..C4): 0 if spend[a] = 0 (C1-C3);
             spend[a-1] <> 0:  (P[a-1] x R(m) - P[a]) x R(m-1) .. R(0) x V[t]
             else spend[a-2] <> 0:  (P[a-2] x R(m+1) x R(m) - P[a]) x R(m-1) .. R(0) x V[t];  else 0
-    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (minus earlier parts as for COC; forex minus Embedded)
+    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (forex minus Embedded)
         with Y = prod over t-3..t of (1 + this cycle's part) - 1.
 
 QOQ (07.03), against the previous quarter:
     Actualization           t < BQ:  (Pq-1 - Pq) x Vq - Direct - Embedded
     Contract Actualization  t = BQ and CPE flag
-    Gross = -Pq-1 x gross[t] x Vq;  Net = -Pq-1 x fs[t] x Vq - Gross   (with override, as in the blueprint)
-    Feedstock override = -(Pq-1 x fs[t] x Vq - Gross - Net)            (the -1 covers the whole IF, as in the blueprint)
-    Conversion = -Pq-1 x cc_wo[t] x Vq;  Conversion override = -(Pq-1 x cc[t] x Vq) - Conversion
-    Forex = -Pq-1 x forex[t] x Vq - Embedded;   all 0 for Price Index models.
+    Feedstock = -Pq-1 x fs[t] x Vq;  Conversion = -Pq-1 x cc[t] x Vq;  Forex = -Pq-1 x forex[t] x Vq - Embedded
 
 Pure functions: DataFrames in, DataFrame out.
 """
@@ -57,10 +50,10 @@ import pandas as pd
 
 from engine.impacts import quarter_index
 
-PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "gross_feedstock", "net_feedstock",
-         "feedstock_override", "conversion", "conversion_override", "forex", "others"]
+PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",
+         "others"]
 COLS = [f"nmci_{p}" for p in PARTS]
-IDX = ["idx_gross", "idx_fs_wo", "idx_fs", "idx_cc_wo", "idx_cc", "idx_forex", "idx_final"]
+IDX = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
 OVERRIDES = "Overrides"
 CPE = "CPE"
 
@@ -131,11 +124,6 @@ def _base_quarter(rows: pd.DataFrame) -> int | None:
     return min(map(quarter_index, fc)) if len(fc) else None
 
 
-def _key_flag(G: _Grid, rows: pd.DataFrame, col: str) -> np.ndarray:
-    s = rows.drop_duplicates("key").set_index("key")[col].astype(bool)
-    return np.array([bool(s.get(k, False)) for k in G.keys])[:, None].repeat(G.nq, 1)
-
-
 def _cpe(G: _Grid, rows: pd.DataFrame, bq: int):
     """CPE flag (CPE at BQ <> 0 and source = Overrides) and CPE Base Quarter (override at BQ <> 0 or source at BQ = CPE)."""
     src = G.mat(rows, "price_source", fill="")
@@ -162,7 +150,6 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
     if bq is None:
         return _finish(G, L, gate, {}, lines)
     t = G.t
-    pidx = _key_flag(G, current, "price_index_model")
     flag, cpe_base = _cpe(G, current, bq)
     pyq3 = quarter_index(str(current["pyq3"].dropna().iloc[0])) if "pyq3" in current and current["pyq3"].notna().any() else bq - 5
     pq = bq - 1
@@ -187,13 +174,13 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
         return np.cumprod(np.where(t > fbq, 1 + a, 1.0), axis=1)
 
     pni = G.mat(previous, "idx_final")
-    pcf = _z(pidx | (d <= 0), cum(pni))
+    pcf = _z(d <= 0, cum(pni))
 
     def cf(part: str, round1: bool = False) -> np.ndarray:
         v = cum(G.mat(previous, part)) - cum(G.mat(current, part))
         if round1:
             v = np.where(d == 1, np.round(v, 2), v)
-        return _z(pidx | (d <= 0) | (d > 5), v)
+        return _z((d <= 0) | (d > 5), v)
 
     vc = L["cur_volume"]
     base = vc * pc_f
@@ -203,11 +190,8 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
     p["actualization"] = np.where(t < bq, nmci_fx, 0.0)
     p["contract_actualization"] = np.where(at_bq & flag, nmci_fx, 0.0)
     p["baseline"] = np.where((t > bq) | (at_bq & ~cpe_base), (pp_oc_f - pc_oc_f) * pcf * vc * G.mat(current, "oc_to_eur_prev"), 0.0)
-    p["gross_feedstock"] = _z(at_bq, cf("idx_gross") * base)
-    p["net_feedstock"] = _z(at_bq, cf("idx_fs_wo") * base - p["gross_feedstock"])
-    p["feedstock_override"] = _z(at_bq, cf("idx_fs") * base - p["gross_feedstock"] - p["net_feedstock"])
-    p["conversion"] = _z(at_bq, cf("idx_cc_wo", True) * base)
-    p["conversion_override"] = _z(at_bq, cf("idx_cc", True) * base - p["conversion"])
+    p["feedstock"] = _z(at_bq, cf("idx_fs") * base)
+    p["conversion"] = _z(at_bq, cf("idx_cc", True) * base)
     p["forex"] = np.where(t > bq, cf("idx_forex") * base - L["embedded_fx"], 0.0)
     return _finish(G, L, gate, p, lines)
 
@@ -217,7 +201,6 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
 def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.yoy output. rows: the cycle's pipeline rows."""
     G, L, gate = _setup(lines, rows)
-    pidx = _key_flag(G, rows, "price_index_model")
     P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]
     idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")
 
@@ -237,15 +220,12 @@ def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
 
     def y(part: str) -> np.ndarray:
         x = G.mat(rows, part)
-        return _z(pidx, (1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)
+        return ((1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)
 
     base = -1 * L["base_price"] * V
     p = {"base_actualization": C(3) + C(2) + C(1) + C(0)}
-    p["gross_feedstock"] = base * y("idx_gross")
-    p["net_feedstock"] = base * y("idx_fs_wo") - p["gross_feedstock"]
-    p["feedstock_override"] = base * y("idx_fs") - p["gross_feedstock"] - p["net_feedstock"]
-    p["conversion"] = base * y("idx_cc_wo")
-    p["conversion_override"] = base * y("idx_cc") - p["conversion"]
+    p["feedstock"] = base * y("idx_fs")
+    p["conversion"] = base * y("idx_cc")
     p["forex"] = base * y("idx_forex") - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
 
@@ -257,7 +237,6 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     G, L, gate = _setup(lines, rows)
     bq = _base_quarter(rows)
     t = G.t
-    pidx = _key_flag(G, rows, "price_index_model")
     flag = _cpe(G, rows, bq)[0] & (t == bq) if bq is not None else np.zeros_like(t, bool)
     bq = bq if bq is not None else 10**9
     pq, vq = L["base_price"], L["cur_volume"]
@@ -266,10 +245,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p = {}
     p["actualization"] = np.where((t < bq) & ~flag, nmci_fx, 0.0)
     p["contract_actualization"] = np.where((t == bq) & flag, nmci_fx, 0.0)
-    p["gross_feedstock"] = _z(pidx, -pq * ix["idx_gross"] * vq)
-    p["net_feedstock"] = _z(pidx, -pq * ix["idx_fs"] * vq - p["gross_feedstock"])
-    p["feedstock_override"] = _z(pidx, -(pq * ix["idx_fs"] * vq - p["gross_feedstock"] - p["net_feedstock"]))
-    p["conversion"] = _z(pidx, -pq * ix["idx_cc_wo"] * vq)
-    p["conversion_override"] = _z(pidx, -(pq * ix["idx_cc"] * vq) - p["conversion"])
-    p["forex"] = _z(pidx, -pq * ix["idx_forex"] * vq - L["embedded_fx"])
+    p["feedstock"] = -pq * ix["idx_fs"] * vq
+    p["conversion"] = -pq * ix["idx_cc"] * vq
+    p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)

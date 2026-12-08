@@ -8,9 +8,9 @@ plus CC Volume. Price validation needs the COC NMCI, so it lives in engine/pipel
 Pure function: DataFrames in, DataFrame out. Prices are in original (purchase) currency.
 
 Input `grid`: one row per key x quarter of the cycle, every quarter present, with columns
-    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model, oc_eq_lc,
+    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model (a cost model index is given), oc_eq_lc,
     actual_price_oc, latest4q_price_oc, cpe_price_oc, override_price_oc, wap_0503_oc, wap_1601_oc,
-    final_index, price_index (14.18 Price Index, optional), emb_factor_coc, actual_volume, forecast_volume,
+    final_index (the cost model index, given as data), emb_factor_coc, actual_volume, forecast_volume,
     prev_price_oc, prev_source            (previous cycle snapshot, 05.10 / 05.03)
 """
 
@@ -113,8 +113,6 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         net = np.where(cm, _n(d["final_index"]), 0.0)
         pack_ok = (is_base & np.isin(src, [PCP, PQA])) | (is_base & top & (src == PCODE)) | \
                   (is_base & tail & (src == PCWAP)) | (~is_base & (src == IDXPREQ))
-        price_index = _n(d["price_index"]) if "price_index" in d else np.zeros(len(d))
-        pack_ok &= ~(tail & (price_index == 0))
         # Actualized is not in the zero list: actualised quarters carry the index too (display only:
         # impacts use actual prices there, and PREVIOUS(Forecast Price) starts from the base quarter)
         fni = np.where(np.isin(src, [CPE, OVR, ROLLOVER, MISSING]), 0.0, np.where(~pack, net, np.where(pack_ok, net, 0.0)))
