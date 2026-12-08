@@ -39,7 +39,8 @@ Review: a buyer marks a key as reviewed (table md_bi_review); a key with an over
 or CoC exception or a missing price with demand that are not reviewed are "pending".
 
 Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when
-and why. Results per cycle are cached until the data or an override changes.
+and why; every change is also logged (md_bi_override_log: old and new price). Unsaved overrides can be previewed
+(preview): prices before and after, later quarters that change because they carry the price forward, and the money. Results per cycle are cached until the data or an override changes.
 """
 
 from __future__ import annotations
@@ -119,6 +120,10 @@ class Cockpit:
             s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")
             s.ex("CREATE TABLE IF NOT EXISTS md_bi_review (cycle text, key text, by_user text, at text)")
             s.ex("CREATE INDEX IF NOT EXISTS md_bi_review_ck ON md_bi_review (cycle, key)")
+            # every override change ever saved (md_bi_override keeps only the current price)
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override_log (cycle text, key text, quarter text, old_price double precision, "
+                 "new_price double precision, reason text, by_user text, at text)")
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_log_ck ON md_bi_override_log (cycle, key)")
 
     # ----- data -----
     def _stamp(self) -> tuple:
@@ -294,6 +299,18 @@ class Cockpit:
                 impact += (p - latest) * v * x
             if fs[i] == "Override" and calc[i]:
                 ovr_impact += (p - calc[i]) * v * x
+        # key level: the largest move against the quarter before, and the change against the previous cycle (weighted by
+        # forecast volume where there is some)
+        qoq_max, before = None, latest
+        for p in fp:
+            m = _rel(p, before)
+            if m is not None and (qoq_max is None or abs(m) > abs(qoq_max)):
+                qoq_max = m
+            before = p
+        both = [i for i in range(len(fq)) if fp[i] and kp.get(fq[i])]
+        w = [vols[i] for i in both] if any(vols[i] for i in both) else [1.0] * len(both)
+        den = sum(kp[fq[i]] * wi for i, wi in zip(both, w))
+        coc_pct = sum(fp[i] * wi for i, wi in zip(both, w)) / den - 1 if den else None
         if miss_any:
             flags.add("missing")
             flags.add("missing_demand" if miss_demand else "missing_nodemand")
@@ -314,6 +331,8 @@ class Cockpit:
             "override": [ko.get(q) for q in quarters],
             "calc": [*([0.0] * len(hist)), *calc],
             "vol": [*([0.0] * len(hist)), *vols],
+            "rate": [*([0.0] * len(hist)), *rate],
+            "fc_volume": sum(vols), "qoq_max": qoq_max, "coc_pct": coc_pct,
             "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,
             "exposure": exposure, "exposure_valued": bool(ref or ref_eur),
             "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,
@@ -385,10 +404,10 @@ class Cockpit:
             f.add("pending")
         return f
 
-    # ----- the screen -----
-    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
-             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
-             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
+    def _select(self, cycle: str, filters: dict[str, str] | None, q: str, exception: str, source: str, tier: str,
+                status: str, qoq_limit: float, coc_limit: float):
+        """The keys in the attribute filters and search (base, which the KPIs count) and of those the keys the grid
+        shows (shown), each with its exception flags."""
         if cycle not in self.cycles():
             raise InputError(f"No transaction data is loaded for cycle '{cycle}'.")
         res = self.compute(cycle)
@@ -405,20 +424,33 @@ class Cockpit:
                 if not all(t in hay for t in terms):
                     continue
             base.append((r, self._flags(r, nh, qoq_limit, coc_limit)))
-
-        kpi = self._kpis(base)
-        summary = self._summary(base)
         shown = [(r, f) for r, f in base
                  if (not exception or exception in f)
                  and (not source or source in r["src"][nh:])
                  and (not tier or r["tier"] == tier)
                  and (not status or (status == "new") == r["new"])]
+        return res, nh, filters, base, shown
+
+    # ----- the screen -----
+    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
+             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
+             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
+        res, nh, filters, base, shown = self._select(cycle, filters, q, exception, source, tier, status, qoq_limit,
+                                                     coc_limit)
+        kpi = self._kpis(base)
+        summary = self._summary(base)
         if sort == "key":
             shown.sort(key=lambda x: x[0]["key"])
         elif sort == "exceptions":
             shown.sort(key=lambda x: (-len(x[1] & (REVIEW_FLAGS | {"missing_nodemand"})), -x[0]["fc_spend"]))
         elif sort == "impact":
             shown.sort(key=lambda x: -abs(x[0]["impact"]))
+        elif sort == "qoq":
+            shown.sort(key=lambda x: -abs(x[0]["qoq_max"] or 0))
+        elif sort == "coc":
+            shown.sort(key=lambda x: -abs(x[0]["coc_pct"] or 0))
+        elif sort == "volume":
+            shown.sort(key=lambda x: -x[0]["fc_volume"])
         elif sort == "override_impact":
             shown.sort(key=lambda x: -abs(x[0]["ovr_impact"]))
         elif sort == "exposure":
@@ -448,7 +480,8 @@ class Cockpit:
         return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
                 "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
                 "price": r["price"], "src": r["src"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
-                "calc": r["calc"], "vol": r["vol"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
+                "calc": r["calc"], "vol": r["vol"], "rate": r["rate"], "fc_volume": r["fc_volume"],
+                "qoq_max": r["qoq_max"], "coc_pct": r["coc_pct"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
                 "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),
                 "exposure_valued": r["exposure_valued"], "exposure_basis": r["exposure_basis"], "missing_volume": r["missing_volume"],
                 "reviewed_by": list(r["reviewed_by"]) if r["reviewed_by"] else None, "flags": sorted(f)}
@@ -532,41 +565,57 @@ class Cockpit:
                                                 (cycle, key))}
         log = [dict(zip(["quarter", "price_oc", "reason", "by", "at"], x)) for x in self.db._q(
             "SELECT quarter, price_oc, reason, by_user, at FROM md_bi_override WHERE cycle = ? AND key = ?", (cycle, key))]
+        history = [dict(zip(["quarter", "old", "new", "reason", "by", "at"], x)) for x in self.db._q(
+            "SELECT quarter, old_price, new_price, reason, by_user, at FROM md_bi_override_log WHERE cycle = ? AND key = ?",
+            (cycle, key))]
+        history.sort(key=lambda h: (h["at"] or "", _qkey(h["quarter"])), reverse=True)
         return {**self._out(r, self._flags(r, len(res["actualised"]), DEFAULT_LIMIT, DEFAULT_LIMIT)),
                 "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
-                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log}
+                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log,
+                "history": history}
 
     # ----- overrides -----
-    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
-        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""
-        if not (reason or "").strip():
-            raise InputError("Write a reason for these changes.")
+    def _validate(self, cycle: str, rows: list[dict]) -> tuple[list[dict], list[dict]]:
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the real changes
+        ({key, quarter, old, new}) and the rows in error ({key, quarter, error})."""
         res = self.compute(cycle)
         fq = set(res["forecast"])
-        changes, errors = [], []
+        latest: dict[tuple[str, str], dict] = {}
         for i, r in enumerate(rows, 1):
             k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())
+            latest[(k, q)] = {**r, "_i": i}          # the last value given for a cell wins
+        changes, errors = [], []
+        for (k, q), r in latest.items():
             try:
                 p = _num(r.get("price"))
             except InputError as e:
-                errors.append(f"{k or f'row {i}'} {q}: {e}")
+                errors.append({"key": k, "quarter": q, "error": f"{k or 'row ' + str(r['_i'])} {q}: {e}"})
                 continue
             if k not in res["rows"]:
-                errors.append(f"{k or f'row {i}'}: not in the 5 Key master.")
+                errors.append({"key": k, "quarter": q, "error": f"{k or 'row ' + str(r['_i'])}: not in the 5 Key master."})
                 continue
             if q not in fq:
-                errors.append(f"{k} {q}: not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")
+                errors.append({"key": k, "quarter": q,
+                               "error": f"{k} {q}: not a forecast quarter of {cycle} ({', '.join(res['forecast'])})."})
                 continue
             if p is not None and p <= 0:
-                errors.append(f"{k} {q}: a price must be above zero (leave it empty to remove the override).")
+                errors.append({"key": k, "quarter": q,
+                               "error": f"{k} {q}: a price must be above zero (leave it empty to remove the override)."})
                 continue
             old = res["rows"][k]["override"][res["quarters"].index(q)]
             if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
                 continue
             changes.append({"key": k, "quarter": q, "old": old, "new": p})
+        return changes, errors
+
+    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""
+        if not (reason or "").strip():
+            raise InputError("Write a reason for these changes.")
+        changes, errors = self._validate(cycle, rows)
         if errors:
             more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""
-            raise InputError("Nothing was saved. " + " · ".join(errors[:5]) + more)
+            raise InputError("Nothing was saved. " + " · ".join(e["error"] for e in errors[:5]) + more)
         if changes:
             at = now()
             with self.db.tx() as s:
@@ -575,8 +624,73 @@ class Cockpit:
                     if c["new"] is not None:
                         s.ex("INSERT INTO md_bi_override VALUES (?, ?, ?, ?, ?, ?, ?)",
                              (cycle, c["key"], c["quarter"], c["new"], reason.strip(), user, at))
+                    s.ex("INSERT INTO md_bi_override_log VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (cycle, c["key"], c["quarter"], c["old"], c["new"], reason.strip(), user, at))
             self._apply_overrides(cycle, changes)
         return changes
+
+    def preview(self, cycle: str, rows: list[dict], detail: int = 300) -> dict:
+        """What unsaved override prices would do, without saving them: for each key its forecast prices before and
+        after (quarters typed in, and later quarters that change because they carry the price forward), and the
+        forecast spend, price impact and override impact before and after, in EUR."""
+        changes, errors = self._validate(cycle, rows)
+        res = self.compute(cycle)
+        ctx, nh, fq = res["ctx"], len(res["actualised"]), res["forecast"]
+        by_key: dict[str, dict[str, float | None]] = {}
+        for c in changes:
+            by_key.setdefault(c["key"], {})[c["quarter"]] = c["new"]
+        ovr = dict(ctx["ovr"])
+        for k, d in by_key.items():
+            o = dict(ovr.get(k, {}))
+            for q, p in d.items():
+                if p is None:
+                    o.pop(q, None)
+                else:
+                    o[q] = p
+            ovr[k] = o
+        ctx2 = {**ctx, "ovr": ovr}
+        keys, tot = [], {"spend_before": 0.0, "spend_after": 0.0, "impact_before": 0.0, "impact_after": 0.0,
+                         "ovr_before": 0.0, "ovr_after": 0.0}
+        cells = downstream = 0
+        for k, d in by_key.items():
+            b = res["rows"][k]
+            a = self._row(ctx2, b)
+            edited = [q in d for q in fq]
+            moved = [not edited[i] and abs(a["price"][nh + i] - b["price"][nh + i]) > 1e-12 for i in range(len(fq))]
+            cells += sum(edited)
+            downstream += sum(moved)
+            spend = lambda r: [r["price"][nh + i] * r["vol"][nh + i] * r["rate"][nh + i]  # noqa: E731
+                               if r["src"][nh + i] != "Missing" else 0.0 for i in range(len(fq))]
+            for x, y in (("spend", "fc_spend"), ("impact", "impact"), ("ovr", "ovr_impact")):
+                tot[f"{x}_before"] += b[y]
+                tot[f"{x}_after"] += a[y]
+            keys.append({"key": k, "description": b["description"], "oc": b["oc"], "uom": b["uom"],
+                         "before": b["price"][nh:], "after": a["price"][nh:], "src_before": b["src"][nh:],
+                         "src_after": a["src"][nh:], "edited": edited, "downstream": moved, "vol": b["vol"][nh:],
+                         "spend_q_before": spend(b), "spend_q_after": spend(a),
+                         "spend_before": round(b["fc_spend"], 2), "spend_after": round(a["fc_spend"], 2),
+                         "impact_before": round(b["impact"], 2), "impact_after": round(a["impact"], 2),
+                         "ovr_before": round(b["ovr_impact"], 2), "ovr_after": round(a["ovr_impact"], 2),
+                         "no_volume": not any(b["vol"][nh:])})
+        keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))
+        return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,
+                "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},
+                "keys": keys[:detail], "errors": errors[:200], "error_count": len(errors),
+                "unchanged": len(rows) - len(changes) - len(errors)}
+
+    def cells(self, cycle: str, quarters: list[str], limit: int = 200_000, **select) -> dict:
+        """The current forecast price of every key in the filters for the given quarters (for a bulk change on all of
+        them; the screen applies the change to its own draft)."""
+        res, nh, _f, _base, shown = self._select(cycle, select.get("filters"), select.get("q", ""),
+                                                 select.get("exception", ""), select.get("source", ""),
+                                                 select.get("tier", ""), select.get("status", ""),
+                                                 select.get("qoq_limit", DEFAULT_LIMIT), select.get("coc_limit", DEFAULT_LIMIT))
+        qs = [q for q in res["forecast"] if q in set(quarters)]
+        if len(shown) * len(qs) > limit:
+            raise InputError(f"That is {len(shown) * len(qs):,} prices, more than {limit:,} at once: narrow the filters.")
+        idx = [res["quarters"].index(q) for q in qs]
+        return {"quarters": qs, "keys": [{"key": r["key"], "price": [r["price"][i] for i in idx],
+                                          "src": [r["src"][i] for i in idx]} for r, _ in shown]}
 
     def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:
         """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price)

@@ -499,12 +499,35 @@ def _save_overrides(cycle: str, rows: list[dict], reason: str, user: str) -> dic
                     "add_row" if ch["new"] is not None else "delete_row",
                     table="override_price", cycle=cycle, row={"key": ch["key"], "quarter": ch["quarter"]},
                     changes={"override_price_oc": {"old": ch["old"], "new": ch["new"]}}, reason=reason.strip())
-    return {"ok": True, "changed": len(changes)}
+    return {"ok": True, "changed": len(changes), "changes": changes[:20000]}
 
 
 @app.post("/api/cockpit/{cycle}/overrides")
 def cockpit_save(cycle: str, body: dict = Body(...), x_user: str = Header("unknown")):
     return _save_overrides(cycle, body.get("rows") or [], body.get("reason", ""), x_user)
+
+
+@app.post("/api/cockpit/{cycle}/preview")
+def cockpit_preview(cycle: str, body: dict = Body(...)):
+    """{rows: [{key, quarter, price}]}: what these unsaved override prices would change (nothing is saved)."""
+    from app.cockpit import InputError
+    try:
+        return cockpit().preview(cycle, body.get("rows") or [])
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/cockpit/{cycle}/cells")
+def cockpit_cells(cycle: str, request: Request, quarters: str = ""):
+    """Current forecast prices of every key in the filters, for the given quarters (comma-separated)."""
+    from app.cockpit import InputError
+    args = {k: v for k, v in dict(request.query_params).items() if k != "quarters"}
+    a = _cockpit_args(args)
+    a.pop("sort", None)
+    try:
+        return cockpit().cells(cycle, [q for q in quarters.split(",") if q], **a)
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @app.post("/api/cockpit/{cycle}/review")

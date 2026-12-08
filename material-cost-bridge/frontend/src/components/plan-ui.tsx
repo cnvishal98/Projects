@@ -91,7 +91,7 @@ export function Busy({ on, text = "Recalculating…" }: { on: boolean; text?: st
   return <span className="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><Loader2 className="size-3.5 animate-spin" />{text}</span>;
 }
 
-export function Modal({ title, onClose, children, footer, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+export function Modal({ title, onClose, children, footer, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean | "xl" }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     document.addEventListener("keydown", k);
@@ -100,7 +100,7 @@ export function Modal({ title, onClose, children, footer, wide }: { title: React
   return (
     <div className="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true">
       <div className="anim-fade absolute inset-0 bg-black/30" onClick={onClose} />
-      <div className={cx("anim-pop relative flex max-h-[calc(100vh-2rem)] w-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-pop", wide ? "max-w-[920px]" : "max-w-[560px]")}>
+      <div className={cx("anim-pop relative flex max-h-[calc(100vh-2rem)] w-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-pop", wide === "xl" ? "max-w-[1280px]" : wide ? "max-w-[920px]" : "max-w-[560px]")}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5">
           <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
           <button onClick={onClose} aria-label="Close" className="grid size-8 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"><X className="size-5" /></button>

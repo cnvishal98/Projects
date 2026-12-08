@@ -1,5 +1,5 @@
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, FileUp, RotateCcw, Save, Search, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Eye, FileUp, Layers, Redo2, RotateCcw, Save, Search, Undo2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DownloadMenu, fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
 import { plan } from "../lib/data";
@@ -23,7 +23,7 @@ interface Row {
   network: string; pt: string; pc: string; uom: string; incoterm_code: string; oc: string; gli_classification: string;
   tier: string; status: string; spend_4q: number; volume_4q: number; latest_actual: number;
   price: number[]; src: string[]; cpe: number[]; prev: number[]; override: (number | null)[]; flags: string[];
-  calc: number[]; vol: number[]; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
+  calc: number[]; vol: number[]; rate: number[]; fc_volume: number; qoq_max: number | null; coc_pct: number | null; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
   missing_volume: number; exposure_basis: string; reviewed_by: [string, string] | null;
 }
 interface View {
@@ -31,7 +31,8 @@ interface View {
   kpis: Kpi[]; summary: Summary; has_volume: boolean; source_mix: Record<string, number>; total: number; offset: number; rows: Row[]; options: Record<string, string[]>;
   precedence: { source: string; rule: string }[]; limits: { qoq: number; coc: number }; editable: boolean; why: string;
 }
-interface Detail extends Row { quarters: string[]; actualised: string[]; forecast: string[]; actuals_all: Record<string, number>; overrides: { quarter: string; price_oc: number; reason: string; by: string; at: string }[] }
+interface Detail extends Row { quarters: string[]; actualised: string[]; forecast: string[]; actuals_all: Record<string, number>; overrides: { quarter: string; price_oc: number; reason: string; by: string; at: string }[];
+  history: { quarter: string; old: number | null; new: number | null; reason: string; by: string; at: string }[] }
 
 const PAGE = 100;
 export const SOURCE_COLOR: Record<string, string> = {
@@ -64,7 +65,6 @@ const fp = (v: number | null | undefined) => {
 const eurS = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${eur(Math.abs(v))}`;
 const eur = (v: number) => (Math.abs(v) >= 1e6 ? `€${(v / 1e6).toLocaleString("en-GB", { maximumFractionDigits: 1 })}m` : Math.abs(v) >= 1e3 ? `€${(v / 1e3).toLocaleString("en-GB", { maximumFractionDigits: 0 })}k` : `€${v.toFixed(0)}`);
 const n0 = (v: number) => v.toLocaleString("en-GB");
-const pct = (a: number, b: number) => (a && b ? `${a / b - 1 >= 0 ? "+" : ""}${((a / b - 1) * 100).toFixed(1)}%` : "");
 
 async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, init);
@@ -90,12 +90,18 @@ export default function BuyerInputPage() {
   const [offset, setOffset] = useState(0);
   const [v, setV] = useState<View | null>(null);
   const [loading, setLoading] = useState(false);
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [reason, setReason] = useState("");
+  const dr = useDraft(cycle, toast);
+  const [pv, setPv] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
   const [upload, setUpload] = useState(false);
+  const [bulk, setBulk] = useState(false);
+  const [sel, setSel] = useState<Sel | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [lastSave, setLastSave] = useState<{ changes: Change[]; reason: string } | null>(null);
   const [tick, setTick] = useState(0);
+  const [mode, setMode] = useState<CellMode>(() => { try { return (localStorage.getItem("mcb-bi-cell") as CellMode) || "qoq"; } catch { return "qoq"; } });
+  const pickMode = (m: CellMode) => { setMode(m); try { localStorage.setItem("mcb-bi-cell", m); } catch { /* ignore */ } };
 
   useEffect(() => {
     if (plan.kind !== "api") return;
@@ -114,6 +120,18 @@ export default function BuyerInputPage() {
       .then(setV).catch((e: Error) => toast("error", e.message)).finally(() => setLoading(false));
   }, [cycle, f, offset, tick, toast]);
 
+  // what the unsaved changes would do: asked again shortly after each change
+  const rows = useMemo(() => draftRows(dr.draft), [dr.draft]);
+  useEffect(() => {
+    if (!cycle || !rows.length) { setPv(null); return; }
+    let live = true;
+    const t = setTimeout(() => {
+      getJson<Preview>(`/api/cockpit/${encodeURIComponent(cycle)}/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rows }) })
+        .then((p) => live && setPv(p)).catch(() => { /* shown when saving */ });
+    }, 400);
+    return () => { live = false; clearTimeout(t); };
+  }, [cycle, rows, tick]);
+
   const pick = (patch: Partial<Filt>) => { setF((s) => ({ ...s, ...patch }) as Filt); setOffset(0); };
   const review = async (keys: string[], reviewed: boolean) => {
     try {
@@ -123,18 +141,27 @@ export default function BuyerInputPage() {
       setTick((t) => t + 1);
     } catch (e) { toast("error", (e as Error).message); }
   };
-  const dirty = Object.keys(edits).length;
 
-  const save = async () => {
-    if (!reason.trim()) { toast("error", "Write a reason for these changes first."); document.getElementById("bi-reason")?.focus(); return; }
+  const post = async (body: { rows: { key: string; quarter: string; price: string }[]; reason: string }) =>
+    getJson<{ changed: number; changes: Change[] }>(`/api/cockpit/${encodeURIComponent(cycle)}/overrides`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user }, body: JSON.stringify(body),
+    });
+  const save = async (reason: string) => {
     setBusy(true);
     try {
-      const rows = Object.entries(edits).map(([k, price]) => { const [key, quarter] = k.split("|"); return { key, quarter, price }; });
-      const r = await getJson<{ changed: number }>(`/api/cockpit/${encodeURIComponent(cycle)}/overrides`, {
-        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user }, body: JSON.stringify({ rows, reason }),
-      });
-      toast("ok", `${r.changed} override price${r.changed === 1 ? "" : "s"} saved. They are in the audit log.`);
-      setEdits({}); setTick((t) => t + 1);
+      const r = await post({ rows, reason });
+      toast("ok", `${r.changed} override price${r.changed === 1 ? "" : "s"} saved with your reason. They are in the audit log and the key's history.`);
+      setLastSave(r.changed ? { changes: r.changes, reason } : null);
+      dr.reset(); setReviewOpen(false); setTick((t) => t + 1);
+    } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
+  };
+  const undoSave = async () => {
+    if (!lastSave) return;
+    setBusy(true);
+    try {
+      const r = await post({ rows: lastSave.changes.map((c) => ({ key: c.key, quarter: c.quarter, price: c.old == null ? "" : String(c.old) })), reason: `Undo of: ${lastSave.reason}` });
+      toast("ok", `Last save undone: ${r.changed} price${r.changed === 1 ? "" : "s"} back as they were (logged as an undo).`);
+      setLastSave(null); setTick((t) => t + 1);
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
 
@@ -154,17 +181,19 @@ export default function BuyerInputPage() {
   }
   const cyc = cycles?.find((c) => c.cycle === cycle);
   const editable = !!v?.editable;
+  const dirty = rows.length;
+  const dSpend = pv ? pv.totals.spend_after - pv.totals.spend_before : 0;
 
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em]">Buyer input</h1>
-          <p className="text-[13px] text-ink-2">Check each 5 Key's forecast price and correct it with an override. Every change needs a reason and goes to the audit log.</p>
+          <p className="text-[13px] text-ink-2">Check each 5 Key's forecast price and correct it with an override. You see the effect before you save; every change needs a reason and goes to the audit log.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 text-[13px]"><span className="text-muted">Cycle</span>
-            <select value={cycle} onChange={(e) => { setCycle(e.target.value); setEdits({}); setOffset(0); }} aria-label="Cycle"
+            <select value={cycle} onChange={(e) => { setCycle(e.target.value); setOffset(0); setLastSave(null); }} aria-label="Cycle"
               className="h-9 cursor-pointer rounded-[9px] border border-line-strong bg-surface px-2.5 text-[13px] font-medium shadow-card">
               {(cycles ?? []).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle}{c.editable ? "" : " · locked"}</option>)}
             </select></label>
@@ -184,40 +213,59 @@ export default function BuyerInputPage() {
           <Filters v={v} f={f} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
           <section className="card overflow-hidden">
-            <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-2">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-2">
               <div className="mr-auto text-[12.5px] text-ink-2">
                 <b className="font-semibold text-ink">{n0(v.total)}</b> of {n0(v.kpis[0].lines)} keys{loading && <span className="ml-2 text-muted">updating…</span>}
-                <span className="ml-3 text-muted">Prices in each key's own currency. Type in a forecast cell to override it; clear it to go back to the calculated price. Hover a cell for its source.</span>
+                <span className="ml-3 text-muted">Prices in each key's own currency.</span>
               </div>
+              <label className="flex items-center gap-2 text-[12.5px] text-muted">Under each price
+                <select value={mode} onChange={(e) => pickMode(e.target.value as CellMode)} className="h-8 rounded-md border border-line-strong bg-surface px-2 text-[12.5px] text-ink">
+                  <option value="qoq">QoQ %</option><option value="coc">CoC %</option><option value="vol">Forecast volume</option><option value="spend">Forecast spend €</option><option value="none">Nothing</option>
+                </select></label>
               <label className="flex items-center gap-2 text-[12.5px] text-muted">Sort
                 <select value={f.sort} onChange={(e) => pick({ sort: e.target.value })} className="h-8 rounded-md border border-line-strong bg-surface px-2 text-[12.5px] text-ink">
-                  <option value="spend">Forecast spend</option><option value="impact">Price impact</option><option value="exposure">Missing price exposure</option>
+                  <option value="spend">Forecast spend</option><option value="impact">Price impact</option><option value="qoq">Largest QoQ move</option><option value="coc">Largest CoC change</option>
+                  <option value="volume">Forecast volume</option><option value="exposure">Missing price exposure</option>
                   <option value="override_impact">Override impact</option><option value="exceptions">Most exceptions</option><option value="spend_4q">Actual spend, last 4Q</option><option value="key">5 Key</option>
                 </select></label>
+              <Button icon={<Layers className="size-4" />} disabled={!editable || !v.total} onClick={() => setBulk(true)} title="Change many prices at once: the selected cells, or every key in the filters">Bulk change</Button>
               <span className="flex items-center gap-1 text-[12.5px] text-muted">
                 <span className="tnum">{v.total ? `${n0(offset + 1)}–${n0(Math.min(offset + PAGE, v.total))}` : "0"}</span>
                 <Button variant="ghost" title="Previous page" icon={<ChevronLeft className="size-4" />} disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))} />
                 <Button variant="ghost" title="Next page" icon={<ChevronRight className="size-4" />} disabled={offset + PAGE >= v.total} onClick={() => setOffset(offset + PAGE)} />
               </span>
             </div>
-            <Grid v={v} edits={edits} setEdits={setEdits} editable={editable} onOpen={setDetail} onReview={review} />
+            <Legend v={v} />
+            <Grid v={v} dr={dr} pv={pv} mode={mode} editable={editable} onOpen={setDetail} onReview={review} sel={sel} setSel={setSel} />
             {!v.total && <p className="px-4 py-6 text-center text-[13px] text-muted">No keys match these filters.</p>}
           </section>
         </>
       )}
 
-      {dirty > 0 && (
-        <div className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3 shadow-pop">
-          <span className="text-[13px] font-medium">{dirty} unsaved override{dirty === 1 ? "" : "s"}</span>
-          <input id="bi-reason" className={cx(inputCls, "min-w-[240px] flex-1")} value={reason} onChange={(e) => setReason(e.target.value)}
-            placeholder="Reason (required), e.g. Supplier letter of 12 Nov: +4% from Q1" />
-          <Button icon={<RotateCcw className="size-4" />} onClick={() => setEdits({})} disabled={busy}>Undo all</Button>
-          <Button variant="primary" icon={<Save className="size-4" />} onClick={save} disabled={busy || !editable}>{busy ? "Saving…" : "Save"}</Button>
+      {(dirty > 0 || dr.canRedo || lastSave) && (
+        <div className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-line bg-surface px-4 py-3 shadow-pop">
+          {dirty > 0 ? (
+            <div className="mr-auto flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[13px]">
+              <span><b className="font-semibold">{n0(dirty)}</b> unsaved price{dirty === 1 ? "" : "s"}<span className="ml-1.5 text-[11.5px] text-muted">· draft kept in this browser</span></span>
+              {pv && pv.downstream > 0 && <span className="text-ink-2">{n0(pv.downstream)} later quarter{pv.downstream === 1 ? "" : "s"} follow</span>}
+              {pv && <span>Forecast spend <b className={cx("tnum font-semibold", dSpend > 0 ? "text-adv-text" : dSpend < 0 ? "text-fav-text" : "")}>{eurS(dSpend)}</b></span>}
+              {pv && pv.error_count > 0 && <span className="font-medium text-adv-text">{pv.error_count} to fix</span>}
+            </div>
+          ) : lastSave ? (
+            <span className="mr-auto text-[13px] text-ink-2">Saved {n0(lastSave.changes.length)} price{lastSave.changes.length === 1 ? "" : "s"}: “{lastSave.reason}”</span>
+          ) : <span className="mr-auto text-[13px] text-muted">No unsaved prices.</span>}
+          <Button variant="ghost" icon={<Undo2 className="size-4" />} onClick={dr.undo} disabled={!dr.canUndo} title="Undo (Ctrl+Z)">Undo</Button>
+          <Button variant="ghost" icon={<Redo2 className="size-4" />} onClick={dr.redo} disabled={!dr.canRedo} title="Redo (Ctrl+Y)">Redo</Button>
+          {dirty > 0 && <Button icon={<RotateCcw className="size-4" />} onClick={() => dr.apply(() => ({}))} disabled={busy} title="Drop every unsaved price (you can still undo this)">Discard all</Button>}
+          {dirty > 0 && <Button variant="primary" icon={<Eye className="size-4" />} onClick={() => setReviewOpen(true)} disabled={busy || !editable}>Review &amp; save</Button>}
+          {!dirty && lastSave && <Button icon={<RotateCcw className="size-4" />} onClick={undoSave} disabled={busy || !editable}>{busy ? "Undoing…" : "Undo this save"}</Button>}
         </div>
       )}
 
       {detail && v && <KeyDetail cycle={cycle} k={detail} onClose={() => setDetail(null)} />}
       {upload && <UploadOverrides cycle={cycle} v={v} onClose={() => setUpload(false)} onDone={() => { setUpload(false); setTick((t) => t + 1); }} />}
+      {bulk && v && <BulkChange v={v} f={f} cycle={cycle} sel={sel} dr={dr} pv={pv} onClose={() => setBulk(false)} />}
+      {reviewOpen && v && <ReviewChanges v={v} pv={pv} busy={busy} onClose={() => setReviewOpen(false)} onSave={save} onDrop={(ids) => dr.apply((d) => { const n = { ...d }; ids.forEach((i) => delete n[i]); return n; })} />}
     </>
   );
 }
@@ -467,26 +515,273 @@ function Pill({ children, onX }: { children: React.ReactNode; onX: () => void })
   return <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 py-0.5 pl-2.5 pr-1 ring-1 ring-inset ring-line">{children}<button onClick={onX} aria-label="Remove filter" className="grid size-4 place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-ink"><X className="size-3" /></button></span>;
 }
 
-const CHK_W = 40, KEY_W = 300, SPEND_W = 96, IMP_W = 96;   // the frozen columns on the left (px)
+// ---------- unsaved override prices (the draft): kept in this browser, with undo and redo ----------
+type Draft = Record<string, string>;      // "key|quarter" -> price as typed (normalised), or "" = remove the override
+type Toast = (kind: "ok" | "error" | "info", text: string) => void;
+interface DraftApi { draft: Draft; apply: (fn: (d: Draft) => Draft) => void; undo: () => void; redo: () => void; canUndo: boolean; canRedo: boolean; reset: () => void }
+const DRAFT_KEY = "mcb-bi-draft:";
+const NO_DRAFT: Draft = {};
 
-/** Scrolls on its own and fills the window: the header rows stay at the top and the 5 Key and spend columns on the left. */
-function Grid({ v, edits, setEdits, editable, onOpen, onReview }: { v: View; edits: Record<string, string>; setEdits: React.Dispatch<React.SetStateAction<Record<string, string>>>; editable: boolean; onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void }) {
-  const nh = v.actualised.length;
-  const set = (r: Row, i: number, val: string) => {
-    const id = `${r.key}|${v.quarters[i]}`;
-    const saved = r.override[i] == null ? "" : String(r.override[i]);
-    setEdits((s) => { const n = { ...s }; if (val.trim() === saved) delete n[id]; else n[id] = val.trim(); return n; });
-  };
+function useDraft(cycle: string, toast: Toast): DraftApi {
+  const [st, setSt] = useState<{ cycle: string; d: Draft; past: Draft[]; future: Draft[] }>({ cycle: "", d: {}, past: [], future: [] });
+  const say = useRef(toast);
+  useEffect(() => { say.current = toast; }, [toast]);
+  useEffect(() => {
+    if (!cycle) return;
+    let d: Draft = {};
+    try { d = JSON.parse(localStorage.getItem(DRAFT_KEY + cycle) || "{}") ?? {}; } catch { d = {}; }
+    setSt({ cycle, d, past: [], future: [] });
+    const n = Object.keys(d).length;
+    if (n) say.current("info", `${n} unsaved price${n === 1 ? "" : "s"} from your last visit restored. Review and save them, or discard them.`);
+  }, [cycle]);
+  useEffect(() => {                         // autosave
+    if (!st.cycle) return;
+    try {
+      if (Object.keys(st.d).length) localStorage.setItem(DRAFT_KEY + st.cycle, JSON.stringify(st.d));
+      else localStorage.removeItem(DRAFT_KEY + st.cycle);
+    } catch { /* storage full or blocked: the draft still works on this page */ }
+  }, [st]);
+  const apply = useCallback((fn: (d: Draft) => Draft) => setSt((s) => {
+    const d = fn(s.d);
+    if (sameDraft(d, s.d)) return s;
+    return { ...s, d, past: [...s.past.slice(-99), s.d], future: [] };
+  }), []);
+  const undo = useCallback(() => setSt((s) => (s.past.length ? { ...s, d: s.past[s.past.length - 1], past: s.past.slice(0, -1), future: [s.d, ...s.future] } : s)), []);
+  const redo = useCallback(() => setSt((s) => (s.future.length ? { ...s, d: s.future[0], past: [...s.past, s.d], future: s.future.slice(1) } : s)), []);
+  const reset = useCallback(() => setSt((s) => ({ ...s, d: {}, past: [], future: [] })), []);
+  const mine = st.cycle === cycle;
+  return { draft: mine ? st.d : NO_DRAFT, apply, undo, redo, reset, canUndo: mine && st.past.length > 0, canRedo: mine && st.future.length > 0 };
+}
+
+function sameDraft(a: Draft, b: Draft) {
+  if (a === b) return true;
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => b[k] === a[k]);
+}
+
+function draftRows(d: Draft) {
+  return Object.entries(d).map(([id, price]) => { const j = id.lastIndexOf("|"); return { key: id.slice(0, j), quarter: id.slice(j + 1), price }; });
+}
+
+/** Puts a value in the draft, or takes the cell out when it is back to the saved state. value null = no override. */
+function put(n: Draft, id: string, saved: number | null, value: number | null) {
+  if (value == null) { if (saved == null) delete n[id]; else n[id] = ""; }
+  else if (saved != null && Math.abs(saved - value) < 1e-9) delete n[id];
+  else n[id] = String(value);
+}
+
+const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
+const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
+
+/** '1.234,5' / '1,234.5' / '12,5' / '€ 12.5' -> number; '' -> null; not a number -> undefined. */
+function parseNum(s: string): number | null | undefined {
+  let t = s.trim().replace(/[\s €$£]/g, "");
+  if (!t) return null;
+  if (t.includes(",") && t.includes(".")) t = t.lastIndexOf(",") > t.lastIndexOf(".") ? t.replace(/\./g, "").replace(",", ".") : t.replace(/,/g, "");
+  else if (t.includes(",")) t = t.split(",").length === 2 ? t.replace(",", ".") : t.replace(/,/g, "");
+  const n = Number(t);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** A price as typed in a cell: a number, '+5%' / '-3%' on the price shown, or empty (no override). */
+function parseEntry(text: string, base: number): { value: number | null } | { error: string } {
+  const t = text.trim();
+  if (!t) return { value: null };
+  if (t.endsWith("%")) {
+    const x = parseNum(t.slice(0, -1));
+    if (x == null) return { error: `'${t}' is not a percentage.` };
+    if (!base) return { error: "This quarter has no price to change by a percentage: type a price." };
+    const value = round6(base * (1 + x / 100));
+    return value > 0 ? { value } : { error: "That would make the price zero or less." };
+  }
+  const n = parseNum(t);
+  if (n == null) return { error: `'${t}' is not a number.` };
+  if (n <= 0) return { error: "A price must be above zero. Leave the cell empty to go back to the calculated price." };
+  return { value: n };
+}
+
+// ---------- what the grid shows in a forecast cell, with the draft and the preview ----------
+interface PKey {
+  key: string; description: string; oc: string; uom: string; before: number[]; after: number[]; src_before: string[]; src_after: string[];
+  edited: boolean[]; downstream: boolean[]; vol: number[]; spend_q_before: number[]; spend_q_after: number[];
+  spend_before: number; spend_after: number; impact_before: number; impact_after: number; ovr_before: number; ovr_after: number; no_volume: boolean;
+}
+interface Preview {
+  forecast: string[]; changes: number; cells: number; downstream: number; keys_changed: number; unchanged: number; error_count: number;
+  totals: { spend_before: number; spend_after: number; impact_before: number; impact_after: number; ovr_before: number; ovr_after: number };
+  keys: PKey[]; errors: { key: string; quarter: string; error: string }[];
+}
+interface Change { key: string; quarter: string; old: number | null; new: number | null }
+type CellMode = "qoq" | "coc" | "vol" | "spend" | "none";
+type Pos = [number, number];                // row on the page, forecast quarter
+interface Sel { a: Pos; b: Pos }            // a = the active cell, b = the other corner
+const box4 = (s: Sel) => ({ r0: Math.min(s.a[0], s.b[0]), r1: Math.max(s.a[0], s.b[0]), c0: Math.min(s.a[1], s.b[1]), c1: Math.max(s.a[1], s.b[1]) });
+interface CellV { price: number; src: string; draft?: string; carried: boolean; saved: number }
+
+function cellView(r: Row, nh: number, ci: number, q: string, draft: Draft, pk?: PKey): CellV {
+  const i = nh + ci, d = draft[`${r.key}|${q}`];
+  let price = r.price[i], src = r.src[i], carried = false;
+  if (pk) { price = pk.after[ci]; src = pk.src_after[ci]; carried = pk.downstream[ci]; }
+  if (d !== undefined && d !== "") { price = Number(d); src = "Override"; carried = false; }
+  else if (d === "" && !pk) { price = r.calc[i]; src = "Calculated"; }
+  return { price, src, draft: d, carried, saved: r.price[i] };
+}
+
+const rel = (a: number, b: number) => (a && b ? a / b - 1 : null);
+const fpct = (x: number) => `${x > 0 ? "+" : x < 0 ? "−" : ""}${Math.abs(x * 100).toFixed(1)}%`;
+
+function Legend({ v }: { v: View }) {
+  const sw = (cls: string, label: string) => <span className="inline-flex items-center gap-1.5"><span className={cx("inline-block h-3 w-4 rounded-sm", cls)} />{label}</span>;
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line bg-surface-2/40 px-4 py-1.5 text-[11.5px] text-muted">
+      <span className="text-ink-2">Click a cell and type a price, or <b className="font-semibold">+5%</b> / <b className="font-semibold">−3%</b>. Paste from Excel with Ctrl+V. Drag or Shift+click to select; Delete removes overrides; Ctrl+Z undoes.</span>
+      <span className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
+        {sw("bg-warn-soft ring-1 ring-inset ring-warn-text/30", `Beyond the QoQ ${(v.limits.qoq * 100).toFixed(0)}% or CoC ${(v.limits.coc * 100).toFixed(0)}% limit`)}
+        {sw("bg-adv-soft", "Missing, with demand")}
+        {sw("bg-focus/15 ring-1 ring-inset ring-focus", "Unsaved")}
+        <span className="inline-flex items-center gap-1"><CornerDownRight className="size-3" />Follows an unsaved change</span>
+        <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full bg-[#d08a00]" />Dot: price source</span>
+      </span>
+    </div>
+  );
+}
+
+const CHK_W = 40, KEY_W = 280, SPEND_W = 96, IMP_W = 96;   // the frozen columns on the left (px)
+
+/** Scrolls on its own and fills the window: header rows stay at the top, 5 Key and the money on the left.
+ *  Works like a spreadsheet: a selection, typing, copy and paste, Delete, undo. */
+function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview }: {
+  v: View; dr: DraftApi; pv: Preview | null; mode: CellMode; editable: boolean; sel: Sel | null; setSel: React.Dispatch<React.SetStateAction<Sel | null>>;
+  onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void;
+}) {
+  const { toast } = usePlan();
+  const nh = v.actualised.length, nf = v.forecast.length, nr = v.rows.length;
+  const pmap = useMemo(() => new Map((pv?.keys ?? []).map((k) => [k.key, k])), [pv]);
+  const m = useMemo(() => v.rows.map((r) => v.forecast.map((q, ci) => cellView(r, nh, ci, q, dr.draft, pmap.get(r.key)))), [v, dr.draft, pmap, nh]);
+  const [edit, setEdit] = useState<{ p: Pos; text: string; init: string } | null>(null);
+  const editRef = useRef(edit);
+  useEffect(() => { editRef.current = edit; }, [edit]);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => { box.current?.scrollTo({ top: 0 }); }, [v.offset, v.cycle]);
+  const drag = useRef(false);
+  useEffect(() => { box.current?.scrollTo({ top: 0 }); setSel(null); setEdit(null); }, [v.offset, v.cycle, v.total, setSel]);
+  useEffect(() => { const up = () => { drag.current = false; }; window.addEventListener("mouseup", up); return () => window.removeEventListener("mouseup", up); }, []);
+
+  const write = (cells: { ri: number; ci: number; value: number | null }[]) => {
+    if (!cells.length) return;
+    dr.apply((d) => {
+      const n = { ...d };
+      for (const c of cells) { const r = v.rows[c.ri]; put(n, `${r.key}|${v.forecast[c.ci]}`, r.override[nh + c.ci], c.value); }
+      return n;
+    });
+  };
+  const focusBox = () => box.current?.focus({ preventScroll: true });
+  const scrollTo = (p: Pos) => box.current?.querySelector(`[data-p="${p[0]}:${p[1]}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const goTo = (p: Pos, extend = false) => {
+    const q: Pos = [clamp(p[0], 0, nr - 1), clamp(p[1], 0, nf - 1)];
+    setSel((s) => (extend && s ? { a: s.a, b: q } : { a: q, b: q }));
+    scrollTo(q);
+  };
+  const startEdit = (p: Pos, typed?: string) => {
+    if (!editable) return;
+    const c = m[p[0]][p[1]];
+    const init = c.draft ? c.draft : c.price ? String(c.price) : "";
+    setEdit({ p, text: typed ?? init, init: typed === undefined ? init : "\u0000" });
+  };
+  const commit = (move?: Pos) => {
+    const e = editRef.current;
+    if (!e) return;
+    editRef.current = null;
+    setEdit(null);
+    if (e.text !== e.init) {
+      const res = parseEntry(e.text, m[e.p[0]][e.p[1]].price);
+      if ("error" in res) toast("error", res.error);
+      else write([{ ri: e.p[0], ci: e.p[1], value: res.value }]);
+    }
+    if (move) goTo([e.p[0] + move[0], e.p[1] + move[1]]);
+    focusBox();
+  };
+  const cellsIn = (s: Sel) => { const R = box4(s); const out: Pos[] = []; for (let r = R.r0; r <= R.r1; r++) for (let c = R.c0; c <= R.c1; c++) out.push([r, c]); return out; };
+
+  const onKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (editRef.current || e.target !== box.current || !nr || !nf) return;
+    const mod = e.ctrlKey || e.metaKey, k = e.key;
+    if (mod && k.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) dr.redo(); else dr.undo(); return; }
+    if (mod && k.toLowerCase() === "y") { e.preventDefault(); dr.redo(); return; }
+    if (mod && k.toLowerCase() === "a") { e.preventDefault(); setSel({ a: [0, 0], b: [nr - 1, nf - 1] }); return; }
+    if (mod || e.altKey) return;                // copy and paste arrive as copy / paste events
+    const s = sel ?? { a: [0, 0] as Pos, b: [0, 0] as Pos };
+    const mv: Record<string, Pos> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+    if (k in mv) { e.preventDefault(); const from = e.shiftKey ? s.b : s.a; goTo([from[0] + mv[k][0], from[1] + mv[k][1]], e.shiftKey); return; }
+    if (k === "Tab") { e.preventDefault(); goTo([s.a[0], s.a[1] + (e.shiftKey ? -1 : 1)]); return; }
+    if (k === "Enter") { e.preventDefault(); if (sel) goTo([s.a[0] + (e.shiftKey ? -1 : 1), s.a[1]]); else goTo([0, 0]); return; }
+    if (!sel) return;
+    if (k === "F2") { e.preventDefault(); startEdit(sel.a); return; }
+    if (k === "Escape") { setSel(null); return; }
+    if ((k === "Delete" || k === "Backspace") && editable) {
+      e.preventDefault();
+      write(cellsIn(sel).map(([ri, ci]) => ({ ri, ci, value: null })));
+      return;
+    }
+    if (k.length === 1 && /[0-9.,+\-]/.test(k)) { e.preventDefault(); startEdit(sel.a, k); }
+  };
+
+  const onCopy = (e: React.ClipboardEvent) => {
+    if (editRef.current || !sel) return;
+    const R = box4(sel);
+    const lines: string[] = [];
+    for (let r = R.r0; r <= R.r1; r++) { const row: string[] = []; for (let c = R.c0; c <= R.c1; c++) row.push(m[r][c].price ? String(m[r][c].price) : ""); lines.push(row.join("\t")); }
+    e.clipboardData.setData("text/plain", lines.join("\n"));
+    e.preventDefault();
+    toast("info", `Copied ${R.r1 - R.r0 + 1} × ${R.c1 - R.c0 + 1} prices.`);
+  };
+  const onPaste = (e: React.ClipboardEvent) => {
+    if (editRef.current || !sel) return;
+    e.preventDefault();
+    if (!editable) { toast("error", "This cycle cannot be changed."); return; }
+    const text = e.clipboardData.getData("text/plain").replace(/\r/g, "");
+    const lines = text.split("\n"); if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    const g = lines.map((l) => l.split("\t"));
+    const R = box4(sel);
+    const targets: { ri: number; ci: number; t: string }[] = [];
+    if (g.length === 1 && g[0].length === 1) cellsIn(sel).forEach(([ri, ci]) => targets.push({ ri, ci, t: g[0][0] }));   // one value fills the selection
+    else g.forEach((row, dr_) => row.forEach((t, dc) => { const ri = R.r0 + dr_, ci = R.c0 + dc; if (ri < nr && ci < nf) targets.push({ ri, ci, t }); }));
+    const out: { ri: number; ci: number; value: number | null }[] = [];
+    let bad = 0;
+    for (const x of targets) { const res = parseEntry(x.t, m[x.ri][x.ci].price); if ("error" in res) bad++; else out.push({ ri: x.ri, ci: x.ci, value: res.value }); }
+    const outside = g.reduce((a, row) => a + row.length, 0) - (g.length === 1 && g[0].length === 1 ? 1 : targets.length);
+    write(out);
+    if (!(g.length === 1 && g[0].length === 1)) setSel({ a: [R.r0, R.c0], b: [Math.min(nr - 1, R.r0 + g.length - 1), Math.min(nf - 1, R.c0 + Math.max(...g.map((x) => x.length)) - 1)] });
+    toast(bad ? "error" : "ok", `Pasted ${out.length} price${out.length === 1 ? "" : "s"} into the draft${bad ? `; ${bad} not a price (skipped)` : ""}${outside > 0 ? `; ${outside} outside the forecast quarters on this page` : ""}.`);
+  };
+
+  const down = (e: React.MouseEvent, p: Pos) => {
+    if (e.button !== 0) return;
+    const ed = editRef.current;
+    if (ed && ed.p[0] === p[0] && ed.p[1] === p[1]) return;
+    e.preventDefault();
+    if (ed) commit();
+    focusBox();
+    setSel((s) => (e.shiftKey && s ? { a: s.a, b: p } : { a: p, b: p }));
+    drag.current = true;
+  };
+  const enter = (p: Pos) => { if (drag.current) setSel((s) => (s ? { a: s.a, b: p } : s)); };
+  const pickCol = (e: React.MouseEvent, ci: number) => {
+    if (!nr) return;
+    focusBox();
+    setSel((s) => (e.shiftKey && s ? { a: [0, s.a[1]], b: [nr - 1, ci] } : { a: [0, ci], b: [nr - 1, ci] }));
+  };
+
+  const R = sel ? box4(sel) : null;
   const frozen = "sticky z-10 bg-surface group-hover:bg-surface-2";
   const head = "sticky top-0 z-20 bg-surface-2";
   const cell = "border-b border-line";
   const marked = (r: Row) => !!r.reviewed_by;
   const allMarked = v.rows.length > 0 && v.rows.every(marked);
   const L1 = CHK_W, L2 = CHK_W + KEY_W, L3 = CHK_W + KEY_W + SPEND_W;
+  const lim = v.limits;
   return (
-    <div ref={box} className="max-h-[calc(100vh-150px)] min-h-[360px] overflow-auto overscroll-contain">
+    <div ref={box} tabIndex={0} onKeyDown={onKey} onCopy={onCopy} onPaste={onPaste} aria-label="Forecast prices: arrow keys to move, type to change, Ctrl+C / Ctrl+V to copy and paste"
+      className="max-h-[calc(100vh-150px)] min-h-[360px] overflow-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/40">
       <table className="min-w-max border-separate border-spacing-0 text-[12.5px]">
         <thead className="text-[11.5px] text-muted">
           <tr>
@@ -495,10 +790,15 @@ function Grid({ v, edits, setEdits, editable, onOpen, onReview }: { v: View; edi
                 checked={allMarked} onChange={() => onReview(v.rows.map((r) => r.key), !allMarked)} className="size-4 cursor-pointer accent-[var(--fav)]" />
             </th>
             <th style={{ left: L1, width: KEY_W, minWidth: KEY_W }} className={cx(head, "z-30 px-3 py-2 text-left font-medium", cell)}>5 Key</th>
-            <th style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 px-2 py-2 text-right font-medium", cell)} title="Forecast price × forecast volume, EUR">Forecast spend</th>
-            <th style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the latest actual price, at forecast volume, EUR">Price impact</th>
+            <th style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 px-2 py-2 text-right font-medium", cell)} title="Forecast price × forecast volume, EUR">Forecast spend €</th>
+            <th style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the latest actual price, at forecast volume, EUR">Price impact €</th>
+            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="Forecast volume over the forecast quarters, in the key's unit">Forecast vol.</th>
+            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="The largest move of the forecast price against the quarter before (first forecast quarter: the latest actual price)">QoQ max</th>
+            <th className={cx(head, "border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the previous cycle's price for the same quarters, weighted by forecast volume">CoC</th>
             {v.quarters.map((q, i) => (
-              <th key={q} className={cx(head, "px-2 py-2 text-right font-medium", cell, i === nh && nh > 0 && "border-l border-line")}>
+              <th key={q} onClick={i >= nh ? (e) => pickCol(e, i - nh) : undefined} title={i >= nh ? "Click to select this quarter on the page" : undefined}
+                className={cx(head, "px-2 py-2 text-right font-medium", cell, i === nh && nh > 0 && "border-l border-line", i >= nh && "cursor-pointer hover:text-ink",
+                  R && i >= nh && i - nh >= R.c0 && i - nh <= R.c1 && "text-ink")}>
                 <div className="text-[10px] font-normal uppercase tracking-[0.05em] opacity-80">{i < nh ? "Actual" : "Forecast"}</div>
                 <div className={cx(i < nh ? "opacity-70" : "text-ink-2")}>{q}</div>
               </th>
@@ -506,59 +806,259 @@ function Grid({ v, edits, setEdits, editable, onOpen, onReview }: { v: View; edi
           </tr>
         </thead>
         <tbody>
-          {v.rows.map((r) => (
-            <tr key={r.key} className="group">
-              <td style={{ left: 0, width: CHK_W, minWidth: CHK_W }} className={cx(frozen, cell, "px-2 py-2 text-center")}>
-                <input type="checkbox" aria-label={`Reviewed ${r.key}`} disabled={!editable} checked={marked(r)} onChange={() => onReview([r.key], !marked(r))}
-                  title={r.reviewed_by ? `Reviewed by ${r.reviewed_by[0]}, ${fmtTime(r.reviewed_by[1])}` : r.flags.includes("override") ? "Has an override (counts as reviewed); tick to mark it reviewed too" : "Mark as reviewed"}
-                  className="size-4 cursor-pointer accent-[var(--fav)]" />
-              </td>
-              <td style={{ left: L1, width: KEY_W, minWidth: KEY_W, maxWidth: KEY_W }} className={cx(frozen, cell, "px-3 py-2")}>
-                <button onClick={() => onOpen(r.key)} className="flex w-full min-w-0 items-baseline gap-1.5 text-left" title={`${r.description}\n${r.key}\n${[r.site, r.supplier, r.buyer].filter(Boolean).join(" · ")}`}>
-                  <span className="truncate font-medium hover:underline">{r.description || r.gli_code}</span>
-                </button>
-                <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted">
-                  <span className="truncate font-mono">{r.key}</span>
-                  {r.tier && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">{r.tier}</span>}
-                  {r.status === "New" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">New</span>}
-                  {r.flags.filter((x) => ["qoq", "coc", "missing_demand", "missing_nodemand", "unvalued"].includes(x)).map((x) => (
-                    <span key={x} className={cx("shrink-0 rounded px-1 font-medium", FLAG[x].cls)}>
-                      {x === "missing_demand" ? `Missing · ${r.exposure_valued ? eur(r.exposure) : "demand"}` : x === "missing_nodemand" ? "Missing · no demand" : FLAG[x].label}
-                    </span>))}
-                  {r.flags.includes("reviewed") && <Check className="size-3.5 shrink-0 text-fav-text" aria-label="Reviewed" />}
-                </div>
-              </td>
-              <td style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(frozen, cell, "tnum px-2 py-2 text-right")} title={`Actual spend, last 4 quarters: ${eur(r.spend_4q)}`}>{r.fc_spend ? eur(r.fc_spend) : "–"}</td>
-              <td style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(frozen, cell, "tnum border-r border-line-strong px-2 py-2 text-right", r.impact > 0 ? "text-adv-text" : r.impact < 0 ? "text-fav-text" : "text-muted")}
-                title={r.ovr_impact ? `Of which overrides: ${eurS(r.ovr_impact)}` : undefined}>{r.impact ? eurS(r.impact) : "–"}</td>
-              {v.quarters.map((q, i) => {
-                if (i < nh) return <td key={q} className={cx(cell, "tnum px-2 py-2 text-right text-muted group-hover:bg-surface-2/50")}>{fp(r.price[i])}</td>;
-                const id = `${r.key}|${q}`;
-                const edited = id in edits;
-                const ov = r.override[i];
-                const val = edited ? edits[id] : ov == null ? "" : String(ov);
-                const src = edited ? (edits[id] ? "Override" : r.src[i]) : r.src[i];
-                const before = i === nh ? r.latest_actual : r.price[i - 1];
-                const mv = pct(r.price[i], before);
-                return (
-                  <td key={q} className={cx(cell, "px-1.5 py-2 group-hover:bg-surface-2/50", i === nh && nh > 0 && "border-l border-line")}>
-                    <span className="relative block">
-                      <span aria-hidden className="pointer-events-none absolute left-1.5 top-1/2 size-1.5 -translate-y-1/2 rounded-full" style={{ background: SOURCE_COLOR[src] }} />
-                      <input aria-label={`Override ${r.key} ${q}`} inputMode="decimal" disabled={!editable} value={val} placeholder={fp(r.price[i])}
-                        onChange={(e) => set(r, i, e.target.value)}
-                        title={`${edited ? "New override (not saved yet)" : r.src[i]}: ${fp(r.price[i])} ${r.oc}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${mv ? ` · ${mv} vs quarter before` : ""}${r.vol[i] ? ` · forecast volume ${n0(Math.round(r.vol[i]))} ${r.uom}` : " · no forecast demand"}${r.src[i] === "Override" && r.calc[i] ? ` · without override ${fp(r.calc[i])}` : ""}`}
-                        className={cx("tnum h-7 w-[96px] rounded-md border pl-4 pr-1.5 text-right text-[12.5px] outline-none placeholder:text-ink focus:border-focus focus:ring-2 focus:ring-focus/25 disabled:cursor-default",
-                          edited ? "border-warn-text bg-warn-soft font-semibold" : ov != null ? "border-[#d08a00]/60 bg-surface font-semibold" : "border-transparent bg-transparent hover:border-line-strong",
-                          r.src[i] === "Missing" && !edited && "placeholder:text-adv-text")} />
-                    </span>
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
+          {v.rows.map((r, ri) => {
+            const pk = pmap.get(r.key);
+            const spend = pk ? pk.spend_after : r.fc_spend, impact = pk ? pk.impact_after : r.impact;
+            return (
+              <tr key={r.key} className="group">
+                <td style={{ left: 0, width: CHK_W, minWidth: CHK_W }} className={cx(frozen, cell, "px-2 py-2 text-center")}>
+                  <input type="checkbox" aria-label={`Reviewed ${r.key}`} disabled={!editable} checked={marked(r)} onChange={() => onReview([r.key], !marked(r))}
+                    title={r.reviewed_by ? `Reviewed by ${r.reviewed_by[0]}, ${fmtTime(r.reviewed_by[1])}` : r.flags.includes("override") ? "Has an override (counts as reviewed); tick to mark it reviewed too" : "Mark as reviewed"}
+                    className="size-4 cursor-pointer accent-[var(--fav)]" />
+                </td>
+                <td style={{ left: L1, width: KEY_W, minWidth: KEY_W, maxWidth: KEY_W }} className={cx(frozen, cell, "px-3 py-1.5")}>
+                  <button onClick={() => onOpen(r.key)} className="flex w-full min-w-0 items-baseline gap-1.5 text-left" title={`${r.description}\n${r.key}\n${[r.site, r.supplier, r.buyer].filter(Boolean).join(" · ")}\nClick for the detail and override history`}>
+                    <span className="truncate font-medium hover:underline">{r.description || r.gli_code}</span>
+                  </button>
+                  <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted">
+                    <span className="truncate font-mono">{r.key}</span>
+                    {r.tier && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">{r.tier}</span>}
+                    {r.status === "New" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">New</span>}
+                    {r.flags.filter((x) => ["missing_demand", "missing_nodemand", "unvalued"].includes(x)).map((x) => (
+                      <span key={x} className={cx("shrink-0 rounded px-1 font-medium", FLAG[x].cls)}>
+                        {x === "missing_demand" ? `Missing · ${r.exposure_valued ? eur(r.exposure) : "demand"}` : x === "missing_nodemand" ? "Missing · no demand" : FLAG[x].label}
+                      </span>))}
+                    {r.flags.includes("reviewed") && <Check className="size-3.5 shrink-0 text-fav-text" aria-label="Reviewed" />}
+                  </div>
+                </td>
+                <td style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(frozen, cell, "tnum px-2 py-2 text-right", pk && "font-semibold text-focus")}
+                  title={pk ? `With unsaved prices. Saved: ${eur(r.fc_spend)}` : `Actual spend, last 4 quarters: ${eur(r.spend_4q)}`}>{spend ? eur(spend) : "–"}</td>
+                <td style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(frozen, cell, "tnum border-r border-line-strong px-2 py-2 text-right", impact > 0 ? "text-adv-text" : impact < 0 ? "text-fav-text" : "text-muted", pk && "font-semibold")}
+                  title={pk ? `With unsaved prices. Saved: ${eurS(r.impact)}` : r.ovr_impact ? `Of which overrides: ${eurS(r.ovr_impact)}` : undefined}>{impact ? eurS(impact) : "–"}</td>
+                <td className={cx(cell, "tnum px-2 py-2 text-right text-ink-2 group-hover:bg-surface-2/50")} title={r.fc_volume ? `${n0(Math.round(r.fc_volume))} ${r.uom}` : "No forecast demand"}>{r.fc_volume ? `${compact(r.fc_volume)} ${r.uom}` : "–"}</td>
+                <td className={cx(cell, "tnum px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.qoq_max, lim.qoq))}>{r.qoq_max == null ? "–" : fpct(r.qoq_max)}</td>
+                <td className={cx(cell, "tnum border-r border-line-strong px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.coc_pct, lim.coc))} title={v.previous_cycle ? `Against ${v.previous_cycle}` : "No previous cycle loaded"}>{r.coc_pct == null ? "–" : fpct(r.coc_pct)}</td>
+                {v.quarters.map((q, i) => {
+                  if (i < nh) return <td key={q} className={cx(cell, "tnum px-2 py-2 text-right text-muted group-hover:bg-surface-2/50")}>{fp(r.price[i])}</td>;
+                  const ci = i - nh, c = m[ri][ci];
+                  const before = ci === 0 ? r.latest_actual : m[ri][ci - 1].price;
+                  const qoq = rel(c.price, before), coc = rel(c.price, r.prev[i]);
+                  const over = (qoq != null && Math.abs(qoq) > lim.qoq) || (coc != null && Math.abs(coc) > lim.coc);
+                  const vol = r.vol[i], rate = r.rate[i];
+                  const isDraft = c.draft !== undefined, changed = (isDraft || c.carried) && Math.abs(c.price - c.saved) > 1e-12;
+                  const inSel = !!R && ri >= R.r0 && ri <= R.r1 && ci >= R.c0 && ci <= R.c1;
+                  const active = !!sel && sel.a[0] === ri && sel.a[1] === ci;
+                  const editing = edit && edit.p[0] === ri && edit.p[1] === ci;
+                  const sub = changed ? <span className="text-muted" title="Saved price">{c.carried && <CornerDownRight className="mr-0.5 inline size-3" />}was <span className="line-through">{c.saved ? fp(c.saved) : "Missing"}</span></span>
+                    : mode === "qoq" ? (qoq == null ? null : <span className={cx(pctTone(qoq, lim.qoq), Math.abs(qoq) <= lim.qoq && "opacity-80")}>{fpct(qoq)}</span>)
+                    : mode === "coc" ? (coc == null ? <span className="text-muted">–</span> : <span className={pctTone(coc, lim.coc)}>{fpct(coc)}</span>)
+                    : mode === "vol" ? <span className="text-muted">{vol ? compact(vol) : "no demand"}</span>
+                    : mode === "spend" ? <span className="text-muted">{vol && rate && c.price ? eur(c.price * vol * rate) : "–"}</span> : null;
+                  return (
+                    <td key={q} data-p={`${ri}:${ci}`} onMouseDown={(e) => down(e, [ri, ci])} onMouseEnter={() => enter([ri, ci])} onDoubleClick={() => startEdit([ri, ci])}
+                      title={`${isDraft ? "Unsaved change" : c.carried ? "Follows an unsaved change" : c.src}: ${fp(c.price)} ${r.oc}${changed ? ` (saved ${fp(c.saved)})` : ""}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${qoq != null ? ` · ${fpct(qoq)} vs quarter before` : ""}${coc != null ? ` · ${fpct(coc)} vs previous cycle` : ""}${vol ? ` · forecast volume ${n0(Math.round(vol))} ${r.uom}` : " · no forecast demand"}${c.src === "Override" && r.calc[i] ? ` · without override ${fp(r.calc[i])}` : ""}`}
+                      className={cx(cell, "relative h-[42px] min-w-[104px] cursor-cell select-none px-2 py-1 text-right", i === nh && nh > 0 && "border-l border-line",
+                        !c.price ? (vol ? "bg-adv-soft" : "bg-surface-2/70") : over ? "bg-warn-soft" : "group-hover:bg-surface-2/50",
+                        isDraft && "bg-focus/10 shadow-[inset_0_0_0_1px_var(--focus)]",
+                        inSel && "!bg-focus/20", active && "shadow-[inset_0_0_0_2px_var(--ink)]")}>
+                      <div className="flex items-center justify-end gap-1.5 leading-tight">
+                        <span aria-hidden className="size-1.5 shrink-0 rounded-full" style={{ background: SOURCE_COLOR[c.src] ?? "#94a3b8" }} />
+                        <span className={cx("tnum", isDraft && "font-semibold text-focus", !isDraft && c.src === "Override" && "font-semibold", c.carried && "italic text-focus",
+                          !c.price && (vol ? "font-medium text-adv-text" : "text-muted"))}>{c.price ? fp(c.price) : isDraft && c.draft === "" ? "…" : "Missing"}</span>
+                      </div>
+                      <div className="tnum min-h-[14px] text-[10.5px] leading-tight">{sub}</div>
+                      {editing && (
+                        <input autoFocus aria-label={`Price ${r.key} ${q}`} value={edit.text} onChange={(e) => setEdit({ ...edit, text: e.target.value })}
+                          onFocus={(e) => { const l = e.target.value.length; e.target.setSelectionRange(l, l); }}
+                          onBlur={() => commit()}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") { e.preventDefault(); commit([e.shiftKey ? -1 : 1, 0]); }
+                            else if (e.key === "Tab") { e.preventDefault(); commit([0, e.shiftKey ? -1 : 1]); }
+                            else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); editRef.current = null; setEdit(null); focusBox(); }
+                          }}
+                          className="tnum absolute inset-0.5 z-[5] rounded-md border-2 border-focus bg-surface px-1.5 text-right text-[12.5px] outline-none" />
+                      )}
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
+  );
+}
+
+const compact = (x: number) => (Math.abs(x) >= 1e6 ? `${(x / 1e6).toLocaleString("en-GB", { maximumFractionDigits: 1 })}m` : Math.abs(x) >= 1e4 ? `${(x / 1e3).toLocaleString("en-GB", { maximumFractionDigits: 0 })}k` : n0(Math.round(x)));
+const pctTone = (x: number | null, limit: number) => (x == null ? "text-muted" : Math.abs(x) > limit ? cx("font-semibold", x > 0 ? "text-adv-text" : "text-fav-text") : x > 0 ? "text-adv-text" : x < 0 ? "text-fav-text" : "text-muted");
+
+/** One change on many prices: the selected cells, or every key in the filters, over a range of quarters. */
+function BulkChange({ v, f, cycle, sel, dr, pv, onClose }: { v: View; f: Filt; cycle: string; sel: Sel | null; dr: DraftApi; pv: Preview | null; onClose: () => void }) {
+  const { toast } = usePlan();
+  const nh = v.actualised.length;
+  const R = sel ? box4(sel) : null;
+  const selRows = R ? v.rows.slice(R.r0, R.r1 + 1) : [];
+  const [scope, setScope] = useState<"sel" | "all">(R ? "sel" : "all");
+  const [from, setFrom] = useState(v.forecast[R ? R.c0 : 0]);
+  const [to, setTo] = useState(v.forecast[R ? R.c1 : v.forecast.length - 1]);
+  const [how, setHow] = useState<"pct" | "add" | "set" | "reset">("pct");
+  const [val, setVal] = useState("");
+  const [busy, setBusy] = useState(false);
+  const i0 = v.forecast.indexOf(from), i1 = v.forecast.indexOf(to);
+  const qs = v.forecast.slice(Math.min(i0, i1), Math.max(i0, i1) + 1);
+  const nKeys = scope === "sel" ? selRows.length : v.total;
+  const x = parseNum(val);
+  const ok = how === "reset" || (x != null && x !== undefined && (how !== "set" || x > 0));
+  const go = async () => {
+    const pmap = new Map((pv?.keys ?? []).map((k) => [k.key, k]));
+    const cells: { id: string; base: number; saved: number | null }[] = [];
+    if (scope === "sel") {
+      for (const r of selRows) for (const q of qs) {
+        const ci = v.forecast.indexOf(q);
+        cells.push({ id: `${r.key}|${q}`, base: cellView(r, nh, ci, q, dr.draft, pmap.get(r.key)).price, saved: r.override[nh + ci] });
+      }
+    } else {
+      setBusy(true);
+      try {
+        const res = await getJson<{ quarters: string[]; keys: { key: string; price: number[]; src: string[] }[] }>(
+          `/api/cockpit/${encodeURIComponent(cycle)}/cells?${query(f)}&quarters=${encodeURIComponent(qs.join(","))}`);
+        for (const k of res.keys) res.quarters.forEach((q, j) => {
+          const id = `${k.key}|${q}`, d = dr.draft[id];
+          cells.push({ id, base: d ? Number(d) : k.price[j], saved: k.src[j] === "Override" ? k.price[j] : null });
+        });
+      } catch (e) { toast("error", (e as Error).message); setBusy(false); return; }
+      setBusy(false);
+    }
+    const out: [string, number | null, number | null][] = [];
+    let skipped = 0;
+    for (const c of cells) {
+      let value: number | null;
+      if (how === "reset") { if (c.saved == null && !(c.id in dr.draft)) continue; value = null; }
+      else if (how === "set") value = x as number;
+      else { if (!c.base) { skipped++; continue; } value = round6(how === "pct" ? c.base * (1 + (x as number) / 100) : c.base + (x as number)); }
+      if (value != null && value <= 0) { skipped++; continue; }
+      out.push([c.id, c.saved, value]);
+    }
+    dr.apply((d) => { const n = { ...d }; for (const [id, s, value] of out) put(n, id, s, value); return n; });
+    toast(out.length ? "ok" : "info", `${n0(out.length)} price${out.length === 1 ? "" : "s"} changed in your draft${skipped ? `; ${n0(skipped)} skipped (no price to change, or it would go to zero or below)` : ""}. Check the effect at the bottom, then Review & save.`);
+    onClose();
+  };
+  const radio = "flex items-start gap-2 text-[13px]";
+  return (
+    <Modal title="Bulk change" onClose={onClose}
+      footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" icon={<Layers className="size-4" />} onClick={go} disabled={!ok || busy || !nKeys}>{busy ? "Reading prices…" : "Apply to draft"}</Button></>}>
+      <div className="space-y-4 text-ink-2">
+        <fieldset className="space-y-1.5">
+          <legend className="mb-1 text-[12px] font-medium text-muted">Keys</legend>
+          <label className={cx(radio, !R && "opacity-50")}><input type="radio" className="mt-0.5" disabled={!R} checked={scope === "sel"} onChange={() => setScope("sel")} />
+            <span>Selected on this page: <b className="font-semibold text-ink">{n0(selRows.length)}</b> key{selRows.length === 1 ? "" : "s"}{!R && " (select cells in the grid first)"}</span></label>
+          <label className={radio}><input type="radio" className="mt-0.5" checked={scope === "all"} onChange={() => setScope("all")} />
+            <span>Every key in the current filters: <b className="font-semibold text-ink">{n0(v.total)}</b></span></label>
+        </fieldset>
+        <div>
+          <div className="mb-1 text-[12px] font-medium text-muted">Quarters</div>
+          <div className="flex items-center gap-2 text-[13px]">
+            <select value={from} onChange={(e) => setFrom(e.target.value)} className={cx(inputCls, "w-auto")} aria-label="From quarter">{v.forecast.map((q) => <option key={q}>{q}</option>)}</select>
+            to
+            <select value={to} onChange={(e) => setTo(e.target.value)} className={cx(inputCls, "w-auto")} aria-label="To quarter">{v.forecast.map((q) => <option key={q}>{q}</option>)}</select>
+            <span className="text-muted">{qs.length} quarter{qs.length === 1 ? "" : "s"} · {n0(nKeys * qs.length)} prices</span>
+          </div>
+        </div>
+        <fieldset className="space-y-1.5">
+          <legend className="mb-1 text-[12px] font-medium text-muted">Change</legend>
+          {([["pct", "Change by %", "e.g. 4 or −2,5"], ["add", "Change by an amount (each key's own currency)", "e.g. 0,15 or −0,1"], ["set", "Set the price to", "e.g. 12,50"], ["reset", "Back to the calculated price (removes overrides)", ""]] as const).map(([id, label, ph]) => (
+            <label key={id} className={cx(radio, "items-center")}><input type="radio" checked={how === id} onChange={() => setHow(id)} />
+              <span className="min-w-[200px]">{label}</span>
+              {id !== "reset" && how === id && <input autoFocus inputMode="decimal" value={val} onChange={(e) => setVal(e.target.value)} placeholder={ph} className={cx(inputCls, "w-32 text-right")} />}
+            </label>
+          ))}
+        </fieldset>
+        <p className="text-[12px] text-muted">The change goes into your draft, not the database: you see its effect on spend and on later quarters before you save, and you can undo it. A percentage or amount applies to the price shown now (with unsaved changes); quarters without a price are skipped.{how === "set" && " Prices are in each key's own currency."}</p>
+      </div>
+    </Modal>
+  );
+}
+
+/** The unsaved prices before they are saved: original against revised price, the later quarters that follow, and
+ *  what they do to forecast spend, price impact and override impact. Saving needs a reason. */
+function ReviewChanges({ v, pv, busy, onClose, onSave, onDrop }: { v: View; pv: Preview | null; busy: boolean; onClose: () => void; onSave: (reason: string) => void; onDrop: (ids: string[]) => void }) {
+  const [reason, setReason] = useState("");
+  const t = pv?.totals;
+  const tile = (label: string, value: React.ReactNode, sub?: React.ReactNode, tone?: number) => (
+    <div className="rounded-xl bg-surface-2 px-3 py-2 ring-1 ring-inset ring-line">
+      <div className="text-[11.5px] text-muted">{label}</div>
+      <div className={cx("tnum text-[17px] font-semibold", tone != null && tone > 0 && "text-adv-text", tone != null && tone < 0 && "text-fav-text")}>{value}</div>
+      {sub && <div className="tnum text-[11.5px] text-muted">{sub}</div>}
+    </div>
+  );
+  return (
+    <Modal wide="xl" title="Review unsaved prices" onClose={onClose}
+      footer={<div className="flex w-full flex-wrap items-center gap-2">
+        <input autoFocus className={cx(inputCls, "min-w-[260px] flex-1")} value={reason} onChange={(e) => setReason(e.target.value)} aria-label="Reason"
+          placeholder="Reason (required), e.g. Supplier letter of 12 Nov: +4% from Q1" onKeyDown={(e) => e.key === "Enter" && reason.trim() && pv && !pv.error_count && onSave(reason.trim())} />
+        <Button onClick={onClose}>Keep editing</Button>
+        <Button variant="primary" icon={<Save className="size-4" />} onClick={() => onSave(reason.trim())} disabled={busy || !reason.trim() || !pv || pv.error_count > 0 || !pv.changes}>
+          {busy ? "Saving…" : `Save ${pv ? n0(pv.changes) : ""} price${pv?.changes === 1 ? "" : "s"}`}</Button>
+      </div>}>
+      {!pv || !t ? <div className="skeleton h-64" /> : (
+        <div className="space-y-4">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            {tile("Prices changed", n0(pv.cells), `${n0(pv.keys_changed)} key${pv.keys_changed === 1 ? "" : "s"}`)}
+            {tile("Later quarters that follow", n0(pv.downstream), "carry the changed price forward")}
+            {tile("Forecast spend", eurS(t.spend_after - t.spend_before), `${eur(t.spend_before)} → ${eur(t.spend_after)}`, t.spend_after - t.spend_before)}
+            {tile("Price impact vs last actual", eurS(t.impact_after - t.impact_before), `${eurS(t.impact_before)} → ${eurS(t.impact_after)}`, t.impact_after - t.impact_before)}
+            {tile("Override impact", eurS(t.ovr_after), `was ${eurS(t.ovr_before)}`, t.ovr_after)}
+          </div>
+          {!v.has_volume && <p className="text-[12.5px] text-muted">No forecast volume is loaded for this cycle, so the money shows as zero.</p>}
+          {pv.unchanged > 0 && <p className="text-[12.5px] text-muted">{n0(pv.unchanged)} entr{pv.unchanged === 1 ? "y is" : "ies are"} the same as the saved price and will be ignored.</p>}
+          {pv.error_count > 0 && (
+            <div className="rounded-xl bg-adv-soft px-3 py-2 text-[12.5px] text-adv-text">
+              <div className="flex flex-wrap items-center justify-between gap-2"><b className="font-semibold">{n0(pv.error_count)} to fix before saving</b>
+                <button className="underline" onClick={() => onDrop(pv.errors.map((e) => `${e.key}|${e.quarter}`))}>Remove them from the draft</button></div>
+              <ul className="mt-1 list-disc pl-5">{pv.errors.slice(0, 8).map((e, i) => <li key={i}>{e.error}</li>)}</ul>
+            </div>
+          )}
+          <div className="max-h-[50vh] overflow-auto rounded-xl ring-1 ring-inset ring-line">
+            <table className="min-w-full border-separate border-spacing-0 text-[12.5px]">
+              <thead className="sticky top-0 z-10 bg-surface-2 text-[11.5px] text-muted">
+                <tr>
+                  <th className="border-b border-line px-3 py-2 text-left font-medium">5 Key</th>
+                  {pv.forecast.map((q) => <th key={q} className="border-b border-line px-2 py-2 text-right font-medium">{q}</th>)}
+                  <th className="border-b border-l border-line px-2 py-2 text-right font-medium">Spend Δ €</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pv.keys.map((k) => {
+                  const ds = k.spend_after - k.spend_before;
+                  return (
+                    <tr key={k.key}>
+                      <td className="max-w-[260px] border-b border-line px-3 py-1.5"><div className="truncate font-medium">{k.description || k.key}</div><div className="truncate font-mono text-[11px] text-muted">{k.key} · {k.oc}</div></td>
+                      {pv.forecast.map((q, i) => {
+                        const moved = k.edited[i] || k.downstream[i];
+                        return (
+                          <td key={q} className={cx("border-b border-line px-2 py-1.5 text-right", k.edited[i] && "bg-focus/10")}
+                            title={k.edited[i] ? "Changed by you" : k.downstream[i] ? "Follows the changed quarter before it" : "No change"}>
+                            {moved ? <>
+                              <div className="tnum text-[11px] text-muted line-through">{fp(k.before[i])}</div>
+                              <div className={cx("tnum font-semibold", k.downstream[i] && "italic text-focus")}>{k.downstream[i] && <CornerDownRight className="mr-0.5 inline size-3" />}{fp(k.after[i])}</div>
+                              {k.vol[i] > 0 && <div className="tnum text-[10.5px] text-muted">{eurS(k.spend_q_after[i] - k.spend_q_before[i])}</div>}
+                            </> : <span className="tnum text-muted">{fp(k.after[i])}</span>}
+                          </td>
+                        );
+                      })}
+                      <td className={cx("tnum border-b border-l border-line px-2 py-1.5 text-right font-semibold", ds > 0 ? "text-adv-text" : ds < 0 ? "text-fav-text" : "text-muted")}>{k.no_volume ? <span className="font-normal text-muted">no demand</span> : eurS(ds)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {pv.keys_changed > pv.keys.length && <p className="text-[12px] text-muted">The {n0(pv.keys.length)} keys with the largest spend change are listed; the totals above cover all {n0(pv.keys_changed)}.</p>}
+          <p className="text-[12px] text-muted">Each saved price keeps the reason, your name and the time; the key's detail shows its full history, and the audit log lists every change. After saving you can undo the whole save in one step.</p>
+        </div>
+      )}
+    </Modal>
   );
 }
 
@@ -596,7 +1096,22 @@ function KeyDetail({ cycle, k, onClose }: { cycle: string; k: string; onClose: (
               </tbody>
             </table>
           </div>
-          {d.overrides.length > 0 && (
+          {d.history.length > 0 ? (
+            <div>
+              <h3 className="mb-1 text-[13px] font-semibold">Override history</h3>
+              <div className="max-h-56 overflow-auto rounded-lg ring-1 ring-inset ring-line">
+                <table className="min-w-full text-[12.5px]">
+                  <thead className="sticky top-0 bg-surface-2 text-[11.5px] text-muted"><tr>{["When", "Who", "Quarter", "Was", "Now", "Reason"].map((h) => <th key={h} className="px-2 py-1 text-left font-medium">{h}</th>)}</tr></thead>
+                  <tbody>{d.history.map((h, i) => (
+                    <tr key={i} className="border-t border-line">
+                      <td className="whitespace-nowrap px-2 py-1 text-muted">{fmtTime(h.at)}</td><td className="px-2 py-1">{h.by}</td><td className="tnum px-2 py-1">{h.quarter}</td>
+                      <td className="tnum px-2 py-1 text-muted">{h.old == null ? "calculated" : fp(h.old)}</td>
+                      <td className="tnum px-2 py-1 font-medium">{h.new == null ? "calculated" : fp(h.new)}</td><td className="px-2 py-1">{h.reason}</td>
+                    </tr>))}</tbody>
+                </table>
+              </div>
+            </div>
+          ) : d.overrides.length > 0 && (
             <div>
               <h3 className="mb-1 text-[13px] font-semibold">Override prices</h3>
               <ul className="space-y-1 text-[12.5px]">

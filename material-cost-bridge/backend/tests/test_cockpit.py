@@ -138,7 +138,12 @@ def test_api(tmp_path, monkeypatch):
     buf = io.BytesIO()
     wb.save(buf)
     up = c.post("/api/cockpit/Zzz-30/upload", files={"file": ("b.xlsx", buf.getvalue())}, data={"reason": "file"})
-    assert up.json() == {"ok": True, "changed": 1, "read": 3}
+    j = up.json()
+    assert (j["changed"], j["read"], j["changes"][0]["new"]) == (1, 3, 8.5)
+    p = c.post("/api/cockpit/Zzz-30/preview", json={"rows": [{"key": K1, "quarter": "FY30-Q4", "price": 9}]}).json()
+    assert p["changes"] == 1 and p["keys"][0]["after"][-1] == 9.0
+    cells = c.get("/api/cockpit/Zzz-30/cells?quarters=FY30-Q4&buyer=Buyer%201").json()
+    assert cells["keys"][0]["price"] == [8.5]
     main._md.clear()
 
 
@@ -198,3 +203,43 @@ def test_missing_valued_from_same_gli(ck):
     db.write("volume", [("Oct-26", k6, "FY26-Q4", 5)], "t", "full", "Oct-26")
     r = next(r for r in ck.view("Oct-26", exception="missing_demand")["rows"] if r["key"] == k6)
     assert r["exposure_basis"] == "same GLI" and r["exposure"] == 30.0     # K1's latest EUR price 6.0 x 5
+
+
+def test_key_level_qoq_coc(ck):
+    r1 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K1)
+    # forecast 5, 9, 5, 5, 5 after the latest actual 6: largest move 5 -> 9; previous cycle 5 in every quarter
+    assert r1["qoq_max"] == pytest.approx(0.8)
+    assert r1["coc_pct"] == pytest.approx(29 / 25 - 1)
+    assert r1["rate"][2:] == [1.0] * 5 and r1["fc_volume"] == 0
+    assert ck.view("Oct-26", sort="qoq")["rows"][0]["key"] == K1
+
+
+def test_preview_saves_nothing(ck):
+    ck.db.write("volume", [("Oct-26", K1, "FY26-Q4", 10), ("Oct-26", K3, "FY27-Q3", 2)], "t", "full", "Oct-26")
+    p = ck.preview("Oct-26", [{"key": K1, "quarter": "FY26-Q4", "price": "7"},
+                              {"key": K3, "quarter": "FY27-Q2", "price": "1,5"},
+                              {"key": K3, "quarter": "FY27-Q1", "price": ""},          # no override there: no change
+                              {"key": "nope", "quarter": "FY27-Q1", "price": "1"},
+                              {"key": K1, "quarter": "FY27-Q2", "price": "abc"}])
+    assert p["changes"] == 2 and p["error_count"] == 2 and p["unchanged"] == 1
+    k = {x["key"]: x for x in p["keys"]}
+    assert k[K1]["before"][0] == 5.0 and k[K1]["after"][0] == 7.0 and k[K1]["edited"][0]
+    assert k[K1]["spend_after"] - k[K1]["spend_before"] == 20.0
+    # K3: the override carries forward into FY27-Q3 and FY27-Q4 (downstream), and fills a quarter with demand
+    assert k[K3]["downstream"] == [False, False, False, True, True] and p["downstream"] == 2
+    assert k[K3]["spend_q_after"][3] == 3.0 and p["totals"]["spend_after"] - p["totals"]["spend_before"] == 23.0
+    # nothing saved
+    r3 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K3)
+    assert r3["src"][2:] == ["Missing"] * 5
+
+
+def test_override_history_and_cells(ck):
+    for price, why in (("2", "first"), ("3", "second"), ("", "back")):
+        ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q1", "price": price}], why, "Ann")
+    h = ck.key_detail("Oct-26", K3)["history"]
+    assert [(x["old"], x["new"], x["reason"]) for x in sorted(h, key=lambda x: x["reason"])] == [
+        (3.0, None, "back"), (None, 2.0, "first"), (2.0, 3.0, "second")]
+    c = ck.cells("Oct-26", ["FY27-Q1", "FY26-Q1"], filters={"buyer": "Buyer 1"})
+    assert c["quarters"] == ["FY27-Q1"] and {x["key"]: x["price"] for x in c["keys"]} == {K1: [9.0], K3: [0.0]}
+    with pytest.raises(InputError):
+        ck.cells("Oct-26", ["FY27-Q1"], limit=1)

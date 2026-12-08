@@ -29,7 +29,9 @@ incremental; transaction data goes to the current cycle; a 5 Key load adds missi
 are calculated from the per-currency rate file, not loaded; "w/o triangulation" = 1 / AVG EUR[OC] is an assumption to confirm).
 Buyer input (Buyer's Cockpit, `app/cockpit.py`) reads those tables: price per 5 Key and quarter by precedence Override → CPE →
 Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (not yet
-read by the calculation or Bridge), review marks in `md_bi_review`. KPIs (for the current filters): forecast spend (price × forecast
+read by the calculation or Bridge; every change also in `md_bi_override_log`), review marks in `md_bi_review`. Overrides are typed into a
+browser draft (autosaved in localStorage, undo / redo, paste, bulk change) and previewed (`POST .../preview`: before / after,
+later quarters that follow, money) before a save with a reason. KPIs (for the current filters): forecast spend (price × forecast
 volume × OC→EUR at 5 Key), price coverage (quarters with demand that have a price), price impact vs the latest actual price, override
 impact, reviewed / pending. Missing prices split by forecast demand; exposure ranked (own price, else same GLI's median EUR price). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
 are to be removed). The owner wants no Anaplan wording
