@@ -465,5 +465,16 @@ WEB = Path(__file__).resolve().parent / "web"
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("font/woff2", ".woff2")
+class _Web(StaticFiles):
+    """The page itself is always re-checked, so the browser shows a new version as soon as the app is updated
+    (the scripts it loads have a new name on every build, so they can be cached)."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        if r.headers.get("content-type", "").startswith("text/html"):
+            r.headers["Cache-Control"] = "no-cache"
+        return r
+
+
 if (WEB / "index.html").exists():  # mounted last, so every /api route above wins
-    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
+    app.mount("/", _Web(directory=WEB, html=True), name="web")
