@@ -51,7 +51,7 @@ export const demoSource: DataSource = {
     if (engineStatus().state === "ready") return engineCall("lines", { mode, current, base: mode === "coc" ? base : null }) as Promise<Line[]>;
     const b = await loadBundle();
     const set = b.sets[`${mode}|${current}|${mode === "coc" ? base : ""}`];
-    if (!set) throw new Error("This comparison isn't included in the demo data. Pick an earlier base cycle.");
+    if (!set) throw new Error("This comparison isn't included in the demo data. Pick another cycle.");
     return set.rows.map((r) => Object.fromEntries(set.cols.map((c, i) => [c, r[i]])) as unknown as Line);
   },
   agg: async (req) => {

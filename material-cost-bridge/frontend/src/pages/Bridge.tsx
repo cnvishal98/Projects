@@ -24,8 +24,8 @@ const REPORTS: { id: Report; title: string }[] = [
 const SIGN = "spend" as const;
 const FILTER_DIMS: Dim[] = ["category", "country", "supplier"];
 
-interface UiState { mode: Mode; current: string; base: string; period: string; filters: Filters; focus: Metric; moverDim: Dim | "key"; grouping: string; report: Report }
-const DEFAULT: UiState = { mode: "coc", current: "", base: "", period: "", filters: NO_FILTERS, focus: "change", moverDim: "material", grouping: GROUPINGS[0].id, report: "bridge" };
+interface UiState { mode: Mode; current: string; period: string; filters: Filters; focus: Metric; moverDim: Dim | "key"; grouping: string; report: Report }
+const DEFAULT: UiState = { mode: "coc", current: "", period: "", filters: NO_FILTERS, focus: "change", moverDim: "material", grouping: GROUPINGS[0].id, report: "bridge" };
 const STORE = "mcb-reports-v3";
 const KEY_CAP = 5000;   // the 5 Keys are listed in "By category, country, supplier" up to this many
 
@@ -62,8 +62,8 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   // keep selections valid for the loaded dataset
   const cycles = meta?.cycles ?? [];
   const current = cycles.includes(st.current) ? st.current : cycles.at(-1) ?? "";
-  const baseOptions = cycles.slice(0, Math.max(0, cycles.indexOf(current)));
-  const base = baseOptions.includes(st.base) ? st.base : baseOptions.at(-1) ?? "";
+  // cycle on cycle is always against the previous cycle (owner): no choice of base
+  const base = cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "";
   const cocUnavailable = st.mode === "coc" && !base;
   const report: Report = REPORTS.some((r) => r.id === st.report) ? st.report : "bridge";
 
@@ -117,7 +117,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
           </Field>
           {st.mode === "coc" && (
             <Field label="Against">
-              <Select ariaLabel="Base cycle" value={base} onChange={(v) => set({ base: v })} options={baseOptions.map((c) => ({ value: c, label: c }))} disabled={!baseOptions.length} />
+              <span className="flex h-9 items-center text-[13px] text-ink-2">{base ? <>Previous cycle, <b className="ml-1 font-medium text-ink">{base}</b></> : "No previous cycle"}</span>
             </Field>
           )}
           {report !== "outlook" && (
