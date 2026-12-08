@@ -12,6 +12,7 @@ there is no sign-in yet, so the role is trusted as given.
 
 from __future__ import annotations
 
+import mimetypes
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -200,5 +201,9 @@ def audit(limit: int = 500, table: str | None = None, cycle: str | None = None):
 
 
 WEB = Path(__file__).resolve().parent / "web"
+# Windows can map .js to text/plain in its registry, and browsers refuse to run module scripts served that way.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("font/woff2", ".woff2")
 if (WEB / "index.html").exists():  # mounted last, so every /api route above wins
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
