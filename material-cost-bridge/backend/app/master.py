@@ -203,7 +203,10 @@ class MasterDB:
         with self.tx() as s:
             s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")
             v = s.ex("SELECT version FROM md_meta").fetchone()
-            if v is not None and v[0] != SCHEMA_VERSION:       # an older layout: start again (data is reloaded from files)
+            # the first layout had no version row: tables without one are old too
+            had_tables = s.ex("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'md_tables'" if self.kind == "sqlite"
+                              else "SELECT 1 FROM information_schema.tables WHERE table_name = 'md_tables'").fetchone()
+            if (v is not None and v[0] != SCHEMA_VERSION) or (v is None and had_tables):   # older layout: start again (files are reloaded)
                 for name in [*SCHEMA, "tables"]:
                     s.ex(f"DROP TABLE IF EXISTS md_{name}")
                 s.ex("DELETE FROM md_meta")

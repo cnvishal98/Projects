@@ -183,6 +183,18 @@ def test_old_layout_is_rebuilt(tmp_path):
     assert "cycle" in [r[1] for r in db._q("PRAGMA table_info(md_actuals)")]
 
 
+def test_first_layout_without_version_is_rebuilt(tmp_path):
+    import sqlite3
+    con = sqlite3.connect(tmp_path / "v1.sqlite")             # the first layout had no md_meta table
+    con.execute("CREATE TABLE md_tables (name text PRIMARY KEY, rows integer, source text, loaded_at text)")
+    con.execute("CREATE TABLE md_actuals (key text, quarter text)")
+    con.commit()
+    con.close()
+    db = m.MasterDB(path=tmp_path / "v1.sqlite")
+    assert "cycle" in [r[1] for r in db._q("PRAGMA table_info(md_actuals)")]
+    assert db.checks() and db.tables()
+
+
 def test_load_through_the_api():
     os.environ["MCB_STORE"] = "memory"
     from fastapi.testclient import TestClient
