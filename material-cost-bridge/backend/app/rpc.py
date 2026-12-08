@@ -26,6 +26,9 @@ def call(op: str, args_json: str) -> str:
             out = w.dataset().meta()
         elif op == "lines":
             out = w.dataset().lines(a["mode"], a["current"], a.get("base"))
+        elif op == "agg":
+            kw = {k: a.get(k) for k in ("quarters", "filters", "by", "metric", "top", "cap")}
+            out = w.dataset().agg(a.get("mode", "coc"), a["current"], a.get("base") if a.get("mode", "coc") == "coc" else None, **kw)
         elif op == "workspace":
             out = w.info()
         elif op == "tables":

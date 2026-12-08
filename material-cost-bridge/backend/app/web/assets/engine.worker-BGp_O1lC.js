@@ -1285,7 +1285,190 @@ def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:
     if not out:
         raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")
     return out
-`,i=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
+`,i=`"""The calculation's inputs built from the Data screen's tables (app/master.py), so every screen runs on loaded data.
+
+Mapping (Data screen -> calculation input):
+
+    five_key + gli + site   keys            material = GLI code + description; payment term = Incoterm; LC = the site's
+                                            currency, else its country's, else the OC (as for the rates at 5 Key);
+                                            pam_key (WAP pool) = GLI · Site · UOM
+    actuals                 actuals         actuals carry no cycle in the calculation: for each key and quarter the
+                                            latest cycle's row is used
+    volume                  forecast_volume
+    cpe                     cpe_prices
+    fx_currency             fx              rate types pivoted to avg_eur / end_eur / avg_usd / end_usd
+    md_bi_override          overrides       the buyers' override prices (Buyer input)
+    (derived)               cycles          one per loaded cycle with forecast volume and rates; actualised quarters =
+                                            the quarters in its actuals; heavy, churn and price validation on
+    (derived)               currencies      EU = euro and the other EU currencies
+
+Before the first loaded cycle an "Opening" snapshot is built (it is not shown): the actual price and volume for the
+actualised quarters, and for later quarters the first cycle's CPE price, else the latest actual price, with its forecast
+volume. It is the "previous cycle" the first loaded cycle's forecast falls back on.
+
+Settings that are not on the Data screen yet come from the Calculation inputs: GLI parameters, price limits,
+deviation bands, embedded exposure and the cost model index (rows for other keys or cycles are simply not used).
+"""
+
+from __future__ import annotations
+
+import re
+
+import pandas as pd
+
+from app.currencies import currency_of
+
+OPENING = "Opening"
+EU = {"EUR", "DKK", "SEK", "PLN", "CZK", "HUF", "RON", "BGN"}
+SETTINGS = ["gli_parameters", "validation_limits", "deviation_bands", "embedded_exposure", "cost_model_index"]
+RATE_COLS = {"AVG EUR": "avg_eur", "END EUR": "end_eur", "AVG USD": "avg_usd", "END USD": "end_usd"}
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def _month(cycle: str) -> tuple[int, int] | None:
+    m = re.match(r"([A-Za-z]{3})-(\\d{2})$", cycle or "")
+    return (2000 + int(m.group(2)), MONTHS.index(m.group(1).lower()) + 1) if m and m.group(1).lower() in MONTHS else None
+
+
+def _qi(q: str) -> int:
+    m = re.match(r"FY(\\d{2})-Q([1-4])$", q or "")
+    return int(m.group(1)) * 4 + int(m.group(2)) - 1 if m else -1
+
+
+def _frame(db, sql: str, cols: list[str]) -> pd.DataFrame:
+    return pd.DataFrame(db._q(sql), columns=cols)
+
+
+def stamp(db) -> tuple:
+    """Changes whenever a Data screen table is loaded or an override is saved."""
+    t = db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0]
+    try:
+        o = db._q("SELECT COUNT(*), COALESCE(MAX(at), ''), COALESCE(SUM(price_oc), 0) FROM md_bi_override")[0]
+    except Exception:  # noqa: BLE001  (no override table yet)
+        o = (0, "", 0)
+    return tuple(t) + tuple(o)
+
+
+def usable_cycles(db) -> list[str]:
+    """Loaded cycles the calculation can run: forecast volume and exchange rates loaded, and a readable name."""
+    vol = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_volume")}
+    fx = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}
+    keys = db._q("SELECT COUNT(*) FROM md_five_key")[0][0]
+    return sorted((c for c in vol & fx if _month(c)), key=_month) if keys else []
+
+
+def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | None:
+    """All calculation inputs from the Data screen, or None when no cycle there can be calculated yet."""
+    cycles = usable_cycles(db)
+    if not cycles:
+        return None
+
+    # ----- keys -----
+    fk = _frame(db, "SELECT key, gli_code, site_code, uom, incoterm_code, oc, description, country, site, supplier "
+                    "FROM md_five_key", ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description",
+                                         "country", "site", "supplier"])
+    gli = _frame(db, "SELECT gli_code, description, market, category FROM md_gli", ["gli_code", "gli_desc", "market", "category"])
+    site = _frame(db, "SELECT site_code, name, country, currency FROM md_site", ["site_code", "site_name", "site_country", "site_currency"])
+    k = fk.merge(gli.drop_duplicates("gli_code"), on="gli_code", how="left").merge(site.drop_duplicates("site_code"), on="site_code", how="left")
+    k = k.fillna("")
+    country = k["site_country"].where(k["site_country"] != "", k["country"])
+    lc = [sc or currency_of(c) or oc for sc, c, oc in zip(k["site_currency"], country, k["oc"])]
+    desc = k["gli_desc"].where(k["gli_desc"] != "", k["description"])
+    keys = pd.DataFrame({
+        "key": k["key"], "material_code": k["gli_code"], "material": (k["gli_code"] + " " + desc).str.strip(),
+        "category": k["category"].where(k["category"] != "", "Unassigned"),
+        "site": (k["site_code"] + " " + k["site_name"].where(k["site_name"] != "", k["site"])).str.strip(),
+        "country": country.where(country != "", "Unassigned"), "country_code": "", "uom": k["uom"],
+        "payment_term": k["incoterm_code"], "oc": k["oc"], "lc": lc,
+        "supplier": k["supplier"].where(k["supplier"] != "", "Unassigned"), "supplier_code": k["supplier"],
+        "market": k["market"], "pam_key": k["gli_code"] + "-" + k["site_code"] + "-" + k["uom"], "creation_date": "",
+        "purchase_commodity": "", "muc": "", "gli_excluded": False,
+    }).drop_duplicates("key")
+    known = set(keys["key"])
+
+    # ----- transactions -----
+    act = _frame(db, "SELECT cycle, key, quarter, volume, oc_spend, eur_spend FROM md_actuals",
+                 ["cycle", "key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"])
+    act = act[act["key"].isin(known)]
+    act_q = {c: sorted(set(g["quarter"]), key=_qi) for c, g in act.groupby("cycle")}
+    act["_c"] = act["cycle"].map(lambda c: _month(c) or (0, 0))
+    actuals = (act.sort_values("_c").drop_duplicates(["key", "quarter"], keep="last")
+               .drop(columns=["cycle", "_c"]).reset_index(drop=True))
+    vol = _frame(db, "SELECT cycle, key, quarter, volume FROM md_volume", ["cycle", "key", "quarter", "forecast_volume"])
+    vol = vol[vol["key"].isin(known) & vol["cycle"].isin(cycles)]
+    cpe = _frame(db, "SELECT cycle, key, quarter, cpe_price_oc FROM md_cpe", ["cycle", "key", "quarter", "cpe_price_oc"])
+    cpe = cpe[cpe["key"].isin(known) & cpe["cycle"].isin(cycles)]
+    try:
+        ovr = _frame(db, "SELECT cycle, key, quarter, price_oc FROM md_bi_override", ["cycle", "key", "quarter", "override_price_oc"])
+    except Exception:  # noqa: BLE001
+        ovr = pd.DataFrame(columns=["cycle", "key", "quarter", "override_price_oc"])
+    ovr = ovr[ovr["key"].isin(known) & ovr["cycle"].isin(cycles)]
+
+    fxl = _frame(db, "SELECT cycle, currency, rate_type, quarter, rate FROM md_fx_currency", ["cycle", "currency", "rate_type", "quarter", "rate"])
+    fxl = fxl[fxl["cycle"].isin(cycles) & fxl["rate_type"].isin(RATE_COLS)]
+    fx = (fxl.pivot_table(index=["cycle", "currency", "quarter"], columns="rate_type", values="rate", aggfunc="last")
+          .rename(columns=RATE_COLS).reset_index())
+    for c in RATE_COLS.values():
+        if c not in fx:
+            fx[c] = 0.0
+    fx = fx[["cycle", "currency", "quarter", *RATE_COLS.values()]].fillna(0.0)
+
+    # ----- cycles: the quarters list the calculation uses starts at the earliest quarter seen -----
+    quarters = sorted(set(actuals["quarter"]) | set(vol["quarter"]), key=_qi)
+    pos = {q: i for i, q in enumerate(quarters)}
+
+    def n_act(c: str) -> int:
+        qs = act_q.get(c, [])
+        return pos[qs[-1]] + 1 if qs and qs[-1] in pos else 0
+
+    y, m = _month(cycles[0])
+    opening_month = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+    rows = [{"cycle": OPENING, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
+             "consider_gli_code_churn": True, "snapshot_only": True, "apply_price_validation": True, "model_logic": True,
+             "segregation_cycle": ""}]
+    for c in cycles:
+        y, m = _month(c)
+        rows.append({"cycle": c, "cycle_month": f"{y}-{m:02d}", "actualised_quarters": n_act(c), "heavy": True,
+                     "consider_gli_code_churn": True, "snapshot_only": False, "apply_price_validation": True,
+                     "model_logic": True, "segregation_cycle": ""})
+    cyc = pd.DataFrame(rows)
+    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=OPENING), fx], ignore_index=True)
+
+    # ----- the opening snapshot -----
+    first = cycles[0]
+    n0 = n_act(first)
+    a0 = actuals[actuals["quarter"].isin(quarters[:n0])].copy()
+    a0["price_oc"] = (a0["actual_spend_oc"] / a0["actual_volume"]).where(a0["actual_volume"] != 0, 0.0)
+    a0 = a0[a0["price_oc"] != 0]
+    snap_act = a0.assign(volume=a0["actual_volume"], source="Actualized Price", gli_type="Existing")[
+        ["key", "quarter", "price_oc", "volume", "source", "gli_type"]]
+    last = a0.sort_values("quarter", key=lambda s: s.map(_qi)).drop_duplicates("key", keep="last").set_index("key")["price_oc"]
+    v1 = vol[(vol["cycle"] == first) & vol["quarter"].isin(quarters[n0:])][["key", "quarter", "forecast_volume"]]
+    c1 = cpe[cpe["cycle"] == first].set_index(["key", "quarter"])["cpe_price_oc"]
+    fc = v1.copy()
+    idx = pd.MultiIndex.from_frame(fc[["key", "quarter"]])
+    cp = pd.Series(c1.reindex(idx).to_numpy(), index=fc.index).fillna(0.0)
+    fc["price_oc"] = cp.where(cp != 0, fc["key"].map(last).fillna(0.0))
+    fc = fc.assign(volume=fc["forecast_volume"], source="Previous Cycle Price", gli_type="Existing")
+    snap = pd.concat([snap_act, fc[fc["price_oc"] != 0][["key", "quarter", "price_oc", "volume", "source", "gli_type"]]],
+                     ignore_index=True)
+
+    currencies = sorted(set(fx["currency"]) | set(keys["oc"]) | set(keys["lc"]))
+    out = {
+        "cycles": cyc,
+        "currencies": pd.DataFrame({"currency": currencies, "eu_segment": ["EU" if c in EU else "Non EU" for c in currencies]}),
+        "fx": fx, "keys": keys, "actuals": actuals, "forecast_volume": vol, "cpe_prices": cpe, "overrides": ovr,
+        "snapshot_first_cycle": snap,
+    }
+    for n in SETTINGS:
+        df = settings[n]
+        if "cycle" in df.columns:
+            df = df[df["cycle"].isin(cycles)]
+        if "key" in df.columns:
+            df = df[df["key"].isin(known)]
+        out[n] = df.reset_index(drop=True)
+    return out
+`,a=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
 
 Tables:
 
@@ -2125,7 +2308,7 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
-`,a=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
+`,o=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
 server. The FastAPI routes in app/main.py call the same Workspace methods."""
 
 from __future__ import annotations
@@ -2153,6 +2336,9 @@ def call(op: str, args_json: str) -> str:
             out = w.dataset().meta()
         elif op == "lines":
             out = w.dataset().lines(a["mode"], a["current"], a.get("base"))
+        elif op == "agg":
+            kw = {k: a.get(k) for k in ("quarters", "filters", "by", "metric", "top", "cap")}
+            out = w.dataset().agg(a.get("mode", "coc"), a["current"], a.get("base") if a.get("mode", "coc") == "coc" else None, **kw)
         elif op == "workspace":
             out = w.info()
         elif op == "tables":
@@ -2191,7 +2377,7 @@ def call(op: str, args_json: str) -> str:
         return json.dumps({"ok": False, "status": 403, "error": str(e)})
     except service.DataError as e:
         return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,o=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
+`,s=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
 
 A dataset is either
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
@@ -2351,10 +2537,22 @@ def parse_rows(raw: bytes) -> pd.DataFrame:
     return df
 
 
+def _plain(df: pd.DataFrame) -> pd.DataFrame:
+    """Category columns back to plain text, for the calculations that compare and merge them."""
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
+    return df.astype({c: object for c in cat}) if cat else df
+
+
 def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
-    df = rows.copy()
+    df = rows.copy(deep=False)
     for c in ATTRS:
-        df[c] = df[c].fillna("Unassigned").astype(str) if c in df.columns else "Unassigned"
+        if c not in df.columns:
+            df[c] = "Unassigned"
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):      # kept compact (see engine/pipeline._compact)
+            col = df[c].cat.rename_categories(lambda v: v if v not in ("", "nan") else "Unassigned") if df[c].cat.categories.isin(["", "nan"]).any() and "Unassigned" not in df[c].cat.categories else df[c]
+            df[c] = col.cat.add_categories("Unassigned").fillna("Unassigned") if col.isna().any() and "Unassigned" not in col.cat.categories else col.fillna("Unassigned") if col.isna().any() else col
+        else:
+            df[c] = df[c].fillna("Unassigned").astype(str)
     for c in TRACE_STR:
         df[c] = df[c].fillna("").astype(str) if c in df.columns else ""
     for c in TRACE_NUM:
@@ -2400,16 +2598,105 @@ class Dataset:
                            for c in self.cycles},
         }
 
-    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
+    def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
+        """The comparison's lines (key x quarter) as a table, kept until the data changes."""
         k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
         if k not in _cache:
-            if len(_cache) > 64:
+            if len(_cache) > 16:
                 _cache.clear()
-            _cache[k] = _run(self, mode, current, base).to_dict(orient="records")
+            _cache[k] = _run(self, mode, current, base)
         return _cache[k]
 
+    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
+        return self.frame(mode, current, base).replace({np.nan: None}).to_dict(orient="records")
 
-_cache: dict[tuple, list[dict]] = {}
+    def agg(self, mode: str, current: str, base: str | None, **kw) -> dict:
+        return aggregate(self.frame(mode, current, base), **kw)
+
+
+_cache: dict[tuple, pd.DataFrame] = {}
+
+# ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
+SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",
+        "base_volume", "cur_volume", *nmci_breakdown.COLS]
+EX_KINDS = ["limits", "missing", "jump", "unexplained"]
+GROUP_BY = {*ATTRS, "key", "quarter"}
+JUMP = 0.15
+
+
+def _exceptions(L: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """What needs attention on each line (as the Home page shows it): the kind, its amount and the price move."""
+    bp, cp = L["base_price"].astype(float), L["cur_price"].astype(float)
+    move = pd.Series(np.divide(cp, bp, out=np.full(len(L), np.nan), where=bp.to_numpy() != 0) - 1, index=L.index)
+    act = L["actualised"].fillna(False).astype(bool)
+    lim = L["validation"] == 1
+    miss = ~lim & ~act & (L["price_source"] == "Missing Price") & (L["cur_volume"] > 0)
+    jump = ~lim & ~miss & ~act & move.notna() & (L["cur_spend"] > 0) & (move.abs() > JUMP)
+    unex = ~lim & ~miss & ~jump & L["cause"].notna() & (L["unexplained"].abs() >= 0.5)
+    kind = pd.Series(np.select([lim, miss, jump, unex], EX_KINDS, ""), index=L.index)
+    amt = np.select([lim, miss, jump, unex], [L["excluded_spend"], -L["base_spend"], -L["price"], -L["unexplained"]], 0.0)
+    return kind, pd.Series(np.abs(amt), index=L.index), move
+
+
+def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[str, list[str]] | None = None,
+              by: list[str] | None = None, metric: str | None = None, top: int | None = None,
+              cap: int | None = None) -> dict:
+    """Lines added up by \`by\` (attributes, key, quarter), for the chosen quarters and filters. Rows look like lines:
+    the grouped attributes are filled, the others blank; money and volumes are sums, prices EUR per unit. Each row
+    also counts what needs attention (ex_<kind>_keys, ex_<kind>_amt, ex_jump_move). \`top\` keeps the largest rows
+    by |metric| (change or a driver, as an effect on spend). With \`cap\`, a grouping by key that would give more rows
+    falls back to the other attributes (keys_omitted)."""
+    by = [b for b in (by or []) if b in GROUP_BY]
+    m = pd.Series(True, index=L.index)
+    if quarters:
+        m &= L["quarter"].isin(quarters)
+    for d, vals in (filters or {}).items():
+        if vals and d in GROUP_BY:
+            m &= L[d].isin(vals)
+    L = L[m]
+    if {"key", "quarter"} <= set(by):          # one row per line already: the lines themselves, with all their detail
+        rows = L if not cap else L.head(cap)
+        return {"rows": rows.replace({np.nan: None}).to_dict(orient="records"), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}
+    omitted = False
+    if cap and "key" in by and L.groupby([b for b in by if b != "quarter"] or ["key"], observed=True).ngroups > cap:
+        by, omitted = [b for b in by if b != "key"], True
+    sums = [c for c in SUMS if c in L.columns]
+    kind, amt, move = _exceptions(L)
+    W = L[list(dict.fromkeys([*by, "key", *sums]))].copy()
+    W["n"] = 1
+    W["flagged"] = L["cause"].notna().astype(int)
+    W["actual_spend"] = L["cur_spend"].where(L["actualised"].fillna(False).astype(bool), 0.0)
+    for k in EX_KINDS:
+        W[f"ex_{k}_amt"] = amt.where(kind == k, 0.0)
+    W["_kind"], W["_move"] = kind, move.where(kind == "jump")
+    keys = by or ["_all"]
+    if not by:
+        W["_all"] = ""
+    g = W.groupby(keys, sort=False, observed=True)
+    out = g[[*sums, "n", "flagged", "actual_spend", *[f"ex_{k}_amt" for k in EX_KINDS]]].sum()
+    for k in EX_KINDS:
+        hit = W[W["_kind"] == k]
+        out[f"ex_{k}_keys"] = (hit.groupby(keys, sort=False, observed=True)["key"].nunique().reindex(out.index).fillna(0).astype(int)
+                               if len(hit) else 0)
+    jm = W.dropna(subset=["_move"])
+    out["ex_jump_move"] = jm.loc[jm.groupby(keys, sort=False, observed=True)["_move"].apply(lambda s: s.abs().idxmax())].set_index(keys)["_move"] if len(jm) else np.nan
+    out = out.reset_index()
+    total = len(out)
+    if metric and top:
+        eff = out["cur_spend"] - out["base_spend"] if metric == "change" else -out[metric]
+        out = out.loc[eff.abs().sort_values(ascending=False).index[:top]]
+    out["base_price"] = np.divide(out["base_spend"], out["base_volume"], out=np.zeros(len(out)), where=out["base_volume"].to_numpy() != 0)
+    out["cur_price"] = np.divide(out["cur_spend"], out["cur_volume"], out=np.zeros(len(out)), where=out["cur_volume"].to_numpy() != 0)
+    for d in ATTRS:
+        if d not in by:
+            out[d] = ""
+    if "key" not in by:
+        out["key"] = out[by].astype(str).agg(" · ".join, axis=1) if by else "Total"
+    if "quarter" not in by:
+        out["quarter"] = ""
+    out = out.drop(columns=["_all"], errors="ignore")
+    out["ex_jump_move"] = out["ex_jump_move"].astype(float)
+    return {"rows": out.replace({np.nan: None}).to_dict(orient="records"), "total": total, "keys_omitted": omitted, "by": by}
 
 
 def _causes(out: pd.DataFrame) -> list[str | None]:
@@ -2437,7 +2724,7 @@ def _breakdown(ds: Dataset, mode: str, cur: pd.DataFrame, base: str | None, line
     if not need <= set(cur.columns):
         return lines[["key", "quarter"]].assign(**{c: 0.0 for c in nmci_breakdown.COLS}, nmci_others=lines["nmci"])
     if mode == "coc":
-        return nmci_breakdown.coc(lines, cur, ds.rows[ds.rows.cycle == base])
+        return nmci_breakdown.coc(lines, cur, _plain(ds.rows[ds.rows.cycle == base]))
     return (nmci_breakdown.yoy if mode == "yoy" else nmci_breakdown.qoq)(lines, cur)
 
 
@@ -2447,13 +2734,13 @@ def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame
     cycles = ds.cycles
     if current not in cycles:
         raise DataError(f"Unknown cycle '{current}'.")
-    cur = ds.rows[ds.rows.cycle == current]
+    cur = _plain(ds.rows[ds.rows.cycle == current])
     if mode == "coc":
         if not base or base not in cycles:
             raise DataError("Cycle on cycle needs a base cycle.")
         if base == current:
             raise DataError("Base cycle must differ from the current cycle.")
-        out = impacts.coc(cur, ds.rows[ds.rows.cycle == base])
+        out = impacts.coc(cur, _plain(ds.rows[ds.rows.cycle == base]))
     elif mode == "yoy":
         out = impacts.yoy(cur)
     else:
@@ -2506,7 +2793,7 @@ def template_zip() -> bytes:
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
-`,s=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
+`,c=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
 planner edits, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
@@ -2577,6 +2864,8 @@ COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
 REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]
+# what a cycle needs on the Data screen (the first two to be calculated at all)
+MASTER_READY = [("forecast_volume", "Forecast volume"), ("fx", "Exchange rates"), ("cpe_prices", "CPE prices")]
 # Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold
 # these tables; they are ignored.
 RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",
@@ -2705,11 +2994,16 @@ def _action(fn):
 
 class Workspace:
     def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,
-                 seed_state: dict | None = None):
-        """An empty store is seeded from \`seed_files\` (table name -> CSV bytes), or from the made-up demo data."""
+                 seed_state: dict | None = None, master=None):
+        """An empty store is seeded from \`seed_files\` (table name -> CSV bytes), or from the made-up demo data.
+        \`master\` (a callable returning the Data screen's MasterDB) makes the calculation run on the Data screen's tables
+        once a cycle there has forecast volume and rates (app/from_master.py); until then it runs on these tables."""
         self.store = store
         self.pending: dict[str, dict] = {}
         self._ds: service.Dataset | None = None
+        self._master = master
+        self._mstamp: tuple | None = None
+        self._mtables: dict[str, pd.DataFrame] | None = None
         self._lock = threading.RLock()
         with store.atomic():
             self._seed(seed_files, source, seed_state)
@@ -2750,7 +3044,7 @@ class Workspace:
     # ----- helpers -----
     @property
     def cycle_state(self) -> dict:
-        cs = self.store.read_doc("cycle_state", {})
+        cs = self.store.read_doc(self._doc("cycle_state"), {})
         for c in cs.values():                         # stages saved before the workflow was simplified
             c["state"] = OLD_STATES.get(c["state"], c["state"])
             for h in c.get("history", []):
@@ -2768,7 +3062,7 @@ class Workspace:
         cs.setdefault(cycle, {"state": to, "history": []})
         cs[cycle]["state"] = to
         cs[cycle]["history"].append({"time": now(), "user": user, "to": to, **({"note": note} if note else {})})
-        self.store.write_doc("cycle_state", cs)
+        self.store.write_doc(self._doc("cycle_state"), cs)
 
     def _audit(self, user: str, role: str, action: str, **kw) -> None:
         self.store.append("audit", {"time": now(), "user": user, "role": role, "action": action, **kw})
@@ -2777,7 +3071,7 @@ class Workspace:
         df = df.reset_index(drop=True)
         self.tables[name] = df
         self.store.write_table(name, df)
-        self._ds = None
+        self._ds, self._mstamp = None, None
 
     def _check_role(self, role: str, owners: set[str]) -> None:
         if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything
@@ -2802,21 +3096,62 @@ class Workspace:
                              f"It must be {need}.")
 
     # ----- model run -----
-    def dataset(self) -> service.Dataset:
-        if self._ds is None:
-            self._ds = self._run()
-        return self._ds
+    def model_tables(self) -> dict[str, pd.DataFrame]:
+        """What the calculation reads: the Data screen's tables when a cycle there can be calculated, else this
+        workspace's own tables (the demo). Rebuilt whenever the Data screen or an override changes."""
+        if self._master is None:
+            return self.tables
+        from app import from_master
+        try:
+            db = self._master()
+            st = from_master.stamp(db)
+        except Exception:  # noqa: BLE001  (no Data screen database)
+            return self.tables
+        with self._lock:
+            if st != self._mstamp:
+                self._mtables = from_master.build(db, {n: self.tables[n] for n in from_master.SETTINGS})
+                self._mstamp, self._ds = st, None
+                if self._mtables is not None:
+                    self._add_states([c for c in self._mtables["cycles"]["cycle"]])
+        return self._mtables if self._mtables is not None else self.tables
 
-    def _run(self, extra: str | None = None) -> service.Dataset:
+    @property
+    def on_master(self) -> bool:
+        return self.model_tables() is not self.tables
+
+    def _doc(self, name: str) -> str:
+        """Cycle states and frozen numbers are kept apart for the Data screen's cycles and the demo's (names can match)."""
+        return f"{name}_md" if self.on_master else name
+
+    def _add_states(self, cycles: list[str]) -> None:
+        """Cycles first seen on the Data screen: the latest is open, earlier ones locked."""
+        cs = self.store.read_doc("cycle_state_md", {})
+        new = [c for c in cycles if c not in cs]
+        if not new:
+            return
+        for c in new:
+            st = "open" if c == cycles[-1] else "locked"
+            cs[c] = {"state": st, "history": [{"time": now(), "user": "system", "to": st, "note": "from the Data screen"}]}
+        self.store.write_doc("cycle_state_md", cs)
+
+    def dataset(self) -> service.Dataset:
+        with self._lock:             # one calculation at a time (a large one takes a while and a lot of memory)
+            t = self.model_tables()  # may reset the cached result
+            if self._ds is None:
+                self._ds = self._run(tables=t)
+            return self._ds
+
+    def _run(self, extra: str | None = None, tables: dict | None = None) -> service.Dataset:
         cs = self.cycle_state
-        run = [c for c in self.tables["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+        src = tables if tables is not None else self.model_tables()
+        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
                or c == extra]
-        t = {n: df for n, df in self.tables.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
+        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
         t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
         files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
         rows = service.run_model(service.read_model_inputs(files))
         # closed cycles show their frozen numbers, not a recalculation
-        frozen = self.store.read_doc("frozen", {})
+        frozen = self.store.read_doc(self._doc("frozen"), {})
         keep = [rows[~rows["cycle"].isin(frozen)]]
         for c, csv in frozen.items():
             if c in set(rows["cycle"]):
@@ -2824,13 +3159,17 @@ class Workspace:
                 keep.append(f)
         rows = pd.concat(keep, ignore_index=True)
         m = self.store.read_doc("meta", {})
+        if src is not self.tables:
+            return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)
         return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),
                                model_run=True)
 
     # ----- reads -----
     def info(self) -> dict:
+        t = self.model_tables()
         cs = self.cycle_state
-        cyc = self.tables["cycles"]
+        cyc = t["cycles"]
+        need = MASTER_READY if t is not self.tables else [(n, TABLES[n]["label"]) for n in REQUIRED_FOR_RUN]
         out = []
         for _, r in cyc.iterrows():
             c = r["cycle"]
@@ -2838,11 +3177,10 @@ class Workspace:
             out.append({
                 "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],
                 "settings": {k: r[k] for k in cyc.columns if k != "cycle"},
-                "readiness": [{"table": n, "label": TABLES[n]["label"],
-                               "rows": int((self.tables[n]["cycle"] == c).sum())} for n in REQUIRED_FOR_RUN],
+                "readiness": [{"table": n, "label": label, "rows": int((t[n]["cycle"] == c).sum())} for n, label in need],
                 "actions": [{"id": a, "label": v[3], "roles": sorted(v[2] | {"admin"})}
                             for a, v in ACTIONS.items() if v[0] == s["state"]],
-                "frozen": c in self.store.read_doc("frozen", {}),
+                "frozen": c in self.store.read_doc(self._doc("frozen"), {}),
                 "snapshot_only": str(r.get("snapshot_only", "")).lower() == "true",
             })
         return {"cycles": out, "states": [{"id": s, "label": STATE_LABEL[s]} for s in STATES], "roles": ROLES,
@@ -3046,7 +3384,7 @@ class Workspace:
     # ----- price validation (Anaplan 04.02): outliers, read-only -----
     def _ready(self, cycle: str) -> bool:
         """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""
-        cyc = self.tables["cycles"]
+        cyc = self.model_tables()["cycles"]
         so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")
         if so.any():
             return True
@@ -3055,14 +3393,16 @@ class Workspace:
     def _missing(self, cycle: str) -> list[str]:
         """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price
         index) is not needed."""
-        return [n for n in REQUIRED_FOR_RUN if len(self.tables[n]) and not (self.tables[n]["cycle"] == cycle).any()]
+        t = self.model_tables()
+        need = [n for n, _ in MASTER_READY[:2]] if t is not self.tables else REQUIRED_FOR_RUN
+        return [n for n in need if len(t[n]) and not (t[n]["cycle"] == cycle).any()]
 
     def flags(self, cycle: str) -> dict:
         ds = self.dataset()
         r = ds.rows[ds.rows["cycle"] == cycle]
         f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]
         lim = self.tables["validation_limits"]
-        settings = self.tables["cycles"].set_index("cycle")
+        settings = self.model_tables()["cycles"].set_index("cycle")
         on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
         out = []
         for _, x in f.sort_values(["category", "key", "quarter"]).iterrows():
@@ -3098,9 +3438,9 @@ class Workspace:
             raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
         if action == "close":
             ds = self.dataset()
-            frozen = self.store.read_doc("frozen", {})
+            frozen = self.store.read_doc(self._doc("frozen"), {})
             frozen[cycle] = ds.rows[ds.rows["cycle"] == cycle].to_csv(index=False)
-            self.store.write_doc("frozen", frozen)
+            self.store.write_doc(self._doc("frozen"), frozen)
         self._set_state(cycle, to, user, note)
         self._ds = None
         self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",
@@ -3141,7 +3481,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
         "sample_removed": [key(k) for k in removed[:20]],
     }
-`,c=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
+`,l=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
 
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
@@ -3218,7 +3558,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,l=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
+`,u=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
 
 Replicates the four steps documented in docs/anaplan_logic.md:
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
@@ -3362,7 +3702,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
 
     return pd.concat(out, ignore_index=True)[OUT]
-`,u=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
+`,d=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
 
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
@@ -3407,7 +3747,7 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
 
-`,d=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
+`,f=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
 quarterly, so a quarter's volume counts from its first month.
@@ -3541,7 +3881,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
     return per_key, per_kq
-`,f=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
+`,p=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
 
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
@@ -3676,12 +4016,20 @@ def _finish(df, pp, pv, ps, price, volume, direct, embedded) -> pd.DataFrame:
     return df[OUT_COLS].sort_values(["key", "quarter"], key=lambda s: s.map(quarter_index) if s.name == "quarter" else s).reset_index(drop=True)
 
 
+def plain(df: pd.DataFrame) -> pd.DataFrame:
+    """Category columns (how the pipeline stores repeated text) back to plain text for the calculations."""
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
+    return df.astype({c: object for c in cat}) if cat else df
+
+
 def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool = False) -> pd.DataFrame:
     """07.02 COC impact: current cycle vs previous cycle, same key and quarter.
 
     pre_validation=True gives the 'a' line items used by price validation (Forecast Pricea, NMCIa):
     no Price Validation, and the impact formulas without the code churn branch (the base price still
     uses the weighted-average price for churn keys, as Previous Cycle Price does)."""
+    current = plain(current)
+    previous = plain(previous)
     if pre_validation:
         current = current.assign(price_validation=0)
     cur = current_values(current)
@@ -3719,6 +4067,7 @@ def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool =
 
 def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:
     """07.01 YOY impact: each quarter vs the same quarter one year earlier, same cycle."""
+    cycle_rows = plain(cycle_rows)
     cur = current_values(cycle_rows)
     py = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend", "wap_price"]].copy()
     py["qi"] += 4
@@ -3748,6 +4097,7 @@ def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:
 
 def qoq(cycle_rows: pd.DataFrame) -> pd.DataFrame:
     """07.03 QOQ impact: each quarter vs PREVIOUS quarter, same cycle."""
+    cycle_rows = plain(cycle_rows)
     cur = current_values(cycle_rows)
     pq = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend"]].copy()
     pq["qi"] += 1
@@ -3789,7 +4139,7 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,p=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,m=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
@@ -3839,7 +4189,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from engine.impacts import quarter_index
+from engine.impacts import plain, quarter_index
 
 PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",
          "others"]
@@ -3936,6 +4286,8 @@ def _finish(G, L, gate, parts: dict[str, np.ndarray], lines: pd.DataFrame) -> pd
 
 def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.coc output. current / previous: the two cycles' pipeline rows."""
+    current = plain(current)
+    previous = plain(previous)
     G, L, gate = _setup(lines, current)
     bq = _base_quarter(current)
     if bq is None:
@@ -3991,6 +4343,7 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
 
 def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.yoy output. rows: the cycle's pipeline rows."""
+    rows = plain(rows)
     G, L, gate = _setup(lines, rows)
     P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]
     idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")
@@ -4025,6 +4378,7 @@ def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
 
 def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.qoq output. rows: the cycle's pipeline rows."""
+    rows = plain(rows)
     G, L, gate = _setup(lines, rows)
     bq = _base_quarter(rows)
     t = G.t
@@ -4040,7 +4394,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p["conversion"] = -pq * ix["idx_cc"] * vq
     p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
-`,m=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,h=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
@@ -4219,6 +4573,10 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     snaps[first["cycle"]] = s0
     prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
     out = []
+    # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory
+    cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),
+            "cycle": pd.Index(cycles["cycle"].astype(str).unique()),
+            **{c: pd.Index(keys[c].fillna("").astype(str).unique()) for c in ATTRS + ["market"] if c in keys}}
 
     for i, cyc in cycles.iterrows():
         name = cyc["cycle"]
@@ -4336,7 +4694,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out
         rows["price_validation"] = (coc_out | nmci_out).astype(int)
 
-        out.append(rows)
+        out.append(_compact(rows, cats))   # stored compactly; the next cycle works on the plain rows
         prev_rows = rows
         # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------
         snaps[name] = pd.DataFrame({
@@ -4345,7 +4703,23 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})
 
     res = pd.concat(out, ignore_index=True)
-    return res.drop(columns=[c for c in res.columns if c.startswith("_")])
+    res = res.drop(columns=[c for c in res.columns if c.startswith("_")])
+    for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too
+        if not isinstance(res[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(res[c]):
+            res[c] = res[c].astype("category")
+    return res
+
+
+def _compact(df: pd.DataFrame, cats: dict[str, pd.Index]) -> pd.DataFrame:
+    """Text columns with a fixed set of values as categories (the same categories in every cycle, so they stay
+    categories when the cycles are put together)."""
+    df = df.copy(deep=False)
+    for c, values in cats.items():
+        if c in df.columns and not isinstance(df[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(df[c]):
+            v = df[c].fillna("").astype(str)
+            extra = pd.Index(v.unique()).difference(values)
+            df[c] = pd.Categorical(v, categories=values.append(extra) if len(extra) else values)
+    return df
 
 
 def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -> pd.DataFrame:
@@ -4392,7 +4766,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
         **{c: g[c] for c in IDX_PARTS},
     })
-`,h=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,g=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -4466,7 +4840,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,g=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,_=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -4985,7 +5359,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,_=`cycle,key,quarter,index,feedstock,conversion,forex\r
+`,v=`cycle,key,quarter,index,feedstock,conversion,forex\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
@@ -7262,7 +7636,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
-`,v=`cycle,key,quarter,cpe_price_oc\r
+`,y=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -7381,21 +7755,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,y=`currency,eu_segment\r
+`,b=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,b=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,x=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,x=`category,min_dev,max_dev\r
+`,S=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,S=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,C=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -8548,7 +8922,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,C=`cycle,key,quarter,forecast_volume\r
+`,w=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -10733,7 +11107,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,w=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,T=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -11022,12 +11396,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,T=`category,percentage\r
+`,E=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,E=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,D=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -11106,12 +11480,12 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,D=`cycle,key,quarter,override_price_oc\r
+`,O=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,O=`key,quarter,price_oc,volume,source,gli_type\r
+`,k=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -12048,7 +12422,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,k=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,A=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -12079,10 +12453,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let A=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,j=A,M=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/master.py":i,"../../../backend/app/rpc.py":a,"../../../backend/app/service.py":o,"../../../backend/app/workspace.py":s,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":c,"../../../backend/engine/forecast.py":l,"../../../backend/engine/fx.py":u,"../../../backend/engine/gli.py":d,"../../../backend/engine/impacts.py":f,"../../../backend/engine/nmci_breakdown.py":p,"../../../backend/engine/pipeline.py":m,"../../../backend/engine/wap.py":h}),N=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":g,"../../../samples/beverages/cost_model_index.csv":_,"../../../samples/beverages/cpe_prices.csv":v,"../../../samples/beverages/currencies.csv":y,"../../../samples/beverages/cycles.csv":b,"../../../samples/beverages/deviation_bands.csv":x,"../../../samples/beverages/embedded_exposure.csv":S,"../../../samples/beverages/forecast_volume.csv":C,"../../../samples/beverages/fx.csv":w,"../../../samples/beverages/gli_parameters.csv":T,"../../../samples/beverages/keys.csv":E,"../../../samples/beverages/overrides.csv":D,"../../../samples/beverages/snapshot_first_cycle.csv":O,"../../../samples/beverages/validation_limits.csv":k}),P=e=>self.postMessage(e),F=null,I=async()=>{P({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let j=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,M=j,N=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/from_master.py":i,"../../../backend/app/master.py":a,"../../../backend/app/rpc.py":o,"../../../backend/app/service.py":s,"../../../backend/app/workspace.py":c,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":l,"../../../backend/engine/forecast.py":u,"../../../backend/engine/fx.py":d,"../../../backend/engine/gli.py":f,"../../../backend/engine/impacts.py":p,"../../../backend/engine/nmci_breakdown.py":m,"../../../backend/engine/pipeline.py":h,"../../../backend/engine/wap.py":g}),P=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":_,"../../../samples/beverages/cost_model_index.csv":v,"../../../samples/beverages/cpe_prices.csv":y,"../../../samples/beverages/currencies.csv":b,"../../../samples/beverages/cycles.csv":x,"../../../samples/beverages/deviation_bands.csv":S,"../../../samples/beverages/embedded_exposure.csv":C,"../../../samples/beverages/forecast_volume.csv":w,"../../../samples/beverages/fx.csv":T,"../../../samples/beverages/gli_parameters.csv":E,"../../../samples/beverages/keys.csv":D,"../../../samples/beverages/overrides.csv":O,"../../../samples/beverages/snapshot_first_cycle.csv":k,"../../../samples/beverages/validation_limits.csv":A}),F=e=>self.postMessage(e),I=null,L=async()=>{F({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${j}pyodide.mjs`)).loadPyodide({indexURL:j,stdLibURL:`${A}python_stdlib.zip`,packageBaseUrl:A});P({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),P({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(M).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(M).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(N,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${M}pyodide.mjs`)).loadPyodide({indexURL:M,stdLibURL:`${j}python_stdlib.zip`,packageBaseUrl:j});F({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),F({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(N).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(N).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(P,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),F=e.globals.get(`_call`),P({type:`ready`})},L=(()=>{try{return new URL(A).host}catch{return A}})(),R=Promise.race([I(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${L}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw P({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${L}`:t}),e});self.addEventListener(`error`,e=>P({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await R;let e=performance.now(),i=JSON.parse(F(n,JSON.stringify(r??{})));P({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){P({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),I=e.globals.get(`_call`),F({type:`ready`})},R=(()=>{try{return new URL(j).host}catch{return j}})(),z=Promise.race([L(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${R}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw F({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${R}`:t}),e});self.addEventListener(`error`,e=>F({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await z;let e=performance.now(),i=JSON.parse(I(n,JSON.stringify(r??{})));F({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){F({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

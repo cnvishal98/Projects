@@ -1,9 +1,10 @@
 import { ArrowRight, CircleCheck, TrendingDown, TrendingUp } from "lucide-react";
 import { useMemo } from "react";
 import { spendEffect, sum } from "../lib/aggregate";
-import { findExceptions, type ExKind } from "../lib/exceptions";
+import type { AggRow } from "../lib/agg";
+import type { ExKind } from "../lib/exceptions";
 import { eur, pct } from "../lib/format";
-import { DRIVERS, METRIC_LABEL, type Line, type Metric } from "../lib/types";
+import { DRIVERS, METRIC_LABEL, type Metric } from "../lib/types";
 import { cx } from "./ui";
 
 const REASON: Record<ExKind, string> = { limits: "Left out by limits", missing: "No price", jump: "Big price move", unexplained: "Unexplained" };
@@ -11,18 +12,15 @@ const SEVERITY: Record<ExKind, number> = { limits: 3, missing: 3, jump: 2, unexp
 
 export interface MaterialFlag { material: string; kinds: ExKind[]; keys: number; amount: number; move: number | null; severity: number }
 
-/** Exceptions rolled up to material: what a buyer or analyst should look at first. */
-export function materialFlags(lines: Line[]): MaterialFlag[] {
-  const g = new Map<string, { kinds: Set<ExKind>; keys: Set<string>; amount: number; move: number | null }>();
-  for (const e of findExceptions(lines)) {
-    const x = g.get(e.line.material) ?? { kinds: new Set(), keys: new Set(), amount: 0, move: null };
-    x.kinds.add(e.kind); x.keys.add(e.line.key); x.amount += Math.abs(e.amount);
-    if (e.kind === "jump" && e.move !== null && (x.move === null || Math.abs(e.move) > Math.abs(x.move))) x.move = e.move;
-    g.set(e.line.material, x);
-  }
-  return [...g.entries()].map(([material, x]) => {
-    const kinds = [...x.kinds].sort((a, b) => SEVERITY[b] - SEVERITY[a]);
-    return { material, kinds, keys: x.keys.size, amount: x.amount, move: x.move, severity: SEVERITY[kinds[0]] };
+const KINDS: ExKind[] = ["limits", "missing", "jump", "unexplained"];
+
+/** What needs attention, per material (rows added up by material on the server), most urgent first. */
+export function materialFlags(rows: AggRow[]): MaterialFlag[] {
+  return rows.flatMap((r) => {
+    const kinds = KINDS.filter((k) => r[`ex_${k}_keys`] > 0).sort((a, b) => SEVERITY[b] - SEVERITY[a]);
+    if (!kinds.length) return [];
+    return [{ material: r.material, kinds, keys: Math.max(...kinds.map((k) => r[`ex_${k}_keys`])),
+      amount: kinds.reduce((a, k) => a + r[`ex_${k}_amt`], 0), move: r.ex_jump_move, severity: SEVERITY[kinds[0]] }];
   }).sort((a, b) => b.severity - a.severity || b.amount - a.amount);
 }
 
@@ -31,18 +29,18 @@ export function materialFlags(lines: Line[]): MaterialFlag[] {
  * what needs my attention, and what is driving the change. Cost increase is shown as +.
  */
 export function Answers({ lines, baseName, curName, onMaterial, onAllMaterials, onDriver, attentionLabel = "Check them" }: {
-  lines: Line[]; baseName: string; curName: string;
+  /** totals per material */
+  lines: AggRow[]; baseName: string; curName: string;
   onMaterial?: (material: string) => void; onAllMaterials?: () => void; onDriver?: (d: Metric) => void; attentionLabel?: string;
 }) {
   const s = useMemo(() => sum(lines), [lines]);
-  const actual = useMemo(() => lines.reduce((a, l) => a + (l.actualised ? l.cur_spend : 0), 0), [lines]);
+  const actual = useMemo(() => lines.reduce((a, l) => a + l.actual_spend, 0), [lines]);
+  const count = useMemo(() => lines.reduce((a, l) => a + l.n, 0), [lines]);
   const materials = useMemo(() => new Set(lines.filter((l) => l.cur_spend !== 0).map((l) => l.material)).size, [lines]);
   const flags = useMemo(() => materialFlags(lines), [lines]);
   const urgent = flags.filter((f) => f.severity >= 3).length;
   const top = useMemo(() => {
-    const g = new Map<string, number>();
-    for (const l of lines) g.set(l.material, (g.get(l.material) ?? 0) + l.cur_spend - l.base_spend);
-    return [...g.entries()].filter(([, v]) => v >= 0.5).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    return lines.map((l) => [l.material, l.cur_spend - l.base_spend] as const).filter(([, v]) => v >= 0.5).sort((a, b) => b[1] - a[1]).slice(0, 3);
   }, [lines]);
 
   const change = s.cur_spend - s.base_spend;
@@ -64,7 +62,7 @@ export function Answers({ lines, baseName, curName, onMaterial, onAllMaterials, 
           <span>Actual <b className="tnum">{eur(actual)}</b></span>
           <span>Forecast <b className="tnum">{eur(s.cur_spend - actual)}</b></span>
         </div>
-        <div className="mt-2 text-[12px] text-muted">{materials.toLocaleString()} materials · {s.lines.toLocaleString()} key-quarters</div>
+        <div className="mt-2 text-[12px] text-muted">{materials.toLocaleString()} materials · {count.toLocaleString()} key-quarters</div>
       </Card>
 
       <Card q="How much has material cost changed?">

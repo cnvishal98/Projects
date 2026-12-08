@@ -177,6 +177,10 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     snaps[first["cycle"]] = s0
     prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
     out = []
+    # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory
+    cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),
+            "cycle": pd.Index(cycles["cycle"].astype(str).unique()),
+            **{c: pd.Index(keys[c].fillna("").astype(str).unique()) for c in ATTRS + ["market"] if c in keys}}
 
     for i, cyc in cycles.iterrows():
         name = cyc["cycle"]
@@ -294,7 +298,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out
         rows["price_validation"] = (coc_out | nmci_out).astype(int)
 
-        out.append(rows)
+        out.append(_compact(rows, cats))   # stored compactly; the next cycle works on the plain rows
         prev_rows = rows
         # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------
         snaps[name] = pd.DataFrame({
@@ -303,7 +307,23 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})
 
     res = pd.concat(out, ignore_index=True)
-    return res.drop(columns=[c for c in res.columns if c.startswith("_")])
+    res = res.drop(columns=[c for c in res.columns if c.startswith("_")])
+    for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too
+        if not isinstance(res[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(res[c]):
+            res[c] = res[c].astype("category")
+    return res
+
+
+def _compact(df: pd.DataFrame, cats: dict[str, pd.Index]) -> pd.DataFrame:
+    """Text columns with a fixed set of values as categories (the same categories in every cycle, so they stay
+    categories when the cycles are put together)."""
+    df = df.copy(deep=False)
+    for c, values in cats.items():
+        if c in df.columns and not isinstance(df[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(df[c]):
+            v = df[c].fillna("").astype(str)
+            extra = pd.Index(v.unique()).difference(values)
+            df[c] = pd.Categorical(v, categories=values.append(extra) if len(extra) else values)
+    return df
 
 
 def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -> pd.DataFrame:

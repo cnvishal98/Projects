@@ -9,7 +9,9 @@ import { focusInput, type InputFocus } from "../lib/intent";
 import { useCycle, usePlan } from "../lib/planCtx";
 import { STEPS, type StepId } from "../lib/steps";
 import { DRIVERS, METRIC_HELP, METRIC_LABEL } from "../lib/types";
-import { useCycleLines } from "../lib/useCycleLines";
+import type { AggRow } from "../lib/agg";
+import { source } from "../lib/data";
+import { useCycleCompare } from "../lib/useCycleCompare";
 
 const ICON: Record<StepId, LucideIcon> = { master: Database, input: PencilLine, reports: BarChart3, close: Lock };
 
@@ -19,7 +21,7 @@ interface Todo { tone: "fix" | "look" | "next" | "done"; title: ReactNode; detai
 export default function HomePage() {
   const { rev, go } = usePlan();
   const c = useCycle();
-  const { data, error } = useCycleLines(c?.cycle ?? "", rev);
+  const { data, error: metaError } = useCycleCompare(c?.cycle ?? "", rev);
   const [overrides, setOverrides] = useState<number | null>(null);
   // the lines Buyer input flags for this cycle (when its 5 Key data is loaded): the same counts the buyer sees there
   const [flags, setFlags] = useState<Record<string, { lines: number; spend_4q: number }> | null>(null);
@@ -37,15 +39,26 @@ export default function HomePage() {
         setFlags(v ? Object.fromEntries(v.kpis.map((k) => [k.name, k])) : null)).catch(() => setFlags(null));
   }, [c?.cycle, rev]);  // eslint-disable-line react-hooks/exhaustive-deps
 
-  const years = useMemo(() => (data ? [...new Set(data.lines.map((l) => l.quarter.split("-")[0]))].sort() : []), [data]);
+  const years = useMemo(() => (data ? [...new Set(data.meta.quarters.map((q) => q.split("-")[0]))].sort() : []), [data]);
   // default: the first year that is not fully actualised, i.e. what this cycle is forecasting
   const forecastYear = useMemo(() => {
     if (!data) return "";
     const act = new Set(data.meta.actualised[c?.cycle ?? ""] ?? []);
-    return years.find((y) => data.lines.some((l) => l.quarter.startsWith(y) && !act.has(l.quarter))) ?? years.at(-1) ?? "";
+    return years.find((y) => data.meta.quarters.some((q) => q.startsWith(y) && !act.has(q))) ?? years.at(-1) ?? "";
   }, [data, years, c?.cycle]);
   const year = yearPick && years.includes(yearPick) ? yearPick : forecastYear;
-  const lines = useMemo(() => (data ? data.lines.filter((l) => l.quarter.startsWith(year)) : []), [data, year]);
+  // the chosen year's totals per material, added up on the server
+  const [lines, setLines] = useState<AggRow[] | null>(null);
+  const [aggError, setAggError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!data || !year || !c) return;
+    let live = true;
+    setLines(null); setAggError(null);
+    source.agg({ mode: data.mode, current: c.cycle, base: data.base, quarters: data.meta.quarters.filter((q) => q.startsWith(year)), by: ["material"] })
+      .then((r) => live && setLines(r.rows)).catch((e: Error) => live && setAggError(e.message));
+    return () => { live = false; };
+  }, [data, year, c?.cycle]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const error = metaError ?? aggError;
   if (!c) return null;
 
   const missingSets = c.readiness.filter((r) => r.rows === 0);
@@ -126,7 +139,7 @@ export default function HomePage() {
       </section>
 
       {/* the four answers */}
-      {data ? (
+      {data && lines ? (
         <Answers lines={lines} baseName={`${data.base ?? "previous quarters"} · ${year}`} curName={`${c.cycle} · ${year}`}
           onMaterial={(m) => toInput({ q: m.split(" ")[0] })} onAllMaterials={() => toInput()} onDriver={() => go("reports")} attentionLabel="Open Buyer input" />
       ) : !error && <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <div key={i} className="card skeleton h-[220px]" />)}</div>}

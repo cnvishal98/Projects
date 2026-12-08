@@ -133,12 +133,20 @@ def _finish(df, pp, pv, ps, price, volume, direct, embedded) -> pd.DataFrame:
     return df[OUT_COLS].sort_values(["key", "quarter"], key=lambda s: s.map(quarter_index) if s.name == "quarter" else s).reset_index(drop=True)
 
 
+def plain(df: pd.DataFrame) -> pd.DataFrame:
+    """Category columns (how the pipeline stores repeated text) back to plain text for the calculations."""
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
+    return df.astype({c: object for c in cat}) if cat else df
+
+
 def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool = False) -> pd.DataFrame:
     """07.02 COC impact: current cycle vs previous cycle, same key and quarter.
 
     pre_validation=True gives the 'a' line items used by price validation (Forecast Pricea, NMCIa):
     no Price Validation, and the impact formulas without the code churn branch (the base price still
     uses the weighted-average price for churn keys, as Previous Cycle Price does)."""
+    current = plain(current)
+    previous = plain(previous)
     if pre_validation:
         current = current.assign(price_validation=0)
     cur = current_values(current)
@@ -176,6 +184,7 @@ def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool =
 
 def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:
     """07.01 YOY impact: each quarter vs the same quarter one year earlier, same cycle."""
+    cycle_rows = plain(cycle_rows)
     cur = current_values(cycle_rows)
     py = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend", "wap_price"]].copy()
     py["qi"] += 4
@@ -205,6 +214,7 @@ def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:
 
 def qoq(cycle_rows: pd.DataFrame) -> pd.DataFrame:
     """07.03 QOQ impact: each quarter vs PREVIOUS quarter, same cycle."""
+    cycle_rows = plain(cycle_rows)
     cur = current_values(cycle_rows)
     pq = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend"]].copy()
     pq["qi"] += 1
