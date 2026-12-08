@@ -310,3 +310,15 @@ def test_forecast_volume_in_both_layouts(db, tmp_path):
     flat = book({"Sheet 1": [["5 Key", "Q1 FY26", "Q2 FY26"], [K2, 0, 0]]})          # only K2, now all zero
     assert load(db, tmp_path, "forecast volume.xlsx", flat, cycle="Oct-26") == ["volume"]
     assert {x["key"] for x in db.page("volume", cycle="Oct-26")["rows"]} == {K1}      # an update: K1 kept, K2 cleared
+
+
+def test_forecast_volume_cycle_template(db, tmp_path):
+    tpl = book({"Sheet 1": [["Oct 26 Cycle", "Final Volume", None, None, None, None, None, None],
+                            ["", "Network", "PT", "PC", "Description", "Country", "Q4 FY26", "Q1 FY27"],
+                            [K1, "Dairy", "Milk", "Skim - EU", "skim powder", "Country A", 10, 0],
+                            [K2, "Fats", "Oils", "Palm - EU", "palm blend", "Country B", 0, 4.5]]})
+    with pytest.raises(m.LoadError, match="current cycle is Aug-26"):
+        load(db, tmp_path, "vol.xlsx", tpl, cycle="Aug-26")
+    assert load(db, tmp_path, "vol.xlsx", tpl, cycle="Oct-26") == ["volume"]
+    assert {(x["key"], x["quarter"], x["volume"]) for x in db.page("volume")["rows"]} == {
+        (K1, "FY26-Q4", 10), (K2, "FY27-Q1", 4.5)}

@@ -555,14 +555,14 @@ def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
         return "cpe"
     if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h0):
         return "fx_currency"
-    if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h1):
-        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
-    # forecast volume: quarter columns under a 'Volume' row (like Actuals, without spend), or quarters in the first
-    # row of a sheet or file named for volume
+    # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns
+    # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume
     if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
         return "volume"
     if is_q(h0) and ("volume" in sheet or "volume" in filename.lower()):
         return "volume"
+    if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h1):
+        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
     return None
 
 
@@ -649,7 +649,10 @@ def _read_five_key(db, head, rows, src, mode, cycle, say):
 
 def _read_volume(db, head, rows, src, mode, cycle, say):
     """Forecast volume per 5 Key and quarter (year columns are ignored); zero quarters are not stored."""
-    cycle = _need_cycle(cycle, "Forecast volume")
+    in_file = cycle_name(head[0][0]) if head[0] and _norm(head[0][0]).endswith("cycle") else None
+    if cycle and in_file and in_file != cycle:
+        raise LoadError(f"{src} holds forecast volume for {in_file}, but the current cycle is {cycle}. Load the {cycle} volume file.")
+    cycle = _need_cycle(cycle or in_file, "Forecast volume")
     on_h0 = any(re.fullmatch(r"q[1-4] fy\d\d", _norm(x)) for x in head[0])
     qrow = head[0] if on_h0 else head[1]
     cols = [(i, quarter(q)) for i, q in enumerate(qrow) if i and re.fullmatch(r"q[1-4] fy\d\d", _norm(q))]
