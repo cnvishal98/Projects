@@ -220,6 +220,16 @@ def new_cycle(body: dict = Body(...), x_user: str = Header("unknown"), x_role: s
                  int(body.get("actualised_quarters") or 0), body.get("copy_from"), x_user, x_role)
 
 
+@app.get("/api/version")
+def version():
+    """The code version (set by run_local.py's updater), so an open page can offer a refresh after an update."""
+    try:
+        v = (Path(__file__).resolve().parents[1] / ".version").read_text(encoding="utf-8").strip()
+    except OSError:
+        v = "local"
+    return {"version": v}
+
+
 @app.get("/api/audit")
 def audit(limit: int = 500, table: str | None = None, cycle: str | None = None):
     return ws().audit(limit, table, cycle)

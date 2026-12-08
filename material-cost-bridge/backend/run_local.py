@@ -1,61 +1,202 @@
-"""Starts the app on this computer and opens the browser once it answers (used by start.bat / start.command).
+"""Runs the app on this computer and keeps it up to date (used by start.bat / start.command).
 
-Everything it prints also goes to backend/start-log.txt, to send along if something goes wrong.
+- starts the app (uvicorn) and opens the browser once it answers
+- every 90 seconds asks GitHub whether material-cost-bridge has a newer commit; if so it downloads the project,
+  copies it over this folder (keeping .venv, .workspace and the log), installs new packages if the list changed, and
+  restarts the app. The page then shows a "Refresh" button.
+- everything printed also goes to backend/start-log.txt
+
+Set MCB_NO_UPDATE=1 to switch the updates off.
 """
 
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import webbrowser
+import zipfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent          # backend/
+ROOT = HERE.parent                              # material-cost-bridge/
 URL = "http://127.0.0.1:8000"
-LOG = open(HERE / "start-log.txt", "w", encoding="utf-8")
+REPO, BRANCH, FOLDER = "cnvishal98/Projects", "main", "material-cost-bridge"
+VERSION_FILE = HERE / ".version"
+KEEP = {"backend/.venv", "backend/.workspace", "backend/.version", "backend/start-log.txt"}
+EVERY_S = int(os.environ.get("MCB_UPDATE_EVERY", "90"))
+LOG = open(HERE / "start-log.txt", "a", encoding="utf-8")
 
 
-class Tee:
-    def __init__(self, stream):
-        self.stream = stream
-
-    def write(self, s):
-        self.stream.write(s)
-        LOG.write(s)
-        LOG.flush()
-
-    def flush(self):
-        self.stream.flush()
+def say(msg: str) -> None:
+    line = f"{msg}\n"
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    LOG.write(line)
+    LOG.flush()
 
 
-sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
+def get(url: str, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "material-cost-planning-updater",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
 
 
-def open_when_ready():
-    for _ in range(240):
+def latest() -> str:
+    data = json.loads(get(f"https://api.github.com/repos/{REPO}/commits?path={FOLDER}&sha={BRANCH}&per_page=1"))
+    return data[0]["sha"]
+
+
+def current() -> str:
+    try:
+        return VERSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def apply_update(sha: str) -> bool:
+    """Downloads the project at `sha` and copies it over ROOT. Returns True if the package list changed."""
+    raw = get(f"https://codeload.github.com/{REPO}/zip/{sha}", timeout=120)
+    old_deps = (HERE / "pyproject.toml").read_bytes() if (HERE / "pyproject.toml").exists() else b""
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(raw)) as z:
+        top = z.namelist()[0].split("/")[0]
+        prefix = f"{top}/{FOLDER}/"
+        z.extractall(tmp, [n for n in z.namelist() if n.startswith(prefix)])
+        src = Path(tmp) / top / FOLDER
+        # the built screens are replaced whole, so old files do not pile up
+        shutil.rmtree(HERE / "app" / "web", ignore_errors=True)
+        for p in src.rglob("*"):
+            rel = p.relative_to(src).as_posix()
+            if any(rel == k or rel.startswith(k + "/") for k in KEEP):
+                continue
+            dest = ROOT / rel
+            if p.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, dest)
+    VERSION_FILE.write_text(sha, encoding="utf-8")
+    return (HERE / "pyproject.toml").read_bytes() != old_deps
+
+
+def install_packages() -> None:
+    import tomllib
+    deps = tomllib.loads((HERE / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    say("Installing updated packages...")
+    subprocess.call([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-q",
+                     "--only-binary=:all:", "--timeout", "20", "--retries", "2", *deps])
+
+
+class App:
+    """The app itself, in a child process, so it can be restarted after an update."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+            cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace")
+        threading.Thread(target=self._pipe, args=(self.proc,), daemon=True).start()
+
+    def _pipe(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line and " 200 OK" not in line and " 304 Not Modified" not in line:   # keep the window readable
+                say(line)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+def wait_until_up(seconds: int = 120) -> bool:
+    for _ in range(seconds * 2):
         try:
-            urllib.request.urlopen(URL + "/api/workspace", timeout=2)
-            print(f"\nMaterial Cost Planning is open at {URL}\nKeep this window open while you use it. Close it to stop.\n")
-            webbrowser.open(URL)
-            return
+            urllib.request.urlopen(URL + "/api/version", timeout=2)
+            return True
         except Exception:
             time.sleep(0.5)
-    print(f"\nThe app did not answer after 2 minutes. Please send backend/start-log.txt.\n")
+    return False
+
+
+def main() -> None:
+    say(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} Starting Material Cost Planning "
+        f"(Python {sys.version.split()[0]}, {sys.platform})... the first start can take a minute.")
+    updates = os.environ.get("MCB_NO_UPDATE") != "1"
+    if updates:  # bring the code up to date before the first start
+        try:
+            sha = latest()
+            if sha != current():
+                say("Getting the latest version...")
+                if apply_update(sha):
+                    install_packages()
+                say(f"Up to date ({sha[:7]}).")
+        except Exception as e:
+            say(f"Could not check for updates ({type(e).__name__}); starting the version on this computer.")
+
+    app = App()
+    app.start()
+    if wait_until_up():
+        say(f"\nMaterial Cost Planning is open at {URL}\nKeep this window open while you use it. Close it to stop.\n")
+        if os.environ.get("MCB_RELAUNCHED") != "1":
+            webbrowser.open(URL)
+    else:
+        say("\nThe app did not answer after 2 minutes. Please send backend/start-log.txt.")
+
+    wait = EVERY_S
+    try:
+        while True:
+            time.sleep(wait)
+            if app.proc and app.proc.poll() is not None:
+                say("The app stopped unexpectedly; starting it again.")
+                app.start()
+                continue
+            if not updates:
+                continue
+            try:
+                sha = latest()
+                wait = EVERY_S
+            except Exception as e:
+                # GitHub allows 60 checks an hour without a login; back off on refusals or network trouble
+                wait = 600 if "403" in str(e) or "429" in str(e) else EVERY_S * 2
+                continue
+            if sha == current():
+                continue
+            say(f"\n{time.strftime('%H:%M:%S')} A new version is available; updating...")
+            me = Path(__file__).read_bytes()
+            try:
+                app.stop()
+                if apply_update(sha):
+                    install_packages()
+                say(f"Updated to {sha[:7]}. Refresh the page in your browser.")
+            except Exception as e:
+                say(f"The update did not finish ({type(e).__name__}: {e}); carrying on with the current version.")
+            if Path(__file__).read_bytes() != me:   # this launcher itself changed: hand over to the new one
+                say("Restarting the launcher...")
+                LOG.close()
+                sys.exit(subprocess.call([sys.executable, str(Path(__file__))], env={**os.environ, "MCB_RELAUNCHED": "1"}))
+            app.start()
+            wait_until_up()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.stop()
 
 
 if __name__ == "__main__":
-    print(f"Starting Material Cost Planning (Python {sys.version.split()[0]}, {sys.platform})... the first start can take a minute.")
-    sys.path.insert(0, str(HERE))
-    try:
-        import uvicorn
-        from app.main import app
-    except Exception as e:
-        print(f"\nThe app could not load: {e!r}\nPlease send backend/start-log.txt.")
-        raise SystemExit(1)
-    threading.Thread(target=open_when_ready, daemon=True).start()
-    try:
-        uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None)
-    except SystemExit:
-        pass
-    print("\nThe app stopped. If it said the address is already in use, the app may already be running in another window:"
-          f" open {URL} in your browser. Otherwise please send backend/start-log.txt.")
+    main()

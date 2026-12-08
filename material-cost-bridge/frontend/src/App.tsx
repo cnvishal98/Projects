@@ -107,6 +107,7 @@ export default function App() {
         </header>
 
         {DEMO && eng.state !== "ready" && <EngineBanner s={eng} />}
+        {!DEMO && <UpdateBanner />}
 
         {tab === "bridge" ? <BridgePage rev={rev} /> : (
           <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
@@ -138,6 +139,28 @@ function ActorPicker({ actor, onChange }: { actor: Actor; onChange: (a: Actor) =
         {(Object.keys(ROLE_LABEL) as Role[]).map((r) => <option key={r} value={r}>{PEOPLE[r]} · {ROLE_LABEL[r]}</option>)}
       </select>
     </label>
+  );
+}
+
+/** The local app updates itself from GitHub (backend/run_local.py); this offers a refresh once the code changed. */
+function UpdateBanner() {
+  const [changed, setChanged] = useState(false);
+  useEffect(() => {
+    let first: string | null = null;
+    const check = () => fetch("/api/version").then((r) => r.ok ? r.json() : null).then((v) => {
+      if (!v?.version) return;
+      if (first === null) first = v.version; else if (v.version !== first) setChanged(true);
+    }).catch(() => { /* the app is restarting */ });
+    check();
+    const id = setInterval(check, 20000);
+    return () => clearInterval(id);
+  }, []);
+  if (!changed) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-3 border-b border-line bg-fav-soft px-6 py-2.5 text-[13px] text-fav-text">
+      <span>A new version of the app is ready.</span>
+      <button className="rounded-md bg-ink px-3 py-1 text-[12.5px] font-medium text-surface" onClick={() => location.reload()}>Refresh</button>
+    </div>
   );
 }
 
