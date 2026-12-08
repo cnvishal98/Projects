@@ -24,7 +24,7 @@ material and is not stored in the repo. Findings and open decisions: `docs/anapl
 **Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
 approvals, as in Anaplan), file loads with checks and preview, buyer input, read-only price validation list, audit log (`backend/app/workspace.py`, screens in
 `frontend/src/pages/`). Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
-JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in yet (role picker; role trusted). The demo build runs the backend's Python in the browser
+JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in and no roles for now (owner's choice): everyone may do everything; a name box labels audit entries. Role rules stay in the code behind `ENFORCE_ROLES` for when sign-in arrives. The demo build runs the backend's Python in the browser
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
 scheduled feeds, exports. Process map: `docs/process_flow.html`.
 

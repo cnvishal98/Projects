@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from app import workspace
 from app.service import DataError
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
@@ -12,6 +13,20 @@ from app.workspace import Denied, FileStore, MemoryStore, Workspace
 @pytest.fixture(scope="module")
 def base():
     return Workspace(MemoryStore())
+
+
+@pytest.fixture(autouse=True)
+def roles_on(monkeypatch):
+    """Role checks are off in the app for now; these tests keep the rules working for when sign-in arrives."""
+    monkeypatch.setattr(workspace, "ENFORCE_ROLES", True)
+
+
+def test_roles_off_lets_anyone_edit(w, monkeypatch):
+    monkeypatch.setattr(workspace, "ENFORCE_ROLES", False)
+    row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
+    w.upsert("commodity_buyer_input", row, "why", "x", "viewer")
+    w.act("Oct-26", "lock", "x", "viewer")
+    assert w.state_of("Oct-26") == "locked"
 
 
 @pytest.fixture

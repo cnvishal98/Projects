@@ -2,7 +2,7 @@ import { Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { DownloadMenu, fmtTime, PageTitle } from "../components/plan-ui";
 import { plan } from "../lib/data";
-import { ROLE_LABEL, type AuditRec } from "../lib/plan";
+import { type AuditRec } from "../lib/plan";
 import { usePlan } from "../lib/planCtx";
 
 const ACTION: Record<string, string> = {
@@ -39,7 +39,7 @@ export default function AuditPage() {
               {shown.map((r, i) => (
                 <tr key={i} className="border-b border-line align-top last:border-0">
                   <td className="tnum whitespace-nowrap px-4 py-2.5 text-muted">{fmtTime(r.time)}</td>
-                  <td className="whitespace-nowrap px-2 py-2.5"><div className="font-medium">{r.user}</div><div className="text-[12px] text-muted">{ROLE_LABEL[r.role] ?? r.role}</div></td>
+                  <td className="whitespace-nowrap px-2 py-2.5"><div className="font-medium">{r.user}</div></td>
                   <td className="px-2 py-2.5">
                     <div><b className="font-medium">{ACTION[r.action] ?? r.action}</b>{r.table && <> · <span className="font-mono text-[12px]">{r.table}</span></>}{r.cycle && <> · {r.cycle}</>}</div>
                     {r.row && <div className="text-[12px] text-muted">{Object.values(r.row).join(" · ")}</div>}

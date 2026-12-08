@@ -704,6 +704,9 @@ from engine import pipeline
 
 # ---------- cycle workflow ----------
 
+# Roles are kept in the code for when sign-in arrives, but not enforced for now (the owner's choice, Dec 2026).
+ENFORCE_ROLES = False
+
 STATES = ["open", "locked", "closed"]
 STATE_LABEL = {"open": "Open", "locked": "Locked", "closed": "Closed"}
 # Stores written before the workflow was simplified hold the old seven stages; they read as these.
@@ -942,6 +945,8 @@ class Workspace:
         self._ds = None
 
     def _check_role(self, role: str, owners: set[str]) -> None:
+        if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything
+            return
         if role not in ROLES:
             raise Denied(f"Unknown role '{role}'.")
         if role != "admin" and role not in owners:

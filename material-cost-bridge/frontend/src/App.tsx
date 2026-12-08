@@ -4,7 +4,7 @@ import { Button, cx } from "./components/ui";
 import { Toasts, type Toast } from "./components/plan-ui";
 import { plan, source } from "./lib/data";
 import { engineStatus, onEngine, startEngine, type EngineStatus } from "./lib/engine";
-import { ROLE_LABEL, type Actor, type Role, type WorkspaceInfo } from "./lib/plan";
+import { type Actor, type WorkspaceInfo } from "./lib/plan";
 import { Ctx, type PlanCtx } from "./lib/planCtx";
 import BridgePage from "./pages/Bridge";
 
@@ -24,15 +24,16 @@ const TABS = [
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 const DEMO = source.kind === "demo";
-const PEOPLE: Record<Role, string> = { admin: "Mo", data: "Dana", analyst: "Arjun", buyer: "Bea", fpa: "Fran", viewer: "Val" };
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
   return (TABS.find((t) => t.id === h)?.id ?? "cycles") as Tab;
 };
+// No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {
-  try { const a = JSON.parse(localStorage.getItem("mcb-actor") ?? ""); if (a?.role in ROLE_LABEL) return a; } catch { /* none */ }
-  return { user: PEOPLE.buyer, role: "buyer" };
+  let user = "Planner";
+  try { const a = JSON.parse(localStorage.getItem("mcb-actor") ?? ""); if (typeof a?.user === "string" && a.user.trim()) user = a.user; } catch { /* none */ }
+  return { user, role: "admin" };
 };
 
 export default function App() {
@@ -129,15 +130,16 @@ export default function App() {
 }
 
 function ActorPicker({ actor, onChange }: { actor: Actor; onChange: (a: Actor) => void }) {
+  const [name, setName] = useState(actor.user);
+  const save = () => { const n = name.trim() || "Planner"; setName(n); if (n !== actor.user) onChange({ user: n, role: "admin" }); };
   return (
-    <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-1 shadow-card"
-      title="There is no sign-in yet: pick who you are acting as to try each role's screens.">
+    <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-2 shadow-card"
+      title="There is no sign-in yet. Your name is saved with each change in the audit log.">
       <UserRound className="size-4 text-muted" />
-      <span className="hidden text-[12px] text-muted sm:inline">Acting as</span>
-      <select aria-label="Acting as" value={actor.role} onChange={(e) => { const r = e.target.value as Role; onChange({ role: r, user: PEOPLE[r] }); }}
-        className="h-7 cursor-pointer rounded-md bg-transparent pr-1 text-[13px] font-medium text-ink outline-none">
-        {(Object.keys(ROLE_LABEL) as Role[]).map((r) => <option key={r} value={r}>{PEOPLE[r]} · {ROLE_LABEL[r]}</option>)}
-      </select>
+      <span className="hidden text-[12px] text-muted sm:inline">Your name</span>
+      <input aria-label="Your name" value={name} onChange={(e) => setName(e.target.value)} onBlur={save}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+        className="h-7 w-28 rounded-md bg-transparent text-[13px] font-medium text-ink outline-none" />
     </label>
   );
 }

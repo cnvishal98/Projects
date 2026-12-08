@@ -62,17 +62,15 @@ def test_planning_endpoints():
     assert c.get("/api/tables/overrides?cycle=Oct-26").json()["total"] == t["overrides"]["rows"]
     row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
     r = c.put("/api/tables/commodity_buyer_input/row", json={"row": row, "reason": "x"}, headers={"x-role": "viewer"})
-    assert r.status_code == 403
-    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": row, "reason": "market view"},
+    assert r.status_code == 200          # roles are switched off for now
+    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": {**row, "qoq": "0.04"}, "reason": "market view"},
               headers={"x-role": "buyer", "x-user": "ann"})
     assert r.status_code == 200, r.text
     assert c.get("/api/audit").json()[0]["user"] == "ann"
     r = c.post("/api/tables/gli_parameters/preview", files={"file": ("g.csv", b"category,percentage\nPackaging,0.8\n")},
                headers={"x-role": "admin"})
     assert r.status_code == 200 and r.json()["counts"]["removed"] >= 1
-    assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "buyer"}).status_code == 403
     assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "fpa"}).status_code == 200
-    assert c.post("/api/cycles/Oct-26/action", json={"action": "close"}, headers={"x-role": "viewer"}).status_code == 403
     f = c.get("/api/cycles/Oct-26/flags").json()
     assert f["validation_on"] and f["flags"] and "status" not in f["flags"][0]
     assert c.post("/api/cycles/Oct-26/decide", json={}).status_code in (404, 405)    # no approvals any more
