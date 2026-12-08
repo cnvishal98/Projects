@@ -297,3 +297,16 @@ def test_api_loads_transaction_data_into_the_current_cycle():
         time.sleep(0.1)
     assert j["error"] is None, j
     assert c.get(f"/api/master/actuals?cycle={cur}").json()["total"] == 1
+
+
+def test_forecast_volume_in_both_layouts(db, tmp_path):
+    with_row = book({"Sheet 1": [["", "Volume", "Volume", "Volume"], ["", "Q1 FY26", "Q2 FY26", "FY26"],
+                                 [K1, 5, 0, 5], [K2, 1.5, 2, 3.5], ["All", 6.5, 2, 8.5]]})
+    with pytest.raises(m.LoadError, match="no open cycle"):
+        load(db, tmp_path, "vol.xlsx", with_row)
+    assert load(db, tmp_path, "vol.xlsx", with_row, cycle="Oct-26") == ["volume"]
+    rows = {(x["key"], x["quarter"]): x["volume"] for x in db.page("volume", cycle="Oct-26")["rows"]}
+    assert rows == {(K1, "FY26-Q1"): 5, (K2, "FY26-Q1"): 1.5, (K2, "FY26-Q2"): 2}     # zeros, years and totals left out
+    flat = book({"Sheet 1": [["5 Key", "Q1 FY26", "Q2 FY26"], [K2, 0, 0]]})          # only K2, now all zero
+    assert load(db, tmp_path, "forecast volume.xlsx", flat, cycle="Oct-26") == ["volume"]
+    assert {x["key"] for x in db.page("volume", cycle="Oct-26")["rows"]} == {K1}      # an update: K1 kept, K2 cleared

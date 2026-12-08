@@ -345,6 +345,7 @@ Tables:
     five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
+    volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)
     fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
     fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
@@ -404,12 +405,13 @@ SCHEMA = {
     "actuals": ("Actuals", "transaction",
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
+    "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),
     "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
     "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key",
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "fx_key": "key",
       "fx_currency": "currency"}
 RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
 NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
@@ -580,7 +582,8 @@ class MasterDB:
                         s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
-                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"), ("fx_currency", "cycle, currency"),
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
+                         ("volume", "cycle, key"), ("volume", "key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -655,7 +658,7 @@ class MasterDB:
     # ----- reading -----
     def cycles(self) -> list[str]:
         out: set[str] = set()
-        for t in ("actuals", "cpe", "fx_currency", "fx_key"):
+        for t in ("actuals", "cpe", "volume", "fx_currency", "fx_key"):
             out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
         return sorted(out, key=_ckey)
 
@@ -845,7 +848,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
             say(f"{filename}: skipped sheet '{real}' (original codes / code mapping, not needed).")
             continue
         it = wb[real].iter_rows(values_only=True)
-        kind = _detect(low, [next(it, ()) for _ in range(2)])
+        kind = _detect(low, [next(it, ()) for _ in range(2)], filename)
         if kind == "fx":
             say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "
                 "not needed. Skipped.")
@@ -870,13 +873,14 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
     wb.close()
     done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
-        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE or Exchange rate file.")
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume or Exchange rate file.")
     return done
 
 
-def _detect(sheet: str, head: list[tuple]) -> str | None:
+def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
     h0 = [_norm(x) for x in head[0]]
     h1 = [_norm(x) for x in head[1]] if len(head) > 1 else []
+    is_q = lambda xs: any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in xs)  # noqa: E731
     if sheet == "5 key - new" or (h0[:1] == ["5 key"] and "gli code" in h0):
         return "five_key"
     if "code" in h0 and "interspec code" in h0:
@@ -891,6 +895,12 @@ def _detect(sheet: str, head: list[tuple]) -> str | None:
         return "fx_currency"
     if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h1):
         return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
+    # forecast volume: quarter columns under a 'Volume' row (like Actuals, without spend), or quarters in the first
+    # row of a sheet or file named for volume
+    if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
+        return "volume"
+    if is_q(h0) and ("volume" in sheet or "volume" in filename.lower()):
+        return "volume"
     return None
 
 
@@ -973,6 +983,27 @@ def _read_five_key(db, head, rows, src, mode, cycle, say):
     if ns or ng:
         say(f"{src}: added {ns:,} new sites to the Site master and {ng:,} new GLIs to the GLI / FG master.")
     return n
+
+
+def _read_volume(db, head, rows, src, mode, cycle, say):
+    """Forecast volume per 5 Key and quarter (year columns are ignored); zero quarters are not stored."""
+    cycle = _need_cycle(cycle, "Forecast volume")
+    on_h0 = any(re.fullmatch(r"q[1-4] fy\\d\\d", _norm(x)) for x in head[0])
+    qrow = head[0] if on_h0 else head[1]
+    cols = [(i, quarter(q)) for i, q in enumerate(qrow) if i and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
+    out, seen = [], set()
+    for r in ([head[1]] if on_h0 else []) + list(rows):
+        if not r or not _txt(r[0]) or _is_total(r[0]) or _norm(r[0]) in ("5 key", "key"):
+            continue
+        k = _txt(r[0])
+        seen.add(k)
+        for i, q in cols:
+            v = _num(r[i]) if i < len(r) else 0.0
+            if v:
+                out.append((cycle, k, q, v))
+    if mode != "full":   # keys in the file with only zeros still clear their old volume
+        _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})
+    return db.write("volume", out, src, mode, cycle)
 
 
 def _read_actuals(db, head, rows, src, mode, cycle, say):
@@ -1110,9 +1141,9 @@ def recalc_fx(db: MasterDB, say=print) -> None:
         say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx_currency"]
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "fx_currency": _read_fx_currency}
+           "cpe": _read_cpe, "volume": _read_volume, "fx_currency": _read_fx_currency}
 FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 

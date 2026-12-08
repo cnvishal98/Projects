@@ -23,7 +23,7 @@ material and is not stored in the repo. Findings and open decisions: `docs/anapl
 
 **Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
 approvals, as in Anaplan), file loads with checks and preview, buyer input, read-only price validation list, audit log (`backend/app/workspace.py`, screens in
-`frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, FX at 5 Key per cycle) live in their own
+`frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, forecast volume, FX per cycle) live in their own
 database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or PostgreSQL), loaded on the Data screen (the app decides full or
 incremental; transaction data goes to the current cycle; a 5 Key load adds missing sites and GLIs; exchange rates at 5 Key
 are calculated from the per-currency rate file, not loaded; "w/o triangulation" = 1 / AVG EUR[OC] is an assumption to confirm). The owner wants no Anaplan wording
