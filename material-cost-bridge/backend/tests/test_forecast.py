@@ -143,7 +143,7 @@ def test_pipeline_reconciles_except_flagged(bev, mode):
     out = impacts.coc(cur, prv) if mode == "coc" else impacts.yoy(cur) if mode == "yoy" else impacts.qoq(cur)
     out = out.merge(cur[["key", "quarter", "price_validation", "churn_coc", "churn_yoy"]], on=["key", "quarter"])
     clean = (out.price_validation == 0) & ~out.churn_coc & ~out.churn_yoy & (out.base_spend != 0) & (out.cur_spend != 0)
-    assert clean.sum() > 0.6 * len(out)
+    assert clean.sum() > 0.55 * len(out)
     assert (out[clean].unexplained.abs() < 0.05).all()          # actual spend is rounded to the cent
     fc = clean & out.quarter.isin(cur.loc[~cur.actualised, "quarter"].unique())
     assert (out[fc].unexplained.abs() < 0.01).all()             # forecast quarters reconcile exactly
@@ -156,9 +156,12 @@ def _tables():
 
 
 def test_price_validation_applicability(bev):
-    # 01.01 Apply Price Validation is off for Oct-26 (as in the owner's current cycle) -> nothing checked
-    oct_ = bev[bev.cycle == "Oct-26"]
+    # 01.01 Apply Price Validation off -> nothing checked in that cycle
+    t = _tables()
+    t["cycles"]["apply_price_validation"] = t["cycles"]["cycle"] != "Oct-26"
+    oct_ = pipeline.run(t).query("cycle == 'Oct-26'")
     assert not oct_["pv_applicable"].any() and (oct_.price_validation == 0).all()
+    assert bev[bev.cycle == "Oct-26"].price_validation.sum() > 0      # demo: switch on, a few prices flagged
     # with the switch on: Tail GLIs (not Finished Products) are never checked
     feb = bev[bev.cycle == "Feb-26"]
     assert not feb[(feb.gli_tier == "Tail") & (feb.category != "Finished Products")]["pv_applicable"].any()

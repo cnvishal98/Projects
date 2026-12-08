@@ -51,3 +51,25 @@ def test_upload_zip_validation_and_reset():
     assert r.status_code == 200, r.text
     assert r.json()["model_run"] and not r.json()["is_demo"]
     assert c.post("/api/reset").json()["is_demo"]
+
+
+def test_planning_endpoints():
+    c.post("/api/reset")
+    info = c.get("/api/workspace").json()
+    assert [x["state"] for x in info["cycles"]][-1] == "buyer_input"
+    t = {x["name"]: x for x in c.get("/api/tables").json()}
+    assert t["overrides"]["kind"] == "planner" and t["overrides"]["rows"] > 0
+    assert c.get("/api/tables/overrides?cycle=Oct-26").json()["total"] == t["overrides"]["rows"]
+    row = {"cycle": "Oct-26", "feedstock": "Industrial CO2", "quarter": "FY27-Q1", "qoq": "0.03"}
+    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": row, "reason": "x"}, headers={"x-role": "viewer"})
+    assert r.status_code == 403
+    r = c.put("/api/tables/commodity_buyer_input/row", json={"row": row, "reason": "market view"},
+              headers={"x-role": "buyer", "x-user": "ann"})
+    assert r.status_code == 200, r.text
+    assert c.get("/api/audit").json()[0]["user"] == "ann"
+    r = c.post("/api/tables/gli_parameters/preview", files={"file": ("g.csv", b"category,percentage\nPackaging,0.8\n")},
+               headers={"x-role": "admin"})
+    assert r.status_code == 200 and r.json()["counts"]["removed"] >= 1
+    assert c.post("/api/cycles/Oct-26/action", json={"action": "lock"}, headers={"x-role": "fpa"}).status_code == 400
+    assert c.get("/api/cycles/Oct-26/flags").json()["validation_on"]
+    c.post("/api/reset")

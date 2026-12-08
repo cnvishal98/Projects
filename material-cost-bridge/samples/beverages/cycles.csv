@@ -2,4 +2,4 @@ cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_onl
 Nov-25,2025-11,3,True,True,True,True,True,
 Feb-26,2026-02,4,True,True,False,True,True,
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26
-Oct-26,2026-10,7,True,True,False,False,True,Feb-26
+Oct-26,2026-10,7,True,True,False,True,True,Feb-26

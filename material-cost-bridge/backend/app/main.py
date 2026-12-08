@@ -1,19 +1,26 @@
-"""HTTP API for the material cost bridge.
+"""HTTP API for the material cost bridge and the planning workspace.
 
     uvicorn app.main:app --reload       (from backend/)
+
+The workspace is kept in backend/.workspace/ (files, git-ignored) until the database is set up; set
+MCB_STORE=memory to keep it in memory only (tests). Who is acting comes from the X-User and X-Role headers:
+there is no sign-in yet, so the role is trusted as given.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+import os
+from pathlib import Path
+from typing import Any, Literal
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
 from app import service
+from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
-app = FastAPI(title="Material Cost Bridge API", version="0.1.0")
+app = FastAPI(title="Material Cost Bridge API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -22,7 +29,38 @@ app.add_middleware(
 )
 
 MAX_UPLOAD = 50 * 1024 * 1024
-state: dict[str, service.Dataset] = {"ds": service.load_demo()}
+ROOT = Path(os.environ.get("MCB_WORKSPACE", Path(__file__).resolve().parents[1] / ".workspace"))
+
+
+def _store():
+    return MemoryStore() if os.environ.get("MCB_STORE") == "memory" else FileStore(ROOT)
+
+
+state: dict[str, Any] = {"ws": Workspace(_store()), "report": None}
+
+
+def ws() -> Workspace:
+    return state["ws"]
+
+
+def ds() -> service.Dataset:
+    return state["report"] or ws().dataset()
+
+
+def guard(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except Denied as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    except service.DataError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+async def read_upload(file: UploadFile) -> bytes:
+    raw = await file.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        raise HTTPException(status_code=413, detail="File is larger than 50 MB.")
+    return raw
 
 
 @app.get("/api/health")
@@ -30,43 +68,127 @@ def health():
     return {"ok": True}
 
 
+# ---------- bridge report ----------
+
 @app.get("/api/meta")
 def meta():
-    return state["ds"].meta()
+    return guard(lambda: ds().meta())
 
 
 @app.get("/api/lines")
-def lines(
-    mode: Literal["coc", "yoy", "qoq"],
-    current: str,
-    base: str | None = Query(default=None),
-):
-    try:
-        return {"mode": mode, "current": current, "base": base if mode == "coc" else None,
-                "lines": state["ds"].lines(mode, current, base)}
-    except service.DataError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+def lines(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = Query(default=None)):
+    return guard(lambda: {"mode": mode, "current": current, "base": base if mode == "coc" else None,
+                          "lines": ds().lines(mode, current, base)})
 
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
-    raw = await file.read(MAX_UPLOAD + 1)
-    if len(raw) > MAX_UPLOAD:
-        raise HTTPException(status_code=413, detail="File is larger than 50 MB.")
-    try:
-        state["ds"] = service.load_upload(file.filename or "upload.csv", raw)
-    except service.DataError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return state["ds"].meta()
+    """A .zip of every input table starts a new workspace from it; one engine-ready .csv is shown as a report only."""
+    raw = await read_upload(file)
+    name = (file.filename or "upload").lower()
+    if name.endswith(".zip"):
+        files = guard(service.files_from_zip, raw)
+        store = _store()
+        store.clear()
+        new = guard(Workspace, store, files, file.filename)
+        guard(new.dataset)
+        state["ws"], state["report"] = new, None
+    else:
+        state["report"] = guard(service.load_upload, file.filename or "upload.csv", raw)
+    return ds().meta()
 
 
 @app.post("/api/reset")
 def reset():
-    state["ds"] = service.load_demo()
-    return state["ds"].meta()
+    store = _store()
+    store.clear()
+    state["ws"], state["report"] = Workspace(store), None
+    return ds().meta()
 
 
 @app.get("/api/template.zip")
 def template():
     return Response(service.template_zip(), media_type="application/zip",
                     headers={"Content-Disposition": 'attachment; filename="cost-bridge-inputs-template.zip"'})
+
+
+# ---------- planning workspace ----------
+
+@app.get("/api/workspace")
+def workspace_info():
+    return guard(ws().info)
+
+
+@app.get("/api/tables")
+def tables():
+    return ws().table_list()
+
+
+@app.get("/api/tables/{name}")
+def table(name: str, cycle: str | None = None, limit: int = 5000):
+    return guard(ws().table_rows, name, cycle, limit)
+
+
+@app.get("/api/tables/{name}.csv")
+def table_csv(name: str, cycle: str | None = None):
+    df = guard(ws()._table, name)
+    if cycle and "cycle" in df.columns and name != "cycles":
+        df = df[df["cycle"] == cycle]
+    return Response(df.to_csv(index=False), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}{"-" + cycle if cycle else ""}.csv"'})
+
+
+@app.post("/api/tables/{name}/preview")
+async def preview(name: str, file: UploadFile = File(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    raw = await read_upload(file)
+    return guard(ws().preview, name, file.filename or f"{name}.csv", raw, x_user, x_role)
+
+
+@app.post("/api/loads/{pid}/accept")
+def accept(pid: str, x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    out = guard(ws().accept, pid, x_user, x_role)
+    state["report"] = None
+    return out
+
+
+@app.delete("/api/loads/{pid}")
+def discard(pid: str):
+    ws().discard(pid)
+    return {"ok": True}
+
+
+@app.put("/api/tables/{name}/row")
+def upsert(name: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    return guard(ws().upsert, name, body.get("row", {}), body.get("reason", ""), x_user, x_role)
+
+
+@app.post("/api/tables/{name}/delete")
+def delete_row(name: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    return guard(ws().delete_row, name, body.get("row", {}), body.get("reason", ""), x_user, x_role)
+
+
+@app.get("/api/cycles/{cycle}/flags")
+def flags(cycle: str):
+    return guard(ws().flags, cycle)
+
+
+@app.post("/api/cycles/{cycle}/decide")
+def decide(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    return guard(ws().decide, cycle, body.get("key", ""), body.get("quarter", ""), body.get("decision", ""),
+                 body.get("comment", ""), x_user, x_role)
+
+
+@app.post("/api/cycles/{cycle}/action")
+def act(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    return guard(ws().act, cycle, body.get("action", ""), x_user, x_role, body.get("note", ""))
+
+
+@app.post("/api/cycles")
+def new_cycle(body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
+    return guard(ws().new_cycle, str(body.get("cycle", "")), str(body.get("cycle_month", "")),
+                 int(body.get("actualised_quarters") or 0), body.get("copy_from"), x_user, x_role)
+
+
+@app.get("/api/audit")
+def audit(limit: int = 500, table: str | None = None, cycle: str | None = None):
+    return ws().audit(limit, table, cycle)

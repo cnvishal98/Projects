@@ -25,3 +25,5 @@ dist/
 Thumbs.db
 .vscode/
 frontend/dist-demo/
+.venv
+.workspace/

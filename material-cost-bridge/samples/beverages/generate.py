@@ -137,7 +137,7 @@ def main():
 
     # ---------- parameters ----------
     put("cycles.csv", [dict(cycle=c, cycle_month=m, actualised_quarters=n, heavy=h, consider_gli_code_churn=ch,
-                            snapshot_only=so, apply_price_validation=c != "Oct-26", model_logic=True,
+                            snapshot_only=so, apply_price_validation=True, model_logic=True,
                             segregation_cycle="Feb-26" if m[5:] in ("08", "10") else "")
                        for c, m, n, h, ch, so in CYCLES],
         ["cycle", "cycle_month", "actualised_quarters", "heavy", "consider_gli_code_churn", "snapshot_only",
