@@ -12,7 +12,12 @@ ModuleRegistry.registerModules([AllCommunityModule]);
 
 export const GROUPINGS: { id: string; label: string; dims: Dim[] }[] = [
   { id: "cat-mat", label: "Category › Material › Key", dims: ["category", "material"] },
+  { id: "cat", label: "Category › Key", dims: ["category"] },
+  { id: "cat-cty", label: "Category › Country › Key", dims: ["category", "country"] },
+  { id: "cty-cat", label: "Country › Category › Key", dims: ["country", "category"] },
   { id: "cty-site", label: "Country › Site › Key", dims: ["country", "site"] },
+  { id: "sup", label: "Supplier › Key", dims: ["supplier"] },
+  { id: "mat-site", label: "Material › Site › Key", dims: ["material", "site"] },
   { id: "site-cat", label: "Site › Category › Key", dims: ["site", "category"] },
   { id: "sup-mat", label: "Supplier › Material › Key", dims: ["supplier", "material"] },
   { id: "pt", label: "Payment term › Key", dims: ["payment_term"] },

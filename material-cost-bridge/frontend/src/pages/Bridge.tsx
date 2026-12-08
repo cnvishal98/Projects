@@ -1,6 +1,9 @@
 import { CircleCheck, RefreshCw, TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { CompareModes } from "../components/CompareModes";
 import { DrillGrid, GROUPINGS } from "../components/DrillGrid";
+import { NmciTable } from "../components/NmciTable";
+import { Outlook } from "../components/Outlook";
 import { KeyDrawer } from "../components/KeyDrawer";
 import { Movers } from "../components/Movers";
 import { NmciBreakdown } from "../components/NmciBreakdown";
@@ -16,11 +19,20 @@ import {
   type Dim, type Filters, type Line, type Meta, type Metric, type Mode, type SignMode,
 } from "../lib/types";
 
+type Report = "bridge" | "compare" | "impact" | "nmci" | "outlook";
+const REPORTS: { id: Report; title: string; sub: string }[] = [
+  { id: "bridge", title: "Cost bridge", sub: "Base to current: volume, NMCI, FX; biggest movers" },
+  { id: "compare", title: "Summary", sub: "Cycle on cycle, year on year and quarter on quarter side by side" },
+  { id: "impact", title: "Impact by …", sub: "Category, country, site, supplier, down to the 5 Key" },
+  { id: "nmci", title: "NMCI breakdown", sub: "Actualisation, baseline, feedstock, conversion, forex" },
+  { id: "outlook", title: "Forecast by quarter", sub: "Spend and price by quarter and year vs a base cycle" },
+];
+
 interface UiState {
   mode: Mode; current: string; base: string; period: string; filters: Filters;
-  sign: SignMode; focus: Metric; moverDim: Dim | "key"; grouping: string;
+  sign: SignMode; focus: Metric; moverDim: Dim | "key"; grouping: string; report: Report;
 }
-const DEFAULT: UiState = { mode: "coc", current: "", base: "", period: "", filters: NO_FILTERS, sign: "spend", focus: "nmci", moverDim: "material", grouping: GROUPINGS[0].id };
+const DEFAULT: UiState = { mode: "coc", current: "", base: "", period: "", filters: NO_FILTERS, sign: "spend", focus: "nmci", moverDim: "material", grouping: GROUPINGS[0].id, report: "bridge" };
 const STORE = "mcb-state-v2";
 const FILTER_DIMS: Dim[] = ["category", "country", "site", "material", "supplier", "payment_term"];
 
@@ -114,6 +126,19 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   };
 
   const ready = !!meta && !!lines && !!period;
+  const report: Report = REPORTS.some((r) => r.id === st.report) ? st.report : "bridge";
+
+  // Forecast by quarter always compares two cycles, whatever the comparison picked above
+  const [cocLines, setCocLines] = useState<Line[] | null>(null);
+  const outlookBase = st.mode === "coc" ? base : (cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "");
+  useEffect(() => {
+    if (report !== "outlook" || !current || !outlookBase) { setCocLines(null); return; }
+    if (st.mode === "coc" && lines) { setCocLines(lines); return; }
+    let live = true;
+    source.lines("coc", current, outlookBase).then((l) => live && setCocLines(l)).catch((e: Error) => live && setError(e.message));
+    return () => { live = false; };
+  }, [report, current, outlookBase, st.mode, lines]);
+  const outlookLines = useMemo(() => (cocLines ?? []).filter((l) => matches(l, st.filters)), [cocLines, st.filters]);
 
   return (
     <div className="min-h-full">
@@ -154,6 +179,15 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
       </div>
 
       <main className="mx-auto max-w-[1440px] space-y-5 px-4 py-6 sm:px-6">
+        <nav aria-label="Reports" className="grid gap-2 sm:grid-cols-3 xl:grid-cols-5">
+          {REPORTS.map((r) => (
+            <button key={r.id} onClick={() => set({ report: r.id })} aria-current={report === r.id ? "page" : undefined}
+              className={cx("rounded-xl border px-3.5 py-2.5 text-left transition-colors", report === r.id ? "border-ink bg-surface shadow-card" : "border-line hover:border-ink/40")}>
+              <div className="text-[13.5px] font-semibold">{r.title}</div>
+              <div className="text-[12px] leading-snug text-muted">{r.sub}</div>
+            </button>
+          ))}
+        </nav>
         {error && <ErrorPanel message={error} demo={source.kind === "demo"} onRetry={() => setReloadTick((t) => t + 1)} />}
         {cocUnavailable && meta && (
           <div className="card px-6 py-10 text-center text-[14px] text-muted">
@@ -161,7 +195,44 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
           </div>
         )}
 
-        {!error && !cocUnavailable && (
+        {!error && report === "outlook" && (
+          outlookBase ? (cocLines ? <Outlook lines={outlookLines} current={current} base={outlookBase} actualised={actualisedQ} /> : <div className="card skeleton h-[500px]" />)
+            : <div className="card px-6 py-10 text-center text-[14px] text-muted"><b className="text-ink">{current}</b> is the earliest cycle, so there is no earlier cycle to show it against.</div>
+        )}
+
+        {!error && !cocUnavailable && report === "compare" && period && (
+          <CompareModes current={current} base={baseOptions.at(-1) ?? null} quarters={period.quarters} filters={st.filters} sign={st.sign} />
+        )}
+
+        {!error && !cocUnavailable && report === "nmci" && (
+          <>
+            <section className="card overflow-hidden">
+              <CardHeader title="What drives NMCI" subtitle={ready ? `${baseName} → ${curName} · NMCI split into its causes` : " "} />
+              <div className="px-3 pb-5 pt-3 sm:px-5">
+                {ready ? <NmciBreakdown lines={periodLines} mode={st.mode} sign={st.sign} baseSpend={sums.base_spend} />
+                  : <div className="skeleton h-[300px]" />}
+              </div>
+            </section>
+            {ready && <NmciTable lines={periodLines} mode={st.mode} sign={st.sign} />}
+          </>
+        )}
+
+        {!error && !cocUnavailable && report === "impact" && (
+          ready ? (
+            <>
+              {causeFilter && (
+                <div className="flex items-center justify-between gap-3 rounded-xl bg-warn-soft px-4 py-2.5 text-[13px] text-warn-text">
+                  <span>Showing only <b>{causeFilter}</b> lines.</span>
+                  <button onClick={() => setCauseFilter(null)} className="inline-flex items-center gap-1 font-medium hover:underline"><X className="size-3.5" />Show all</button>
+                </div>
+              )}
+              <DrillGrid lines={gridLines} grouping={st.grouping} onGrouping={(grouping) => set({ grouping })} sign={st.sign}
+                onOpenKey={setOpenKey} subtitle={`${baseName} → ${curName} · ${gridLines.length.toLocaleString()} key-quarters · ${st.sign === "spend" ? "cost increase +, saving −" : "saving +"} · click a key for detail`} />
+            </>
+          ) : <div className="card skeleton h-[600px]" />
+        )}
+
+        {!error && !cocUnavailable && report === "bridge" && (
           <>
             {/* headline */}
             <section className="flex flex-col gap-5 xl:flex-row xl:items-end xl:justify-between">
@@ -220,15 +291,6 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
               </div>
             </section>
 
-            {/* NMCI breakdown */}
-            <section className="card overflow-hidden">
-              <CardHeader title="What drives NMCI" subtitle={ready ? `${baseName} → ${curName} · NMCI split into its causes` : " "} />
-              <div className="px-3 pb-5 pt-3 sm:px-5">
-                {ready ? <NmciBreakdown lines={periodLines} mode={st.mode} sign={st.sign} baseSpend={sums.base_spend} />
-                  : <div className="skeleton h-[300px]" />}
-              </div>
-            </section>
-
             {/* quarters + checks */}
             <section className="grid gap-5 lg:grid-cols-[minmax(0,1.8fr)_minmax(320px,1fr)]">
               <div className="card overflow-hidden">
@@ -272,7 +334,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
                   {issues.map((i) => {
                     const on = causeFilter === i.cause;
                     return (
-                      <button key={i.cause} onClick={() => setCauseFilter(on ? null : i.cause)}
+                      <button key={i.cause} onClick={() => { setCauseFilter(on ? null : i.cause); if (!on) set({ report: "impact" }); }}
                         className={cx("flex w-full items-start gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors",
                           on ? "border-warn-text/40 bg-warn-soft" : "border-line hover:bg-surface-2")}>
                         <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn-text" />
@@ -281,7 +343,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
                             <span className="font-semibold">{i.cause}</span>
                             <span className="tnum font-semibold">{eur(st.sign === "spend" ? i.amount : -i.amount, true)}</span>
                           </div>
-                          <div className="text-muted">{i.cause === "Excluded by price validation" && <>forecast spend left out of current, shown in {st.mode === "qoq" ? "Unexplained" : "Volume"} · </>}{i.count} key-quarter{i.count > 1 ? "s" : ""} · {on ? "showing in drill-down" : "click to show in drill-down"}</div>
+                          <div className="text-muted">{i.cause === "Excluded by price validation" && <>forecast spend left out of current, shown in {st.mode === "qoq" ? "Unexplained" : "Volume"} · </>}{i.count} key-quarter{i.count > 1 ? "s" : ""} · {on ? "shown in Impact by …" : "click to list them"}</div>
                         </div>
                       </button>
                     );
@@ -289,18 +351,6 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
                 </div>
               </div>
             </section>
-
-            {causeFilter && (
-              <div className="flex items-center justify-between gap-3 rounded-xl bg-warn-soft px-4 py-2.5 text-[13px] text-warn-text">
-                <span>Drill-down shows only <b>{causeFilter}</b> lines.</span>
-                <button onClick={() => setCauseFilter(null)} className="inline-flex items-center gap-1 font-medium hover:underline"><X className="size-3.5" />Show all</button>
-              </div>
-            )}
-
-            {ready ? (
-              <DrillGrid lines={gridLines} grouping={st.grouping} onGrouping={(grouping) => set({ grouping })} sign={st.sign}
-                onOpenKey={setOpenKey} subtitle={`${gridLines.length.toLocaleString()} key-quarters · ${st.sign === "spend" ? "cost increase +, saving −" : "saving +"} · click a key for detail`} />
-            ) : <div className="card skeleton h-[600px]" />}
 
             <footer className="flex flex-wrap items-center justify-between gap-3 px-1 pb-6 pt-2 text-[12px] text-muted">
               <span>{meta?.model_run ? "Forecast, price validation and impacts are calculated in this app" : "Impacts follow the COC / YOY / QOQ rules"} · all values in EUR</span>
