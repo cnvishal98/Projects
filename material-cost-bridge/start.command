@@ -11,14 +11,11 @@ if [ -z "$PY" ]; then
   read -r -p "Press Return to close."; exit 1
 fi
 if [ ! -x .venv/bin/python ]; then
-  echo "Setting up for the first time, this takes a few minutes..."
-  if ! { "$PY" -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -q "pandas>=2.2" numpy fastapi uvicorn python-multipart; }; then
+  echo "Setting up for the first time: downloading about 30 MB from pypi.org. You will see progress below; it takes 1 to 5 minutes."
+  if ! { "$PY" -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart; }; then
     echo "Setup did not finish. If your company network blocks pypi.org, ask IT to allow it, then try again."
     rm -rf .venv; read -r -p "Press Return to close."; exit 1
   fi
 fi
-echo
-echo "Material Cost Planning is running at http://127.0.0.1:8000"
-echo "Keep this window open while you use it. Close it to stop."
-(sleep 2; open http://127.0.0.1:8000 2>/dev/null || xdg-open http://127.0.0.1:8000 2>/dev/null) &
-exec .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.venv/bin/python run_local.py
+read -r -p "Press Return to close."

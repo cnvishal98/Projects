@@ -27,3 +27,4 @@ Thumbs.db
 frontend/dist-demo/
 .venv
 .workspace/
+backend/start-log.txt

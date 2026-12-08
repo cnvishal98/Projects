@@ -8,15 +8,11 @@ if "%PY%"=="" where python >nul 2>nul && set PY=python
 if "%PY%"=="" goto nopython
 %PY% -c "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)" || goto nopython
 if not exist .venv\Scripts\python.exe (
-  echo Setting up for the first time, this takes a few minutes...
+  echo Setting up for the first time: downloading about 30 MB from pypi.org. You will see progress below; it takes 1 to 5 minutes.
   %PY% -m venv .venv || goto failed
-  .venv\Scripts\python.exe -m pip install --disable-pip-version-check -q "pandas>=2.2" numpy fastapi uvicorn python-multipart || goto failed
+  .venv\Scripts\python.exe -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart || goto failed
 )
-echo.
-echo Material Cost Planning is running at http://127.0.0.1:8000
-echo Keep this window open while you use it. Close it to stop.
-start "" http://127.0.0.1:8000
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.venv\Scripts\python.exe run_local.py
 pause
 exit /b
 
