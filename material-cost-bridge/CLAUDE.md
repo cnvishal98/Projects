@@ -31,7 +31,12 @@ Buyer input (Buyer's Cockpit, `app/cockpit.py`) reads those tables: price per 5 
 Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (not yet
 read by the calculation or Bridge; every change also in `md_bi_override_log`), review marks in `md_bi_review`. Overrides are typed into a
 browser draft (autosaved in localStorage, undo / redo, paste, bulk change) and previewed (`POST .../preview`: before / after,
-later quarters that follow, money) before a save with a reason. KPIs (for the current filters): forecast spend (price × forecast
+later quarters that follow, money) before a save with a reason. Each forecast price carries its origin (source, quarter, cycle; traced through carried
+quarters and the previous cycle) for the price trace panel. Uploads: `POST .../upload/check` (nothing saved) then draft or save;
+override template at `/api/download/cockpit/{cycle}/template`. "New lines" is called "No recent actual volume". Missing data is
+None (shown "–"), a loaded zero is 0. Performance (110k keys): rows keep only what the KPIs, filters and flags need, per-quarter
+detail is built in `_detail` for shown rows; flags, figures and sorted results are cached per filter set and cleared for changed
+keys (`_changed`); GC is paused while building and the result frozen; the latest cycle is calculated at start-up. KPIs (for the current filters): forecast spend (price × forecast
 volume × OC→EUR at 5 Key), price coverage (quarters with demand that have a price), price impact vs the latest actual price, override
 impact, reviewed / pending. Missing prices split by forecast demand; exposure ranked (own price, else same GLI's median EUR price). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
 are to be removed). The owner wants no Anaplan wording

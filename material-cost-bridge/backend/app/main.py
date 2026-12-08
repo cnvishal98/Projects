@@ -457,6 +457,23 @@ def _cycle_editable(cycle: str) -> tuple[bool, str]:
     return True, ""
 
 
+@app.on_event("startup")
+def _warm_cockpit():
+    """Calculates the latest cycle's buyer input in the background when the app starts, so the screen opens quickly
+    with large key counts."""
+    import threading
+
+    def run():
+        try:
+            c = cockpit()
+            cyc = c.cycles()
+            if cyc:
+                c.compute(cyc[-1])
+        except Exception as e:  # noqa: BLE001 - only a head start; the screen calculates on demand anyway
+            print(f"buyer input warm-up skipped: {e}", flush=True)
+    threading.Thread(target=run, daemon=True, name="cockpit-warm-up").start()
+
+
 @app.get("/api/cockpit")
 def cockpit_cycles():
     c = cockpit()

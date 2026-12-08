@@ -49,6 +49,7 @@ and why; every change is also logged (md_bi_override_log: old and new price). Un
 from __future__ import annotations
 
 import csv
+import gc
 import io
 import re
 import threading
@@ -117,6 +118,7 @@ class Cockpit:
     def __init__(self, db: MasterDB):
         self.db = db
         self._cache: dict[tuple, dict] = {}
+        self._cycles: tuple | None = None
         self._lock = threading.RLock()
         with db.tx() as s:
             s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
@@ -135,7 +137,11 @@ class Cockpit:
         return tuple(self.db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0])
 
     def cycles(self) -> list[str]:
-        return self.db.cycles()
+        stamp = self._stamp()
+        with self._lock:
+            if self._cycles is None or self._cycles[0] != stamp:
+                self._cycles = (stamp, self.db.cycles())
+            return self._cycles[1]
 
     def compute(self, cycle: str) -> dict:
         with self._lock:
@@ -143,7 +149,16 @@ class Cockpit:
             if self._cache.get("stamp") != stamp:
                 self._cache = {"stamp": stamp}
             if cycle not in self._cache:
-                self._cache[cycle] = self._compute(cycle)
+                # millions of small objects: the garbage collector would scan them again and again while they are built
+                # and on every later request; build without it and then freeze them (they are freed normally later)
+                was = gc.isenabled()
+                gc.disable()
+                try:
+                    self._cache[cycle] = self._compute(cycle)
+                finally:
+                    if was:
+                        gc.enable()
+                gc.freeze()
             return self._cache[cycle]
 
     def _previous_cycle(self, cycle: str) -> str | None:
@@ -194,7 +209,7 @@ class Cockpit:
                      and row["price"][idx[q]]}
                 if d:
                     prev_prices[k] = d
-                    prev_origin[k] = {q: row["origin"][idx[q]] for q in d}
+                    prev_origin[k] = {q: row["fo"][idx[q] - len(pr["actualised"])] for q in d}
 
         ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "prev_origin": prev_origin, "act_q": act_q, "hist": hist, "fq": fq,
                "quarters": [*hist, *fq], "vol": vol, "rev": rev, "cycle": cycle, "fx": self._fx(cycle, fq)}
@@ -242,9 +257,26 @@ class Cockpit:
         k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]
         ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})
         ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
-        price = [ka[q][1] if q in ka else None for q in hist]      # None: no actual for that quarter
+        price: list = []                                             # None: no actual for that quarter
+        is_new, spend_4q, volume_4q = True, 0.0, 0.0
+        for q in hist:
+            x = ka.get(q)
+            if x is None:
+                price.append(None)
+                continue
+            price.append(x[1])
+            if x[0]:
+                is_new = False
+            volume_4q += x[0]
+            spend_4q += x[2]
         src = ["Actual"] * len(hist)
-        latest_q = next((q for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), None)
+        latest_q = None
+        if ka:
+            for q in reversed(ctx["act_q"]):
+                x = ka.get(q)
+                if x is not None and x[1]:
+                    latest_q = q
+                    break
         latest = ka[latest_q][1] if latest_q else 0.0
         cyc = ctx.get("cycle", "")
         ko_origin = ctx.get("prev_origin", {}).get(k, {})
@@ -283,13 +315,16 @@ class Cockpit:
 
         # money, EUR
         kv = ctx["vol"].get(k, {})
-        vols = [kv.get(q, 0.0) for q in fq]
+        vols = [kv.get(q, 0.0) for q in fq] if kv else [0.0] * len(fq)
         rate = ctx["fx"].get(k)
         if not rate:
-            eur = sum(x[2] for x in ka.values()); ocs = sum(x[3] for x in ka.values())
+            eur = ocs = 0.0
+            for x in ka.values():
+                eur += x[2]
+                ocs += x[3]
             r0 = eur / ocs if eur and ocs else 1.0 if (a["oc"] or "").upper() == "EUR" else 0.0
             rate = [r0] * len(fq)
-        ref = latest or next((x for x in [*kc.values(), *kp.values()] if x), 0.0)
+        ref = latest or next((x for x in kc.values() if x), 0.0) or next((x for x in kp.values() if x), 0.0)
         ref_eur = 0.0 if ref else ctx.get("gli_ref", {}).get((a["gli_code"], a["uom"]), 0.0)   # same GLI elsewhere, EUR
         fc_spend = impact = ovr_impact = exposure = miss_vol = 0.0
         demand_q = priced_q = 0
@@ -322,10 +357,12 @@ class Cockpit:
             if m is not None and (qoq_max is None or abs(m) > abs(qoq_max)):
                 qoq_max = m
             before = p
-        both = [i for i in range(len(fq)) if fp[i] and kp.get(fq[i])]
-        w = [vols[i] for i in both] if any(vols[i] for i in both) else [1.0] * len(both)
-        den = sum(kp[fq[i]] * wi for i, wi in zip(both, w))
-        coc_pct = sum(fp[i] * wi for i, wi in zip(both, w)) / den - 1 if den else None
+        coc_pct = None
+        if kp:
+            both = [i for i in range(len(fq)) if fp[i] and kp.get(fq[i])]
+            w = [vols[i] for i in both] if any(vols[i] for i in both) else [1.0] * len(both)
+            den = sum(kp[fq[i]] * wi for i, wi in zip(both, w))
+            coc_pct = sum(fp[i] * wi for i, wi in zip(both, w)) / den - 1 if den else None
         if miss_any:
             flags.add("missing")
             flags.add("missing_demand" if miss_demand else "missing_nodemand")
@@ -336,18 +373,12 @@ class Cockpit:
         return {
             **{c: a[c] for c in ATTRS},
             "tier": "Top" if "TOP" in cls else "Tail" if "TAIL" in cls else "",
-            "new": not any(ka.get(q, (0,))[0] for q in hist),
-            "spend_4q": sum(ka.get(q, (0, 0, 0))[2] for q in hist),
-            "volume_4q": sum(ka.get(q, (0,))[0] for q in hist),
+            "new": is_new, "spend_4q": spend_4q, "volume_4q": volume_4q,
             "latest_actual": latest, "latest_q": latest_q,
-            "price": price, "src": src, "origin": [*([None] * len(hist)), *fo],
-            "cpe": [kc.get(q) for q in quarters],
-            "prev": [kp.get(q) for q in quarters],
-            "override": [ko.get(q) for q in quarters],
-            "calc": [*([0.0] * len(hist)), *calc],
-            "vol": [*([None] * len(hist)), *[kv.get(q) for q in fq]],     # None: no volume loaded
-            "rate": [*([0.0] * len(hist)), *rate],
-            "fc_volume": sum(vols) if any(q in kv for q in fq) else None, "qoq_max": qoq_max, "coc_pct": coc_pct,
+            "price": price, "src": src, "fo": fo,
+            # the per-quarter detail is built only for the rows shown or downloaded (_detail)
+            "_kc": kc, "_kp": kp, "_ko": ko, "_kv": kv, "_rate": rate, "_calc": calc, "_hist": hist, "_fq": fq,
+            "fc_volume": (sum(vols) if any(q in kv for q in fq) else None) if kv else None, "qoq_max": qoq_max, "coc_pct": coc_pct,
             "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,
             "exposure": exposure, "exposure_valued": bool(ref or ref_eur),
             "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,
@@ -369,8 +400,10 @@ class Cockpit:
                     d.pop(c["quarter"], None)
                 else:
                     d[c["quarter"]] = c["new"]
-            for k in {c["key"] for c in changes}:
+            ks = {c["key"] for c in changes}
+            for k in ks:
                 res["rows"][k] = self._row(ctx, res["rows"][k])
+            self._changed(res, ks)
             for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:
                 del self._cache[other]
 
@@ -397,6 +430,7 @@ class Cockpit:
                 else:
                     ctx["rev"].pop(k, None)
                 res["rows"][k] = self._row(ctx, res["rows"][k])
+            self._changed(res, changed)
         return changed
 
     # ----- exceptions with limits -----
@@ -404,13 +438,13 @@ class Cockpit:
     def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:
         f = set(r["flags"])
         before = r["latest_actual"]
-        for i in range(nh, len(r["price"])):
-            p = r["price"][i]
-            m = _rel(p, before)
-            if m is not None and abs(m) > qoq_lim:
+        kp, fq, price = r["_kp"], r["_fq"], r["price"]
+        for i, q in enumerate(fq):
+            p = price[nh + i]
+            if before and p and abs(p / before - 1) > qoq_lim:
                 f.add("qoq")
-            c = _rel(p, r["prev"][i])
-            if c is not None and abs(c) > coc_lim:
+            c = kp.get(q) if kp else None
+            if c and p and abs(p / c - 1) > coc_lim:
                 f.add("coc")
             before = p
         if r["reviewed_by"] or "override" in f:
@@ -429,16 +463,23 @@ class Cockpit:
         nh = len(res["actualised"])
         filters = {k: v for k, v in (filters or {}).items() if k in FILTERS and v}
         terms = [t for t in q.lower().split() if t]
-
+        with self._lock:
+            fc = res.setdefault("flags", {}).setdefault((qoq_limit, coc_limit), {})   # flags per limits, kept
+        fl = list(filters.items())
         base = []           # keys that pass the attribute filters (the KPIs count these)
-        for r in res["rows"].values():
-            if any((r[k] or "") != v for k, v in filters.items()):
+        for k, r in res["rows"].items():
+            if fl and any((r[a] or "") != v for a, v in fl):
                 continue
             if terms:
-                hay = " ".join(str(r[c] or "") for c in ATTRS).lower()
+                hay = r.get("_hay")
+                if hay is None:
+                    hay = r["_hay"] = " ".join(str(r[c] or "") for c in ATTRS).lower()
                 if not all(t in hay for t in terms):
                     continue
-            base.append((r, self._flags(r, nh, qoq_limit, coc_limit)))
+            f = fc.get(k)
+            if f is None:
+                f = fc[k] = self._flags(r, nh, qoq_limit, coc_limit)
+            base.append((r, f))
         shown = [(r, f) for r, f in base
                  if (not exception or exception in f)
                  and (not source or source in r["src"][nh:])
@@ -446,21 +487,58 @@ class Cockpit:
                  and (not status or (status == "new") == r["new"])]
         return res, nh, filters, base, shown
 
+    def _query(self, cycle: str, filters, q: str, exception: str, source: str, tier: str, status: str, sort: str,
+               qoq_limit: float, coc_limit: float, figures: bool = True):
+        """The keys for one set of filters, sorted, with the KPIs: kept until something changes, so paging, going back
+        to a filter and downloading do not calculate again."""
+        res = self.compute(cycle) if cycle in self.cycles() else None
+        fkey = (tuple(sorted((k, v) for k, v in (filters or {}).items() if k in FILTERS and v)), q, exception, source,
+                tier, status, sort, qoq_limit, coc_limit)
+        if res is not None:
+            with self._lock:
+                hit = res.setdefault("queries", {}).get(fkey)
+            if hit and (hit["kpi"] is not None or not figures):
+                return res, len(res["actualised"]), dict(fkey[0]), hit
+        res, nh, filters, base, shown = self._select(cycle, filters, q, exception, source, tier, status, qoq_limit,
+                                                     coc_limit)
+        self._sort(shown, sort)
+        hit = {"shown": shown, "kpi": None, "summary": None, "mix": None}
+        if figures:
+            # the figures depend on the attribute filters, search and limits only, not on focus or sort
+            bkey = (fkey[0], q, qoq_limit, coc_limit)
+            with self._lock:
+                fig = res.setdefault("figures", {}).get(bkey)
+            if fig is None:
+                kpi, mix = self._kpis(base, nh)
+                fig = {"kpi": kpi, "mix": mix, "summary": self._summary(base)}
+                with self._lock:
+                    res["figures"][bkey] = fig
+                    while len(res["figures"]) > 16:
+                        res["figures"].pop(next(iter(res["figures"])))
+            hit.update(fig)
+        with self._lock:
+            qs = res.setdefault("queries", {})
+            qs[fkey] = hit
+            while len(qs) > 16:                                   # keep the most recent ones
+                qs.pop(next(iter(qs)))
+        return res, nh, filters, hit
+
+    def _changed(self, res: dict, keys) -> None:
+        """Rows of these keys were recalculated: drop what was kept for them."""
+        for fc in res.get("flags", {}).values():
+            for k in keys:
+                fc.pop(k, None)
+        res.get("queries", {}).clear()
+        res.get("figures", {}).clear()
+
     # ----- the screen -----
     def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
              source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
              qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
-        res, nh, filters, base, shown = self._select(cycle, filters, q, exception, source, tier, status, qoq_limit,
-                                                     coc_limit)
-        kpi = self._kpis(base)
-        summary = self._summary(base)
-        self._sort(shown, sort)
+        res, nh, filters, qr = self._query(cycle, filters, q, exception, source, tier, status, sort, qoq_limit, coc_limit)
+        shown, kpi, summary, mix = qr["shown"], qr["kpi"], qr["summary"], qr["mix"]
         limit = max(1, min(int(limit), 200))
         page = shown[max(0, offset): offset + limit]
-        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
-        for r, _ in base:
-            for s in r["src"][nh:]:
-                mix[s] += 1
         return {
             "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
             "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
@@ -495,35 +573,56 @@ class Cockpit:
             shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))
 
     @staticmethod
+    def _detail(r: dict, name: str) -> list:
+        """A per-quarter list over all quarters (actualised + forecast) for one row."""
+        hist, fq = r["_hist"], r["_fq"]
+        nh = len(hist)
+        if name == "origin":
+            return [*([None] * nh), *r["fo"]]
+        if name == "calc":
+            return [*([0.0] * nh), *r["_calc"]]
+        if name == "rate":
+            return [*([0.0] * nh), *r["_rate"]]
+        if name == "vol":
+            kv = r["_kv"]
+            return [*([None] * nh), *[kv.get(q) for q in fq]]           # None: no volume loaded
+        d = {"cpe": r["_kc"], "prev": r["_kp"], "override": r["_ko"]}[name]
+        return [d.get(q) for q in (*hist, *fq)]
+
+    @staticmethod
     def _out(r: dict, f: set[str]) -> dict:
         return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": STATUS[r["new"]],
                 "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
-                "latest_q": r["latest_q"], "price": r["price"], "src": r["src"], "origin": r["origin"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
-                "calc": r["calc"], "vol": r["vol"], "rate": r["rate"], "fc_volume": r["fc_volume"],
+                "latest_q": r["latest_q"], "price": r["price"], "src": r["src"],
+                **{n: Cockpit._detail(r, n) for n in ("origin", "cpe", "prev", "override", "calc", "vol", "rate")},
+                "fc_volume": r["fc_volume"],
                 "qoq_max": r["qoq_max"], "coc_pct": r["coc_pct"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
                 "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),
                 "exposure_valued": r["exposure_valued"], "exposure_basis": r["exposure_basis"], "missing_volume": r["missing_volume"],
                 "reviewed_by": list(r["reviewed_by"]) if r["reviewed_by"] else None, "flags": sorted(f)}
 
     @staticmethod
-    def _kpis(base: list[tuple[dict, set[str]]]) -> list[dict]:
-        groups = [
-            ("Total lines", lambda r, f: True),
-            (STATUS[True], lambda r, f: r["new"]),
-            (STATUS[False], lambda r, f: not r["new"]),
-            ("Top lines", lambda r, f: r["tier"] == "Top"),
-            ("Tail lines", lambda r, f: r["tier"] == "Tail"),
-            ("QoQ exception", lambda r, f: "qoq" in f),
-            ("CoC exception", lambda r, f: "coc" in f),
-            ("Missing price", lambda r, f: "missing" in f),
-            ("Overridden", lambda r, f: "override" in f),
-        ]
-        out = []
-        for name, test in groups:
-            hit = [r for r, f in base if test(r, f)]
-            out.append({"name": name, "lines": len(hit), "spend_4q": round(sum(r["spend_4q"] for r in hit), 2),
-                        "fc_spend": round(sum(r["fc_spend"] for r in hit), 2)})
-        return out
+    def _kpis(base: list[tuple[dict, set[str]]], nh: int) -> tuple[list[dict], dict[str, int]]:
+        """Line counts and spend per group, and how often each price source is used, in one pass."""
+        names = ["Total lines", STATUS[True], STATUS[False], "Top lines", "Tail lines", "QoQ exception", "CoC exception",
+                 "Missing price", "Overridden"]
+        n = [0] * 9
+        s4 = [0.0] * 9
+        fc = [0.0] * 9
+        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
+        for r, f in base:
+            hit = (True, r["new"], not r["new"], r["tier"] == "Top", r["tier"] == "Tail", "qoq" in f, "coc" in f,
+                   "missing" in f, "override" in f)
+            a, b = r["spend_4q"], r["fc_spend"]
+            for i, h in enumerate(hit):
+                if h:
+                    n[i] += 1
+                    s4[i] += a
+                    fc[i] += b
+            for x in r["src"][nh:]:
+                mix[x] += 1
+        return [{"name": names[i], "lines": n[i], "spend_4q": round(s4[i], 2), "fc_spend": round(fc[i], 2)}
+                for i in range(9)], mix
 
     @staticmethod
     def _summary(base: list[tuple[dict, set[str]]]) -> dict:
@@ -625,7 +724,7 @@ class Cockpit:
             if p is not None and p <= 0:
                 err(k, q, r, "a price must be above zero (write 'remove' to go back to the calculated price).")
                 continue
-            old = res["rows"][k]["override"][res["quarters"].index(q)]
+            old = res["rows"][k]["_ko"].get(q)
             if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
                 continue
             changes.append({"key": k, "quarter": q, "old": old, "new": p})
@@ -684,19 +783,19 @@ class Cockpit:
             moved = [not edited[i] and abs(a["price"][nh + i] - b["price"][nh + i]) > 1e-12 for i in range(len(fq))]
             cells += sum(edited)
             downstream += sum(moved)
-            spend = lambda r: [r["price"][nh + i] * (r["vol"][nh + i] or 0) * r["rate"][nh + i]  # noqa: E731
-                               if r["src"][nh + i] != "Missing" else 0.0 for i in range(len(fq))]
+            spend = lambda r: [r["price"][nh + i] * (r["_kv"].get(q) or 0) * r["_rate"][i]  # noqa: E731
+                               if r["src"][nh + i] != "Missing" else 0.0 for i, q in enumerate(fq)]
             for x, y in (("spend", "fc_spend"), ("impact", "impact"), ("ovr", "ovr_impact")):
                 tot[f"{x}_before"] += b[y]
                 tot[f"{x}_after"] += a[y]
             keys.append({"key": k, "description": b["description"], "oc": b["oc"], "uom": b["uom"],
                          "before": b["price"][nh:], "after": a["price"][nh:], "src_before": b["src"][nh:],
-                         "src_after": a["src"][nh:], "edited": edited, "downstream": moved, "vol": b["vol"][nh:],
+                         "src_after": a["src"][nh:], "edited": edited, "downstream": moved, "vol": [b["_kv"].get(q) for q in fq],
                          "spend_q_before": spend(b), "spend_q_after": spend(a),
                          "spend_before": round(b["fc_spend"], 2), "spend_after": round(a["fc_spend"], 2),
                          "impact_before": round(b["impact"], 2), "impact_after": round(a["impact"], 2),
                          "ovr_before": round(b["ovr_impact"], 2), "ovr_after": round(a["ovr_impact"], 2),
-                         "no_volume": not any(x for x in b["vol"][nh:] if x)})
+                         "no_volume": not any(b["_kv"].get(q) for q in fq)})
         keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))
         return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,
                 "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},
@@ -705,13 +804,14 @@ class Cockpit:
                 **({"rows": [{"key": c["key"], "quarter": c["quarter"], "price": "" if c["new"] is None else c["new"]}
                              for c in changes]} if with_rows else {})}
 
-    def cells(self, cycle: str, quarters: list[str], limit: int = 200_000, **select) -> dict:
+    def cells(self, cycle: str, quarters: list[str], limit: int = 500_000, **select) -> dict:
         """The current forecast price of every key in the filters for the given quarters (for a bulk change on all of
         them; the screen applies the change to its own draft)."""
-        res, nh, _f, _base, shown = self._select(cycle, select.get("filters"), select.get("q", ""),
-                                                 select.get("exception", ""), select.get("source", ""),
-                                                 select.get("tier", ""), select.get("status", ""),
-                                                 select.get("qoq_limit", DEFAULT_LIMIT), select.get("coc_limit", DEFAULT_LIMIT))
+        res, nh, _f, qr = self._query(cycle, select.get("filters"), select.get("q", ""), select.get("exception", ""),
+                                      select.get("source", ""), select.get("tier", ""), select.get("status", ""), "key",
+                                      select.get("qoq_limit", DEFAULT_LIMIT), select.get("coc_limit", DEFAULT_LIMIT),
+                                      figures=False)
+        shown = qr["shown"]
         qs = [q for q in res["forecast"] if q in set(quarters)]
         if len(shown) * len(qs) > limit:
             raise InputError(f"That is {len(shown) * len(qs):,} prices, more than {limit:,} at once: narrow the filters.")
@@ -779,11 +879,10 @@ class Cockpit:
         sort = kw.pop("sort", "spend")
         for k in ("offset", "limit"):
             kw.pop(k, None)
-        res, nh, _f, _base, shown = self._select(cycle, kw.get("filters"), kw.get("q", ""), kw.get("exception", ""),
-                                                 kw.get("source", ""), kw.get("tier", ""), kw.get("status", ""),
-                                                 kw.get("qoq_limit", DEFAULT_LIMIT), kw.get("coc_limit", DEFAULT_LIMIT))
-        self._sort(shown, sort)
-        return res, [self._out(r, f) for r, f in shown]
+        res, _nh, _f, qr = self._query(cycle, kw.get("filters"), kw.get("q", ""), kw.get("exception", ""),
+                                       kw.get("source", ""), kw.get("tier", ""), kw.get("status", ""), sort,
+                                       kw.get("qoq_limit", DEFAULT_LIMIT), kw.get("coc_limit", DEFAULT_LIMIT), figures=False)
+        return res, [self._out(r, f) for r, f in qr["shown"]]
 
     def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
         """The grid for the keys in the filters (all keys without filters), one row per key."""
