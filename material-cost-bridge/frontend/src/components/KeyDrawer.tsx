@@ -219,7 +219,7 @@ function SourceTag({ s }: { s: string }) {
 function causeText(c: string): string {
   return ({
     "Code churn": "The code-churn rule sets Volume to −current spend − price impact, so the weighted-average base spend is not allocated.",
-    "Excluded by price validation": "This key failed the CoC or NMCI outlier check (Price validation tab). Its current price and spend are set to 0, so Price, FX and NMCI are 0 and the base spend shows as a Volume saving (in quarter on quarter, as Unexplained).",
+    "Excluded by price validation": "The forecast price is outside the limits for its country and category (see Check the forecast). Its current price and spend are set to 0, so Price, FX and NMCI are 0 and the base spend shows as a Volume saving (in quarter on quarter, as Unexplained).",
     "New key": "There is no comparison spend. In this mode the rules do not allocate the full change.",
     "Discontinued key": "There is no current spend. The rules do not allocate the full change in this mode.",
   } as Record<string, string>)[c] ?? "Actual spend differs slightly from actual price × volume.";

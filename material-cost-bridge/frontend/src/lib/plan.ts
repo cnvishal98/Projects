@@ -60,7 +60,6 @@ export interface PlanApi {
   remove(name: string, row: Row, reason: string, a: Actor): Promise<unknown>;
   flags(cycle: string): Promise<Flags>;
   act(cycle: string, action: string, a: Actor, note?: string): Promise<unknown>;
-  newCycle(body: { cycle: string; cycle_month: string; actualised_quarters: number; copy_from: string }, a: Actor): Promise<{ copied: Record<string, number> }>;
   audit(): Promise<AuditRec[]>;
 }
 
@@ -92,7 +91,6 @@ export const httpPlan: PlanApi = {
   remove: (name, row, reason, a) => fetch(`/api/tables/${name}/delete`, { method: "POST", headers: h(a), body: JSON.stringify({ row, reason }) }).then((r) => json(r)),
   flags: (cycle) => fetch(`/api/cycles/${cycle}/flags`).then((r) => json(r)),
   act: (cycle, action, a, note) => fetch(`/api/cycles/${cycle}/action`, { method: "POST", headers: h(a), body: JSON.stringify({ action, note }) }).then((r) => json(r)),
-  newCycle: (body, a) => fetch("/api/cycles", { method: "POST", headers: h(a), body: JSON.stringify(body) }).then((r) => json(r)),
   audit: () => fetch("/api/audit").then((r) => json(r)),
 };
 
@@ -137,7 +135,6 @@ export function browserPlan(call: Call, ready: () => boolean, snapshot: () => Pr
       return f;
     }),
     act: (cycle, action, a, note) => call("act", { cycle, action, note, ...who(a) }),
-    newCycle: (body, a) => call("new_cycle", { ...body, ...who(a) }) as Promise<{ copied: Record<string, number> }>,
     audit: () => read(() => call("audit") as Promise<AuditRec[]>, async () => (await snapshot()).audit),
   };
 }

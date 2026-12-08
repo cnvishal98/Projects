@@ -1,4 +1,4 @@
-import { Cpu, Database, Loader2, Monitor, Moon, Sun, UserRound } from "lucide-react";
+import { ArrowRight, Cpu, Database, History, Home, Loader2, Monitor, Moon, Sun, UserRound } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Button, cx } from "./components/ui";
 import { Toasts, type Toast } from "./components/plan-ui";
@@ -6,31 +6,28 @@ import { plan, source } from "./lib/data";
 import { engineStatus, onEngine, startEngine, type EngineStatus } from "./lib/engine";
 import { type Actor, type WorkspaceInfo } from "./lib/plan";
 import { Ctx, type PlanCtx } from "./lib/planCtx";
+import { nextStep, STEPS } from "./lib/steps";
 import BridgePage from "./pages/Bridge";
+import HomePage from "./pages/Home";
 
-const CyclesPage = lazy(() => import("./pages/Cycles"));
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
-const PriceChecksPage = lazy(() => import("./pages/PriceChecks"));
+const ReviewPage = lazy(() => import("./pages/Review"));
+const ClosePage = lazy(() => import("./pages/Close"));
 const AuditPage = lazy(() => import("./pages/Audit"));
 const MasterDataPage = lazy(() => import("./pages/MasterData"));
 
-const TABS = [
-  { id: "master", label: "Data" },
-  { id: "cycles", label: "Cycles" },
-  { id: "input", label: "Buyer input" },
-  { id: "prices", label: "Price validation" },
-  { id: "bridge", label: "Bridge" },
-  { id: "audit", label: "Audit log" },
-] as const;
-// reachable by link only: the inputs the calculation still uses (demo data) until it reads the Data screen's tables
-const HIDDEN = [{ id: "data", label: "Calculation inputs" }] as const;
-type Tab = (typeof TABS)[number]["id"] | (typeof HIDDEN)[number]["id"];
+// home, the five steps of the cycle, and the audit log; "data" (the inputs the calculation still reads, demo data,
+// until it reads the Data screen's tables) is reachable by link only
+const PAGES = ["home", ...STEPS.map((s) => s.id), "audit", "data"] as const;
+type Tab = (typeof PAGES)[number];
+const ALIAS: Record<string, Tab> = { bridge: "reports", prices: "review", cycles: "close" };
 const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
-  return ([...TABS, ...HIDDEN].find((t) => t.id === h)?.id ?? (DEMO ? "cycles" : "master")) as Tab;
+  if (ALIAS[h]) return ALIAS[h];
+  return ((PAGES as readonly string[]).includes(h) ? h : "home") as Tab;
 };
 // No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {
@@ -74,7 +71,7 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 9000 : 4500);
   }, []);
   const setActor = (a: Actor) => { setActorState(a); try { localStorage.setItem("mcb-actor", JSON.stringify(a)); } catch { /* ignore */ } };
-  const go = (t: Tab) => { location.hash = t; setTab(t); };
+  const go = (t: Tab) => { location.hash = t; setTab(t); scrollTo({ top: 0 }); };
 
   const ctx: PlanCtx = useMemo(() => ({
     actor, info, cycle, setCycle, rev, refresh: () => setRev((r) => r + 1), toast, go: (t: string) => go(t as Tab),
@@ -99,37 +96,70 @@ export default function App() {
               <ThemeToggle />
             </div>
           </div>
-          <nav aria-label="Sections" className="mx-auto flex max-w-[1440px] gap-1 overflow-x-auto px-3 sm:px-5">
-            {TABS.map((t) => (
-              <a key={t.id} href={`#${t.id}`} onClick={(e) => { e.preventDefault(); go(t.id); }} aria-current={tab === t.id ? "page" : undefined}
-                className={cx("relative shrink-0 whitespace-nowrap px-3 py-2.5 text-[13.5px] font-medium transition-colors",
-                  tab === t.id ? "text-ink after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-ink" : "text-muted hover:text-ink")}>
-                {t.label}
-              </a>
+          <nav aria-label="Steps of the forecast cycle" className="mx-auto flex max-w-[1440px] items-center gap-1 overflow-x-auto px-3 sm:px-5">
+            <NavLink on={tab === "home"} onClick={() => go("home")}><Home className="size-4" /><span className="sr-only sm:not-sr-only">Home</span></NavLink>
+            <span aria-hidden className="mx-1 h-5 w-px shrink-0 bg-line" />
+            {STEPS.map((s, i) => (
+              <span key={s.id} className="flex shrink-0 items-center">
+                <NavLink on={tab === s.id} onClick={() => go(s.id)}>
+                  <span className={cx("grid size-5 place-items-center rounded-full text-[11px] font-semibold", tab === s.id ? "bg-ink text-surface" : "bg-surface-3 text-ink-2")}>{s.n}</span>
+                  {s.short}
+                </NavLink>
+                {i < STEPS.length - 1 && <ArrowRight aria-hidden className="size-3.5 shrink-0 text-line-strong" />}
+              </span>
             ))}
+            <span className="flex-1" />
+            <NavLink on={tab === "audit"} onClick={() => go("audit")}><History className="size-4" />Audit log</NavLink>
           </nav>
         </header>
 
         {DEMO && eng.state !== "ready" && <EngineBanner s={eng} />}
         {!DEMO && <UpdateBanner />}
 
-        {tab === "bridge" ? <BridgePage rev={rev} /> : (
+        {tab === "reports" ? <BridgePage rev={rev} /> : (
           <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
+                {tab === "home" && <HomePage />}
                 {tab === "master" && <MasterDataPage />}
-                {tab === "cycles" && <CyclesPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
-                {tab === "prices" && <PriceChecksPage />}
+                {tab === "review" && <ReviewPage />}
+                {tab === "close" && <ClosePage />}
                 {tab === "audit" && <AuditPage />}
               </Suspense>
             )}
           </main>
         )}
+        {(["master", "input", "reports"] as Tab[]).includes(tab) && <NextStep from={tab} onGo={(t) => go(t as Tab)} />}
         <Toasts items={toasts} onClose={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
       </div>
     </Ctx.Provider>
+  );
+}
+
+function NavLink({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button onClick={onClick} aria-current={on ? "page" : undefined}
+      className={cx("relative flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-2.5 text-[13.5px] font-medium transition-colors",
+        on ? "text-ink after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-ink" : "text-muted hover:text-ink")}>
+      {children}
+    </button>
+  );
+}
+
+/** Where to go once this step is done. */
+function NextStep({ from, onGo }: { from: string; onGo: (t: string) => void }) {
+  const n = nextStep(from);
+  if (!n) return null;
+  return (
+    <div className="mx-auto max-w-[1440px] px-4 pb-8 sm:px-6">
+      <button onClick={() => onGo(n.id)} className="card flex w-full items-center justify-between gap-3 px-5 py-4 text-left hover:border-ink/40">
+        <span><span className="block text-[12px] text-muted">Next step</span>
+          <span className="text-[15px] font-semibold">{n.n}. {n.title}</span> <span className="text-[13px] text-ink-2">· {n.what}</span></span>
+        <ArrowRight className="size-5 shrink-0" />
+      </button>
+    </div>
   );
 }
 

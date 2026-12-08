@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { eur, pct } from "../lib/format";
-import { NMCI_HELP, NMCI_LABEL, NMCI_PARTS, nmciPart, type Line, type Mode, type NmciPart, type SignMode } from "../lib/types";
+import { MODE_LABEL, NMCI_HELP, NMCI_LABEL, NMCI_PARTS, nmciPart, type Line, type Mode, type NmciPart, type SignMode } from "../lib/types";
 import { cx } from "./ui";
 
 
