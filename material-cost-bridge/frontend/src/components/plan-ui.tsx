@@ -1,5 +1,5 @@
-import { Check, CircleAlert, CircleCheck, Info, Loader2, Lock, X } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { Check, ChevronDown, CircleAlert, CircleCheck, Download, Info, Loader2, Lock, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { STATE_LABEL, STATE_ORDER, type State } from "../lib/plan";
 import { usePlan } from "../lib/planCtx";
 import { cx } from "./ui";
@@ -120,4 +120,32 @@ export function fmtTime(t: string | null | undefined) {
   if (!t) return "";
   const d = new Date(t);
   return isNaN(+d) ? t : d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+/** "Download" with a choice of Excel or CSV. `url` is an /api/download/... address without the format. */
+export function DownloadMenu({ url, label = "Download", csv = true }: { url: string; label?: string; csv?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    addEventListener("mousedown", close);
+    return () => removeEventListener("mousedown", close);
+  }, [open]);
+  const href = (f: string) => `${url}${url.includes("?") ? "&" : "?"}format=${f}`;
+  const btn = "inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-line-strong bg-surface px-3 text-[13px] font-medium hover:bg-surface-2";
+  if (!csv) return <a href={href("xlsx")} download className={btn}><Download className="size-4" />{label}</a>;
+  return (
+    <div ref={box} className="relative inline-block">
+      <button type="button" className={btn} onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="menu">
+        <Download className="size-4" />{label}<ChevronDown className="size-3.5 text-muted" />
+      </button>
+      {open && (
+        <div role="menu" className="absolute right-0 z-40 mt-1 w-44 overflow-hidden rounded-[10px] border border-line bg-surface py-1 shadow-lg">
+          <a role="menuitem" href={href("xlsx")} download onClick={() => setOpen(false)} className="block px-3 py-2 text-[13px] hover:bg-surface-2">Excel (.xlsx)</a>
+          <a role="menuitem" href={href("csv")} download onClick={() => setOpen(false)} className="block px-3 py-2 text-[13px] hover:bg-surface-2">CSV (.csv)</a>
+        </div>
+      )}
+    </div>
+  );
 }

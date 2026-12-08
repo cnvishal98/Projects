@@ -6,7 +6,7 @@ testpaths = ["tests"]
 name = "material-cost-bridge"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["pandas>=2.2", "numpy", "fastapi", "uvicorn", "python-multipart"]
+dependencies = ["pandas>=2.2", "numpy", "fastapi", "uvicorn", "python-multipart", "openpyxl"]
 
 [project.optional-dependencies]
 dev = ["pytest", "httpx"]

@@ -10,7 +10,7 @@ if "%PY%"=="" goto nopython
 if not exist .venv\Scripts\python.exe (
   echo Setting up for the first time: downloading about 30 MB from pypi.org. You will see progress below; it takes 1 to 5 minutes.
   %PY% -m venv .venv || goto failed
-  .venv\Scripts\python.exe -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart || goto failed
+  .venv\Scripts\python.exe -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart openpyxl || goto failed
 )
 .venv\Scripts\python.exe run_local.py
 pause

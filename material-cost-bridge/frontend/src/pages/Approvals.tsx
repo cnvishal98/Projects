@@ -1,6 +1,6 @@
 import { Check, Undo2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Busy, CyclePicker, fmtTime, Gate, inputCls, PageTitle, StateChip } from "../components/plan-ui";
+import { Busy, CyclePicker, DownloadMenu, fmtTime, Gate, inputCls, PageTitle, StateChip } from "../components/plan-ui";
 import { Button, Segmented, cx } from "../components/ui";
 import { plan } from "../lib/data";
 import { eur } from "../lib/format";
@@ -49,7 +49,10 @@ export default function ApprovalsPage() {
     <>
       <PageTitle title="Price approvals"
         sub="Forecast prices outside the limits for their country and category (cycle-on-cycle % or NMCI). Until approved, a flagged price is left out of the bridge. Approve it, or send it back to the buyer with a note."
-        right={<CyclePicker />} />
+        right={<div className="flex flex-wrap items-center gap-2">
+          {plan.kind === "api" && <DownloadMenu url={`/api/download/flags/${encodeURIComponent(c.cycle)}`} />}
+          <CyclePicker />
+        </div>} />
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <span className="flex items-center gap-2 text-[13.5px]"><span className="text-muted">{c.cycle} is</span><StateChip state={c.state} /></span>

@@ -12,7 +12,7 @@ if [ -z "$PY" ]; then
 fi
 if [ ! -x .venv/bin/python ]; then
   echo "Setting up for the first time: downloading about 30 MB from pypi.org. You will see progress below; it takes 1 to 5 minutes."
-  if ! { "$PY" -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart; }; then
+  if ! { "$PY" -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check --progress-bar on --only-binary=:all: --timeout 20 --retries 2 "pandas>=2.2" numpy fastapi uvicorn python-multipart openpyxl; }; then
     echo "Setup did not finish. If your company network blocks pypi.org, ask IT to allow it, then try again."
     rm -rf .venv; read -r -p "Press Return to close."; exit 1
   fi

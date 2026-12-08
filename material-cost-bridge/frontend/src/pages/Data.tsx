@@ -1,8 +1,8 @@
 import { AllCommunityModule, ModuleRegistry, type ColDef } from "ag-grid-community";
 import { AgGridReact } from "ag-grid-react";
-import { CircleAlert, Copy, Download, FileUp, Loader2, Search } from "lucide-react";
+import { CircleAlert, Copy, FileUp, Loader2, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Busy, fmtTime, Gate, Modal, PageTitle, StateChip } from "../components/plan-ui";
+import { Busy, fmtTime, Gate, Modal, PageTitle, StateChip, DownloadMenu } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
 import { UploadDialog } from "../components/UploadDialog";
 import { plan, source } from "../lib/data";
@@ -69,8 +69,11 @@ export default function DataPage() {
   return (
     <>
       <PageTitle title="Data"
-        sub="Every input table of the model. Load a CSV for any table: it is checked and you see exactly what changes before it is saved. Who can load each table, and when, follows the cycle stage."
-        right={source.kind === "api" ? <Button icon={<FileUp className="size-4" />} onClick={() => setZip(true)}>Replace everything from a .zip</Button> : undefined} />
+        sub="Every input table of the model. Load an Excel or CSV file for any table: it is checked and you see exactly what changes before it is saved. Who can load each table, and when, follows the cycle stage."
+        right={source.kind === "api" ? <div className="flex flex-wrap gap-2">
+          <DownloadMenu url="/api/download/all" label="Download everything" csv={false} />
+          <Button icon={<FileUp className="size-4" />} onClick={() => setZip(true)}>Replace everything</Button>
+        </div> : undefined} />
 
       <div className="grid gap-5 lg:grid-cols-[300px_minmax(0,1fr)]">
         <nav aria-label="Tables" className="card h-max overflow-hidden">
@@ -98,7 +101,7 @@ export default function DataPage() {
               <div className="min-w-0">
                 <h2 className="text-[17px] font-semibold tracking-tight">{t.label}</h2>
                 <p className="mt-0.5 text-[12.5px] text-muted">
-                  <span className="font-mono">{t.name}.csv</span> · owned by {t.owners.map((o) => ROLE_LABEL[o]).join(", ")}
+                  <span className="font-mono">{t.name}</span> · owned by {t.owners.map((o) => ROLE_LABEL[o]).join(", ")}
                   {t.last_change && <> · last changed {fmtTime(t.last_change.time)} by {t.last_change.user}</>}
                 </p>
               </div>
@@ -110,10 +113,10 @@ export default function DataPage() {
                   </select>
                 )}
                 <Button icon={<Copy className="size-4" />} onClick={copyCsv} title="Copy this table as CSV">Copy CSV</Button>
-                {source.kind === "api" && <a href={`/api/tables/${t.name}.csv${cyc ? `?cycle=${cyc}` : ""}`} className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-line-strong bg-surface px-3 text-[13px] font-medium shadow-card hover:bg-surface-2"><Download className="size-4" />Download</a>}
+                {source.kind === "api" && <DownloadMenu url={`/api/download/table/${t.name}${cyc ? `?cycle=${encodeURIComponent(cyc)}` : ""}`} />}
                 <Button variant="primary" icon={loading ? <Loader2 className="size-4 animate-spin" /> : <FileUp className="size-4" />} onClick={() => file.current?.click()} disabled={!can || loading}
                   title={can ? undefined : `Only ${t.owners.map((o) => ROLE_LABEL[o]).join(" or ")} can load this table`}>Load a file</Button>
-                <input ref={file} type="file" accept=".csv,text/csv" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
+                <input ref={file} type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
               </div>
             </div>
             <div className="px-5 pt-3">

@@ -82,7 +82,8 @@ export const httpPlan: PlanApi = {
   workspace: () => fetch("/api/workspace").then((r) => json(r)),
   tables: () => fetch("/api/tables").then((r) => json(r)),
   table: (name, cycle) => fetch(`/api/tables/${name}${q(cycle)}`).then((r) => json(r)),
-  csv: (name, cycle) => fetch(`/api/tables/${name}.csv${q(cycle)}`).then((r) => r.text()),
+  csv: (name, cycle) => fetch(`/api/download/table/${name}?format=csv${cycle ? `&cycle=${encodeURIComponent(cycle)}` : ""}`)
+    .then((r) => r.text()).then((t) => t.replace(/^\uFEFF/, "")),
   preview: (name, file, a) => {
     const fd = new FormData(); fd.append("file", file);
     return fetch(`/api/tables/${name}/preview`, { method: "POST", body: fd, headers: { "X-User": a.user, "X-Role": a.role } }).then((r) => json(r));

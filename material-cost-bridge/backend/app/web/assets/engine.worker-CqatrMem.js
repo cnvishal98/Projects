@@ -1,4 +1,298 @@
-(function(){var e=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
+(function(){var e=`"""PostgreSQL storage for the planning workspace.
+
+Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads
+stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a
+stage change) runs inside \`atomic()\`: its writes are committed together or not at all.
+
+Schema (created on first connect; \`mcb_schema\` records its version):
+    mcb_table   one row per input table: name, column order, when and how many rows
+    mcb_row     the table's rows, one JSONB object per row ({"column": "value"}), in their original order
+    mcb_doc     small JSON documents: cycle stages and history, reviews, frozen results, settings
+    mcb_log     append-only logs (the audit log), one JSONB record per entry
+
+Connection: MCB_DATABASE_URL, e.g. postgresql://user:password@host:5432/dbname (keep it in backend/.env, git-ignored).
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from contextlib import contextmanager
+
+import pandas as pd
+
+SCHEMA_VERSION = 1
+DDL = """
+CREATE TABLE IF NOT EXISTS mcb_schema (version int NOT NULL);
+CREATE TABLE IF NOT EXISTS mcb_table (
+    name        text PRIMARY KEY,
+    columns     jsonb NOT NULL,
+    row_count   int NOT NULL,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS mcb_row (
+    table_name  text NOT NULL REFERENCES mcb_table(name) ON DELETE CASCADE,
+    ord         int NOT NULL,
+    data        jsonb NOT NULL,
+    PRIMARY KEY (table_name, ord)
+);
+CREATE TABLE IF NOT EXISTS mcb_doc (
+    name        text PRIMARY KEY,
+    body        jsonb NOT NULL,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS mcb_log (
+    id          bigserial PRIMARY KEY,
+    name        text NOT NULL,
+    rec         jsonb NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS mcb_log_name ON mcb_log (name, id);
+"""
+
+
+class PostgresStore:
+    def __init__(self, url: str):
+        import psycopg  # only needed when a database is configured
+
+        self._psycopg = psycopg
+        self.url = url
+        self.conn = psycopg.connect(url, autocommit=True)
+        self._lock = threading.RLock()
+        self._depth = 0
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(727001)")          # one start-up at a time creates the schema
+            cur.execute(DDL)
+            cur.execute("SELECT version FROM mcb_schema")
+            if cur.fetchone() is None:
+                cur.execute("INSERT INTO mcb_schema VALUES (%s)", (SCHEMA_VERSION,))
+            cur.execute("SELECT pg_advisory_unlock(727001)")
+        self._load()
+
+    # ----- in-memory copy -----
+    def _load(self) -> None:
+        self.tables: dict[str, str] = {}
+        self.docs: dict[str, object] = {}
+        self.logs: dict[str, list[dict]] = {}
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT name, columns FROM mcb_table")
+            cols = dict(cur.fetchall())
+            rows: dict[str, list[dict]] = {n: [] for n in cols}
+            cur.execute("SELECT table_name, data FROM mcb_row ORDER BY table_name, ord")
+            for n, d in cur:
+                rows[n].append(d)
+            for n, c in cols.items():
+                self.tables[n] = pd.DataFrame(rows[n], columns=c).fillna("").to_csv(index=False)
+            cur.execute("SELECT name, body FROM mcb_doc")
+            self.docs = {n: b for n, b in cur.fetchall()}
+            cur.execute("SELECT name, rec FROM mcb_log ORDER BY id")
+            for n, r in cur:
+                self.logs.setdefault(n, []).append(r)
+
+    # ----- transactions -----
+    @contextmanager
+    def atomic(self):
+        """Writes inside commit together; on an error they are rolled back and the memory copy is reloaded."""
+        with self._lock:
+            outer = self._depth == 0
+            if outer:
+                self.conn.execute("BEGIN")
+            self._depth += 1
+            try:
+                yield
+            except BaseException:
+                self._depth -= 1
+                if outer:
+                    self.conn.execute("ROLLBACK")
+                    self._load()
+                raise
+            self._depth -= 1
+            if outer:
+                self.conn.execute("COMMIT")
+
+    # ----- the store interface (as MemoryStore) -----
+    def clear(self) -> None:
+        with self.atomic():
+            self.conn.execute("TRUNCATE mcb_row, mcb_table, mcb_doc, mcb_log")
+        self._load()
+
+    def read_tables(self) -> dict[str, pd.DataFrame]:
+        from app.workspace import _parse
+        return {n: _parse(t) for n, t in self.tables.items()}
+
+    def write_table(self, name: str, df: pd.DataFrame) -> None:
+        df = df.astype(str)
+        recs = df.to_dict(orient="records")
+        with self.atomic(), self.conn.cursor() as cur:
+            cur.execute("""INSERT INTO mcb_table (name, columns, row_count) VALUES (%s, %s, %s)
+                           ON CONFLICT (name) DO UPDATE SET columns = EXCLUDED.columns, row_count = EXCLUDED.row_count,
+                           updated_at = now()""", (name, json.dumps(list(df.columns)), len(recs)))
+            cur.execute("DELETE FROM mcb_row WHERE table_name = %s", (name,))
+            with cur.copy("COPY mcb_row (table_name, ord, data) FROM STDIN") as cp:
+                for i, r in enumerate(recs):
+                    cp.write_row((name, i, json.dumps(r)))
+        self.tables[name] = df.to_csv(index=False)
+
+    def read_doc(self, name: str, default):
+        return json.loads(json.dumps(self.docs.get(name, default)))
+
+    def write_doc(self, name: str, obj) -> None:
+        body = json.dumps(obj)
+        with self.atomic():
+            self.conn.execute("""INSERT INTO mcb_doc (name, body) VALUES (%s, %s)
+                                 ON CONFLICT (name) DO UPDATE SET body = EXCLUDED.body, updated_at = now()""", (name, body))
+        self.docs[name] = json.loads(body)
+
+    def append(self, name: str, rec: dict) -> None:
+        with self.atomic():
+            self.conn.execute("INSERT INTO mcb_log (name, rec) VALUES (%s, %s)", (name, json.dumps(rec)))
+        self.logs.setdefault(name, []).append(json.loads(json.dumps(rec)))
+
+    def read_log(self, name: str) -> list[dict]:
+        return list(self.logs.get(name, []))
+`,t=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
+
+Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as
+"0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from datetime import date, datetime
+
+import pandas as pd
+
+from app import service
+
+_NUM = re.compile(r"-?(\\d+\\.?\\d*|\\.\\d+)([eE][-+]?\\d+)?")
+SHEET_MAX = 31
+
+
+def _cell(v):
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, (bool,)):
+        return v
+    if isinstance(v, (int, float)):
+        return v
+    s = str(v)
+    if _NUM.fullmatch(s) and not (len(s) > 1 and s[0] == "0" and s[1] != "."):   # keep leading-zero codes as text
+        try:
+            f = float(s)
+            return int(f) if f.is_integer() and "." not in s and "e" not in s.lower() and abs(f) < 1e15 else f
+        except ValueError:
+            return s
+    return s
+
+
+def sheet_name(name: str, used: set[str]) -> str:
+    base = re.sub(r"[\\[\\]:*?/\\\\]", "_", name)[:SHEET_MAX] or "Sheet"
+    n, out = 1, base
+    while out.lower() in used:
+        n += 1
+        out = f"{base[:SHEET_MAX - len(str(n)) - 1]}~{n}"
+    used.add(out.lower())
+    return out
+
+
+def to_xlsx(sheets: dict[str, pd.DataFrame], notes: list[tuple[str, str]] | None = None) -> bytes:
+    """One sheet per DataFrame, in order; \`notes\` (label, value) become an 'About' sheet at the front."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook(write_only=False)
+    wb.remove(wb.active)
+    bold, fill = Font(bold=True), PatternFill("solid", fgColor="EEF1F5")
+    if notes:
+        ws = wb.create_sheet("About")
+        for label, value in notes:
+            ws.append([label, value])
+            ws.cell(ws.max_row, 1).font = bold
+        ws.column_dimensions["A"].width = 22
+        ws.column_dimensions["B"].width = 90
+    used: set[str] = {"about"} if notes else set()
+    for name, df in sheets.items():
+        ws = wb.create_sheet(sheet_name(name, used))
+        cols = [str(c) for c in df.columns]
+        ws.append(cols)
+        for c in ws[1]:
+            c.font, c.fill = bold, fill
+        for row in df.itertuples(index=False, name=None):
+            ws.append([_cell(v) for v in row])
+        ws.freeze_panes = "A2"
+        if len(cols):
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{max(ws.max_row, 1)}"
+        for i, c in enumerate(cols, 1):
+            sample = [len(str(v)) for v in df.iloc[:200, i - 1]] if len(df) else []
+            ws.column_dimensions[get_column_letter(i)].width = min(max([len(c), *sample]) + 2, 50)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, datetime):
+        return v.date().isoformat() if v.time() == datetime.min.time() else v.isoformat(sep=" ")
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+    return str(v).strip()
+
+
+def _sheet_csv(ws) -> bytes:
+    rows = [[_text(v) for v in r] for r in ws.iter_rows(values_only=True)]
+    while rows and not any(rows[-1]):
+        rows.pop()
+    if not rows:
+        raise service.DataError(f"The sheet '{ws.title}' is empty.")
+    width = max(i + 1 for i, h in enumerate(rows[0]) if h) if any(rows[0]) else 0
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\\n")
+    for r in rows:
+        if any(r):
+            w.writerow((r + [""] * width)[:width])
+    return buf.getvalue().encode()
+
+
+def _open(raw: bytes):
+    from openpyxl import load_workbook
+    try:
+        return load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except Exception as e:  # noqa: BLE001
+        raise service.DataError(f"This doesn't look like an Excel workbook (.xlsx) that can be read ({type(e).__name__}).") from e
+
+
+def is_xlsx(filename: str) -> bool:
+    return filename.lower().endswith((".xlsx", ".xlsm"))
+
+
+def table_csv(raw: bytes, table: str, label: str = "") -> bytes:
+    """The sheet for one table: named after the table (or its label), else the only sheet, else the first one."""
+    wb = _open(raw)
+    names = [s for s in wb.sheetnames if s.lower() != "about"]
+    pick = next((s for s in names if s.lower() in {table.lower(), label.lower()[:SHEET_MAX]}), None) or (names[0] if names else None)
+    if pick is None:
+        raise service.DataError("The workbook has no sheets.")
+    return _sheet_csv(wb[pick])
+
+
+def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:
+    """Every sheet named after a known table, as CSV text (a 'Download everything' workbook loads back in)."""
+    wb = _open(raw)
+    out = {s: _sheet_csv(wb[s]) for s in wb.sheetnames if s in known}
+    if not out:
+        raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")
+    return out
+`,n=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
 server. The FastAPI routes in app/main.py call the same Workspace methods."""
 
 from __future__ import annotations
@@ -68,7 +362,7 @@ def call(op: str, args_json: str) -> str:
         return json.dumps({"ok": False, "status": 403, "error": str(e)})
     except service.DataError as e:
         return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,t=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
+`,r=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
 
 A dataset is either
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
@@ -384,7 +678,7 @@ def template_zip() -> bytes:
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
-`,n=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
+`,i=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
 planner edits, approvals of flagged prices, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
@@ -396,7 +690,10 @@ Who is acting comes in as (user, role). There is no sign-in yet, so the role is 
 from __future__ import annotations
 
 import io
+import functools
 import json
+import threading
+from contextlib import contextmanager
 import re
 import uuid
 from datetime import datetime
@@ -494,6 +791,10 @@ class MemoryStore:
     def clear(self) -> None:
         self.__init__()
 
+    @contextmanager
+    def atomic(self):
+        yield
+
     def read_tables(self) -> dict[str, pd.DataFrame]:
         return {n: _parse(t) for n, t in self.tables.items()}
 
@@ -564,6 +865,24 @@ def _same(a: str, b: str) -> bool:
 
 # ---------- the workspace ----------
 
+def _action(fn):
+    """A change to the workspace: one at a time (several people may save at once), and saved all-or-nothing."""
+    @functools.wraps(fn)
+    def run(self, *a, **kw):
+        with self._lock:
+            try:
+                with self.store.atomic():
+                    return fn(self, *a, **kw)
+            except (Denied, service.DataError):
+                raise
+            except Exception:
+                # an unexpected failure (for example the database went away): drop what is in memory, re-read storage
+                self.tables = self._read()
+                self._ds = None
+                raise
+    return run
+
+
 class Workspace:
     def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,
                  seed_state: dict | None = None):
@@ -571,6 +890,18 @@ class Workspace:
         self.store = store
         self.pending: dict[str, dict] = {}
         self._ds: service.Dataset | None = None
+        self._lock = threading.RLock()
+        with store.atomic():
+            self._seed(seed_files, source, seed_state)
+
+    def _read(self) -> dict[str, pd.DataFrame]:
+        t = self.store.read_tables()
+        for n, cols in pipeline.OPTIONAL.items():
+            t.setdefault(n, pd.DataFrame(columns=cols))
+        return t
+
+    def _seed(self, seed_files, source, seed_state) -> None:
+        store = self.store
         if not store.tables:
             demo = seed_files is None
             files = seed_files if seed_files is not None else {p.stem: p.read_bytes() for p in service.DEMO_DIR.glob("*.csv")}
@@ -580,9 +911,7 @@ class Workspace:
                     store.write_table(n, _parse(raw))
             store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
                                      "is_demo": demo, "created": now()})
-        self.tables = store.read_tables()
-        for n, cols in pipeline.OPTIONAL.items():
-            self.tables.setdefault(n, pd.DataFrame(columns=cols))
+        self.tables = self._read()
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
             st = seed_state or {c: ("buyer_input" if c == cyc[-1] else "closed") for c in cyc}
@@ -779,6 +1108,7 @@ class Workspace:
             flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")
         return errs
 
+    @_action
     def accept(self, pid: str, user: str, role: str) -> dict:
         p = self.pending.pop(pid, None)
         if p is None:
@@ -816,6 +1146,7 @@ class Workspace:
     def upsert(self, name: str, row: dict, reason: str, user: str, role: str) -> dict:
         return self.upsert_many(name, [row], reason, user, role)
 
+    @_action
     def upsert_many(self, name: str, rows: list[dict], reason: str, user: str, role: str) -> dict:
         """Add or change rows (matched on the table's natural key); one recalculation for the whole batch."""
         df = self._table(name)
@@ -860,6 +1191,7 @@ class Workspace:
             self._audit(user, role, **rec)
         return {"ok": True, "changed": len(logs)}
 
+    @_action
     def delete_row(self, name: str, match: dict, reason: str, user: str, role: str) -> dict:
         df = self._table(name)
         self._check_role(role, TABLES[name]["owners"])
@@ -910,6 +1242,7 @@ class Workspace:
             })
         return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}
 
+    @_action
     def decide(self, cycle: str, key: str, quarter: str, decision: str, comment: str, user: str, role: str) -> dict:
         self._check_role(role, TABLES["approvals"]["owners"])
         self._check_open("approvals", {cycle})
@@ -936,6 +1269,7 @@ class Workspace:
         return {"ok": True}
 
     # ----- cycle actions -----
+    @_action
     def act(self, cycle: str, action: str, user: str, role: str, note: str = "") -> dict:
         if action not in ACTIONS:
             raise service.DataError(f"Unknown action '{action}'.")
@@ -969,6 +1303,7 @@ class Workspace:
                     reason=note or None)
         return {"ok": True, "state": to}
 
+    @_action
     def new_cycle(self, cycle: str, cycle_month: str, actualised_quarters: int, copy_from: str | None,
                   user: str, role: str) -> dict:
         self._check_role(role, {"fpa"})
@@ -999,6 +1334,7 @@ class Workspace:
                     + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
         return {"ok": True, "copied": copied}
 
+    @_action
     def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:
         row = {"cycle": cycle, **settings}
         return self.upsert("cycles", row, reason, user, role)
@@ -1032,7 +1368,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
         "sample_removed": [key(k) for k in removed[:20]],
     }
-`,r=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
+`,a=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
 
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
@@ -1109,7 +1445,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,i=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
+`,o=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
 
 Replicates the four steps documented in docs/anaplan_logic.md:
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
@@ -1255,7 +1591,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
 
     return pd.concat(out, ignore_index=True)[OUT]
-`,a=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
+`,s=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
 
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
@@ -1306,7 +1642,7 @@ def final_end_rate(fx: pd.DataFrame, currency: str, region_eu: bool) -> pd.Serie
     col = "end_eur" if region_eu else "end_usd"
     s = fx[fx["currency"] == currency].set_index("quarter")[col]
     return s.astype(float)
-`,o=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
+`,c=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
 quarterly, so a quarter's volume counts from its first month.
@@ -1440,7 +1776,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
     return per_key, per_kq
-`,s=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
+`,l=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
 
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
@@ -1678,7 +2014,7 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,c=`"""Commodity index per cost model (Anaplan 14.04 - 14.21), for one cycle.
+`,u=`"""Commodity index per cost model (Anaplan 14.04 - 14.21), for one cycle.
 
     14.18 Final Index = Price Index                       if the model's Price Index applicability is on
                       = Index Override                    else if an override is entered
@@ -1874,7 +2210,7 @@ def model_index(*, quarters: list[str], models: pd.DataFrame, model_feedstocks: 
             final = p if appl["price_index"] else (io if io != 0 else total)
             rows.append((m.model, quarter_label(qi), fi, ci, ffx, cfx, total, p, final, gfi, fwo, cwo))
     return pd.DataFrame(rows, columns=OUT)
-`,l=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,d=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
@@ -2149,7 +2485,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p["conversion_override"] = _z(pidx, -(pq * ix["idx_cc"] * vq) - p["conversion"])
     p["forex"] = _z(pidx, -pq * ix["idx_forex"] * vq - L["embedded_fx"])
     return _finish(G, L, gate, p, lines)
-`,u=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,f=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
@@ -2515,7 +2851,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
         "price_index_model": g["model"].isin(pidx_models), **{c: g[c] for c in IDX_PARTS},
     })
-`,d=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,p=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -2589,7 +2925,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,f=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,m=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -3108,7 +3444,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,p=`cycle,key,quarter,approved\r
+`,h=`cycle,key,quarter,approved\r
 Oct-26,ING-2004-GB03-KG-N90-GBP,FY27-Q1,True\r
 Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,True\r
 Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q1,True\r
@@ -3127,7 +3463,7 @@ Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q1,True\r
 Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q2,True\r
 Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q3,True\r
 Oct-26,FF-3001-TR05-L-N90-TRY,FY27-Q4,True\r
-`,m=`feedstock,type,currency\r
+`,g=`feedstock,type,currency\r
 Aluminium,EA,USD\r
 PET resin,EA,USD\r
 Polyethylene,EA,USD\r
@@ -3137,7 +3473,7 @@ Raw sugar,EA,USD\r
 Corn,EA,USD\r
 Orange juice,EA,USD\r
 Industrial CO2,Non-CRM,EUR\r
-`,h=`cycle,feedstock,quarter,qoq\r
+`,_=`cycle,feedstock,quarter,qoq\r
 Nov-25,Industrial CO2,FY25-Q1,0.0\r
 Nov-25,Industrial CO2,FY25-Q2,0.02\r
 Nov-25,Industrial CO2,FY25-Q3,0.0098\r
@@ -3186,7 +3522,7 @@ Oct-26,Industrial CO2,FY27-Q1,0.0039\r
 Oct-26,Industrial CO2,FY27-Q2,0.01792\r
 Oct-26,Industrial CO2,FY27-Q3,0.01194\r
 Oct-26,Industrial CO2,FY27-Q4,0.00416\r
-`,g=`cycle,feedstock,month,gross,net\r
+`,v=`cycle,feedstock,month,gross,net\r
 Nov-25,Aluminium,2024-01,2439.5,2259.5\r
 Nov-25,Aluminium,2024-02,2448.0,2268.0\r
 Nov-25,Aluminium,2024-03,2456.5,2276.5\r
@@ -4723,7 +5059,7 @@ Oct-26,Orange juice,2027-09,2.5031,0\r
 Oct-26,Orange juice,2027-10,2.4837,0\r
 Oct-26,Orange juice,2027-11,2.49,0\r
 Oct-26,Orange juice,2027-12,2.5284,0\r
-`,_=`cycle,component,country,quarter,qoq\r
+`,y=`cycle,component,country,quarter,qoq\r
 Nov-25,Energy,Germany,FY25-Q1,0.00622\r
 Nov-25,Energy,Germany,FY25-Q2,0.00351\r
 Nov-25,Energy,Germany,FY25-Q3,0.00699\r
@@ -5300,7 +5636,7 @@ Oct-26,Labour,United Kingdom,FY27-Q1,0.00408\r
 Oct-26,Labour,United Kingdom,FY27-Q2,0.00356\r
 Oct-26,Labour,United Kingdom,FY27-Q3,0.00519\r
 Oct-26,Labour,United Kingdom,FY27-Q4,0.00632\r
-`,v=`cycle,key,quarter,cpe_price_oc\r
+`,b=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -5419,21 +5755,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,y=`currency,eu_segment\r
+`,x=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,b=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,S=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,x=`category,min_dev,max_dev\r
+`,C=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,S=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,w=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -6586,7 +6922,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,C=`cycle,key,quarter,forecast_volume\r
+`,T=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -8771,7 +9107,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,w=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,E=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -9060,12 +9396,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,T=`category,percentage\r
+`,D=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,E=`cycle,model,quarter,item,value\r
+`,O=`cycle,model,quarter,item,value\r
 Oct-26,AL-DE,FY26-Q4,Energy,0.02\r
 Oct-26,AL-DE,FY27-Q1,Energy,0.02\r
 Oct-26,AL-GB,FY26-Q4,Energy,0.02\r
@@ -9096,7 +9432,7 @@ Oct-26,PET-PL,FY27-Q2,PET resin,0.015\r
 Oct-26,PET-TR,FY26-Q4,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q1,PET resin,0.015\r
 Oct-26,PET-TR,FY27-Q2,PET resin,0.015\r
-`,D=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,AL-GB,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,AL-TR,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,AL-DE,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -9175,7 +9511,7 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PE-TR,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PE-PL,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAPER-TR,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,O=`model,component,weightage,currency,lag\r
+`,A=`model,component,weightage,currency,lag\r
 AL-DE,Energy,0.08,,No Lag\r
 AL-DE,Labour,0.05,,No Lag\r
 AL-GB,Energy,0.08,,No Lag\r
@@ -9250,7 +9586,7 @@ SUGAR-NL,Energy,0.08,,No Lag\r
 SUGAR-NL,Labour,0.05,,No Lag\r
 SUGAR-TR,Energy,0.08,,No Lag\r
 SUGAR-TR,Labour,0.05,,No Lag\r
-`,k=`model,feedstock,weightage,lag,currency\r
+`,j=`model,feedstock,weightage,lag,currency\r
 AL-DE,Aluminium,0.55,One Quarter,USD\r
 AL-GB,Aluminium,0.55,One Quarter,USD\r
 AL-MX,Aluminium,0.55,One Quarter,USD\r
@@ -9288,7 +9624,7 @@ SUGAR-DE,Raw sugar,0.7,No Lag,USD\r
 SUGAR-GB,Raw sugar,0.7,No Lag,USD\r
 SUGAR-NL,Raw sugar,0.7,No Lag,USD\r
 SUGAR-TR,Raw sugar,0.7,No Lag,USD\r
-`,A=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
+`,M=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
 AL-DE,Germany,EUR,True,True,True,False,False\r
 AL-GB,United Kingdom,GBP,True,True,True,False,False\r
 AL-MX,Mexico,MXN,True,True,True,False,False\r
@@ -9326,12 +9662,12 @@ SUGAR-DE,Germany,EUR,True,True,True,False,False\r
 SUGAR-GB,United Kingdom,GBP,True,True,True,False,False\r
 SUGAR-NL,Netherlands,EUR,True,True,True,False,False\r
 SUGAR-TR,Türkiye,TRY,True,True,True,False,False\r
-`,j=`cycle,key,quarter,override_price_oc\r
+`,N=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,M=`cycle,model,quarter,index\r
+`,P=`cycle,model,quarter,index\r
 Nov-25,PAPER-DE,FY25-Q1,0.0\r
 Nov-25,PAPER-DE,FY25-Q2,-0.004\r
 Nov-25,PAPER-DE,FY25-Q3,-0.00404\r
@@ -9668,7 +10004,7 @@ Oct-26,GLASS-NL,FY27-Q1,-0.002756\r
 Oct-26,GLASS-NL,FY27-Q2,-0.002782\r
 Oct-26,GLASS-NL,FY27-Q3,0.0\r
 Oct-26,GLASS-NL,FY27-Q4,0.002809\r
-`,N=`key,quarter,price_oc,volume,source,gli_type\r
+`,F=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -10605,7 +10941,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,P=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,I=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -10636,10 +10972,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let F=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,I=F,L=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/rpc.py":e,"../../../backend/app/service.py":t,"../../../backend/app/workspace.py":n,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":r,"../../../backend/engine/forecast.py":i,"../../../backend/engine/fx.py":a,"../../../backend/engine/gli.py":o,"../../../backend/engine/impacts.py":s,"../../../backend/engine/index.py":c,"../../../backend/engine/nmci_breakdown.py":l,"../../../backend/engine/pipeline.py":u,"../../../backend/engine/wap.py":d}),R=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":f,"../../../samples/beverages/approvals.csv":p,"../../../samples/beverages/commodities.csv":m,"../../../samples/beverages/commodity_buyer_input.csv":h,"../../../samples/beverages/commodity_prices.csv":g,"../../../samples/beverages/conversion_cost.csv":_,"../../../samples/beverages/cpe_prices.csv":v,"../../../samples/beverages/currencies.csv":y,"../../../samples/beverages/cycles.csv":b,"../../../samples/beverages/deviation_bands.csv":x,"../../../samples/beverages/embedded_exposure.csv":S,"../../../samples/beverages/forecast_volume.csv":C,"../../../samples/beverages/fx.csv":w,"../../../samples/beverages/gli_parameters.csv":T,"../../../samples/beverages/index_overrides.csv":E,"../../../samples/beverages/keys.csv":D,"../../../samples/beverages/model_conversion.csv":O,"../../../samples/beverages/model_feedstocks.csv":k,"../../../samples/beverages/models.csv":A,"../../../samples/beverages/overrides.csv":j,"../../../samples/beverages/price_index.csv":M,"../../../samples/beverages/snapshot_first_cycle.csv":N,"../../../samples/beverages/validation_limits.csv":P}),z=e=>self.postMessage(e),B=null,V=async()=>{z({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let L=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,R=L,z=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/rpc.py":n,"../../../backend/app/service.py":r,"../../../backend/app/workspace.py":i,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":a,"../../../backend/engine/forecast.py":o,"../../../backend/engine/fx.py":s,"../../../backend/engine/gli.py":c,"../../../backend/engine/impacts.py":l,"../../../backend/engine/index.py":u,"../../../backend/engine/nmci_breakdown.py":d,"../../../backend/engine/pipeline.py":f,"../../../backend/engine/wap.py":p}),B=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":m,"../../../samples/beverages/approvals.csv":h,"../../../samples/beverages/commodities.csv":g,"../../../samples/beverages/commodity_buyer_input.csv":_,"../../../samples/beverages/commodity_prices.csv":v,"../../../samples/beverages/conversion_cost.csv":y,"../../../samples/beverages/cpe_prices.csv":b,"../../../samples/beverages/currencies.csv":x,"../../../samples/beverages/cycles.csv":S,"../../../samples/beverages/deviation_bands.csv":C,"../../../samples/beverages/embedded_exposure.csv":w,"../../../samples/beverages/forecast_volume.csv":T,"../../../samples/beverages/fx.csv":E,"../../../samples/beverages/gli_parameters.csv":D,"../../../samples/beverages/index_overrides.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/model_conversion.csv":A,"../../../samples/beverages/model_feedstocks.csv":j,"../../../samples/beverages/models.csv":M,"../../../samples/beverages/overrides.csv":N,"../../../samples/beverages/price_index.csv":P,"../../../samples/beverages/snapshot_first_cycle.csv":F,"../../../samples/beverages/validation_limits.csv":I}),V=e=>self.postMessage(e),H=null,U=async()=>{V({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${I}pyodide.mjs`)).loadPyodide({indexURL:I,stdLibURL:`${F}python_stdlib.zip`,packageBaseUrl:F});z({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),z({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(L).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(L).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(R,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${R}pyodide.mjs`)).loadPyodide({indexURL:R,stdLibURL:`${L}python_stdlib.zip`,packageBaseUrl:L});V({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),V({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(B,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),B=e.globals.get(`_call`),z({type:`ready`})},H=(()=>{try{return new URL(F).host}catch{return F}})(),U=Promise.race([V(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${H}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw z({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${H}`:t}),e});self.addEventListener(`error`,e=>z({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await U;let e=performance.now(),i=JSON.parse(B(n,JSON.stringify(r??{})));z({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){z({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),H=e.globals.get(`_call`),V({type:`ready`})},W=(()=>{try{return new URL(L).host}catch{return L}})(),G=Promise.race([U(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${W}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw V({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${W}`:t}),e});self.addEventListener(`error`,e=>V({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await G;let e=performance.now(),i=JSON.parse(H(n,JSON.stringify(r??{})));V({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){V({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

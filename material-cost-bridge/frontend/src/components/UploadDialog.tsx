@@ -35,7 +35,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
 
   const send = async (f: File | undefined) => {
     if (!f || !source.upload) return;
-    if (!/\.(zip|csv)$/i.test(f.name)) { setErr("Please choose a .zip of the input CSVs (or one engine-ready .csv)."); return; }
+    if (!/\.(zip|csv|xlsx)$/i.test(f.name)) { setErr("Please choose an Excel workbook from 'Download everything', a .zip of the input CSVs, or one engine-ready .csv."); return; }
     setBusy(true); setErr(null);
     try { onLoaded(await source.upload(f)); onClose(); }
     catch (e) { setErr((e as Error).message); }
@@ -54,7 +54,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
         <div className="flex items-start justify-between gap-4 px-6 pt-5">
           <div>
             <h2 id="upload-title" className="text-lg font-semibold tracking-tight">Load data</h2>
-            <p className="mt-0.5 text-[13px] text-muted">A .zip of the model input CSVs. The Forecast Engine, price validation and impacts run on upload.</p>
+            <p className="mt-0.5 text-[13px] text-muted">A workbook from ‘Download everything’ (one sheet per table) or a .zip of the input CSVs. It replaces every table; the model recalculates on upload.</p>
           </div>
           <button onClick={onClose} aria-label="Close" className="grid size-8 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"><X className="size-5" /></button>
         </div>
@@ -70,7 +70,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
               className={cx("flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors",
                 drag ? "border-focus bg-surface-2" : "border-line-strong hover:border-muted hover:bg-surface-2")}>
               {busy ? <Loader2 className="size-7 animate-spin text-muted" /> : <FileUp className="size-7 text-muted" />}
-              <span className="text-[14px] font-medium">{busy ? "Checking and loading…" : "Drop the inputs .zip here, or click to choose"}</span>
+              <span className="text-[14px] font-medium">{busy ? "Checking and loading…" : "Drop the workbook or .zip here, or click to choose"}</span>
               <span className="text-[12.5px] text-muted">Up to 50 MB. Every file is checked before anything is replaced.</span>
             </button>
           ) : (
@@ -78,7 +78,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
               This is the static preview with masked demo data. Uploading needs the backend: run the app locally (see README) to load your own extracts.
             </div>
           )}
-          <input ref={input} type="file" accept=".zip,.csv" className="hidden" onChange={(e) => send(e.target.files?.[0])} />
+          <input ref={input} type="file" accept=".xlsx,.zip,.csv" className="hidden" onChange={(e) => send(e.target.files?.[0])} />
 
           {err && (
             <div role="alert" className="flex gap-2.5 rounded-xl bg-adv-soft px-4 py-3 text-[13px] text-adv-text">
@@ -88,7 +88,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
 
           <details className="group rounded-xl border border-line">
             <summary className="cursor-pointer list-none px-4 py-2.5 text-[13px] font-medium text-ink-2 hover:text-ink">
-              <span className="mr-1 inline-block transition-transform group-open:rotate-90">›</span> Files in the .zip
+              <span className="mr-1 inline-block transition-transform group-open:rotate-90">›</span> Tables it must contain
             </summary>
             <dl className="divide-y divide-line border-t border-line text-[12.5px]">
               {COLUMNS.map(([c, d]) => (

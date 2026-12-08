@@ -9,6 +9,7 @@ import { Button, CardHeader, Chip, Field, MultiSelect, Segmented, Select, cx } f
 import { Waterfall } from "../components/Waterfall";
 import { baseLabel, byQuarter, causes, matches, movers, periodOptions, qIndex, spendEffect, sum } from "../lib/aggregate";
 import { source } from "../lib/data";
+import { DownloadMenu } from "../components/plan-ui";
 import { eur, pct } from "../lib/format";
 import {
   DIM_LABEL, DRIVERS, METRIC_LABEL, MODE_LABEL, NO_FILTERS,
@@ -143,6 +144,12 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
             ))}
             {activeFilters.length > 0 && <Button variant="ghost" onClick={() => set({ filters: NO_FILTERS })}>Clear filters</Button>}
           </div>
+          {source.kind === "api" && current && !cocUnavailable && (
+            <div className="ml-auto flex flex-wrap items-end gap-2">
+              <DownloadMenu label="Bridge" url={`/api/download/bridge?mode=${st.mode}&current=${encodeURIComponent(current)}${st.mode === "coc" ? `&base=${encodeURIComponent(base)}` : ""}${period ? `&quarters=${encodeURIComponent(period.quarters.join(","))}` : ""}${activeFilters.length ? `&filters=${encodeURIComponent(JSON.stringify(st.filters))}` : ""}`} />
+              <DownloadMenu label="Forecast" url={`/api/download/results?cycle=${encodeURIComponent(current)}`} />
+            </div>
+          )}
         </div>
       </div>
 

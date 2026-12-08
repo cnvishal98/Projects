@@ -25,7 +25,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
-from app import service
+from app import excel, service
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
 app = FastAPI(title="Material Cost Bridge API", version="0.2.0")
@@ -130,11 +130,15 @@ def lines(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = Q
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
-    """A .zip of every input table starts a new workspace from it; one engine-ready .csv is shown as a report only."""
+    """A .zip or .xlsx of every input table starts a new workspace from it; one engine-ready .csv is a report only."""
     raw = await read_upload(file)
     name = (file.filename or "upload").lower()
-    if name.endswith(".zip"):
-        files = guard(service.files_from_zip, raw)
+    if name.endswith(".zip") or excel.is_xlsx(name):
+        if name.endswith(".zip"):
+            files = guard(service.files_from_zip, raw)
+        else:
+            from app.workspace import TABLES
+            files = guard(excel.workbook_tables, raw, set(TABLES))
         store = _store()
         store.clear()
         new = guard(Workspace, store, files, file.filename)
@@ -176,19 +180,14 @@ def table(name: str, cycle: str | None = None, limit: int = 5000):
     return guard(ws().table_rows, name, cycle, limit)
 
 
-@app.get("/api/tables/{name}.csv")
-def table_csv(name: str, cycle: str | None = None):
-    df = guard(ws()._table, name)
-    if cycle and "cycle" in df.columns and name != "cycles":
-        df = df[df["cycle"] == cycle]
-    return Response(df.to_csv(index=False), media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{name}{"-" + cycle if cycle else ""}.csv"'})
-
-
 @app.post("/api/tables/{name}/preview")
 async def preview(name: str, file: UploadFile = File(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
     raw = await read_upload(file)
-    return guard(ws().preview, name, file.filename or f"{name}.csv", raw, x_user, x_role)
+    fn = file.filename or f"{name}.csv"
+    if excel.is_xlsx(fn):
+        from app.workspace import TABLES
+        raw = guard(excel.table_csv, raw, name, TABLES.get(name, {}).get("label", ""))
+    return guard(ws().preview, name, fn, raw, x_user, x_role)
 
 
 @app.post("/api/loads/{pid}/accept")
@@ -245,6 +244,121 @@ def version():
     except OSError:
         v = "local"
     return {"version": v}
+
+
+# ----- downloads: every table and report, as Excel (.xlsx) or CSV -----
+Fmt = Literal["xlsx", "csv"]
+RESULT_COLS = ["cycle", "key", "material", "category", "site", "country", "supplier", "payment_term", "uom",
+               "org_currency", "quarter", "actualised", "price_source", "price_oc", "forecast_price", "forecast_volume",
+               "actual_price", "actual_volume", "actual_spend", "coc_movement", "qoq_movement", "final_net_index",
+               "embedded_factor", "approved", "coc_outlier", "nmci_outlier"]
+
+
+def _safe(s: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in s)
+
+
+def _send(sheets: dict[str, "pd.DataFrame"], filename: str, fmt: str, notes=None) -> Response:
+    if fmt == "csv":
+        df = next(iter(sheets.values()))
+        return Response(df.to_csv(index=False).encode("utf-8-sig"), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{_safe(filename)}.csv"'})
+    data = excel.to_xlsx(sheets, notes)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{_safe(filename)}.xlsx"'})
+
+
+def _stamp(what: str) -> list[tuple[str, str]]:
+    from app.workspace import now
+    m = ws().store.read_doc("meta", {})
+    return [("Contents", what), ("Source", m.get("source", "")), ("Downloaded", now()),
+            ("Reloading", "Edit a table's sheet and load it on the Data screen (Load a file), or load this whole "
+                          "workbook with 'Replace everything'. Keep the sheet names and column headers.")]
+
+
+@app.get("/api/download/table/{name}")
+def download_table(name: str, format: Fmt = "xlsx", cycle: str | None = None):
+    df = guard(ws()._table, name)
+    if cycle and "cycle" in df.columns and name != "cycles":
+        df = df[df["cycle"] == cycle]
+    return _send({name: df}, f"{name}{'-' + cycle if cycle else ''}", format)
+
+
+@app.get("/api/download/all")
+def download_all():
+    from app.workspace import TABLES
+    w = ws()
+    sheets = {n: w.tables[n] for n in TABLES if n in w.tables}
+    return _send(sheets, "material-cost-planning-inputs", "xlsx", _stamp("Every input table, one sheet each"))
+
+
+@app.get("/api/download/results")
+def download_results(format: Fmt = "xlsx", cycle: str | None = None):
+    rows = ds().rows
+    if cycle:
+        rows = rows[rows["cycle"] == cycle]
+    cols = [c for c in RESULT_COLS if c in rows.columns]
+    sheets = {"Forecast": rows[cols]}
+    if format == "xlsx":
+        sheets["All columns"] = rows
+    return _send(sheets, f"forecast-results{'-' + cycle if cycle else ''}", format,
+                 _stamp(f"Calculated forecast per key and quarter{' for ' + cycle if cycle else ', every cycle'}"))
+
+
+@app.get("/api/download/bridge")
+def download_bridge(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = None, format: Fmt = "xlsx",
+                    quarters: str | None = None, filters: str | None = None):
+    """quarters: comma list (the period on screen); filters: JSON {"category": [...], ...} as on screen."""
+    import pandas as pd
+    base = base if mode == "coc" else None
+    lines = pd.DataFrame(guard(ds().lines, mode, current, base))
+    shown = []
+    if quarters:
+        q = [x for x in quarters.split(",") if x]
+        lines = lines[lines["quarter"].isin(q)]
+        shown.append("quarters " + ", ".join(q))
+    if filters:
+        for dim, vals in json.loads(filters).items():
+            if vals and dim in lines.columns:
+                lines = lines[lines[dim].isin(vals)]
+                shown.append(f"{dim}: " + ", ".join(vals))
+    parts = [("Base spend", "base_spend"), ("Volume", "volume"), ("Price (total)", "price"),
+             ("   of which NMCI", "nmci"), ("   of which Embedded FX", "embedded_fx"), ("   of which Direct FX", "direct_fx"),
+             ("Unexplained", "unexplained"), ("Current spend", "cur_spend")]
+    summary = pd.DataFrame({"Item": [a for a, _ in parts],
+                            "EUR (impacts: saving = positive)": [float(lines[c].sum()) if c in lines else 0.0 for _, c in parts]})
+    name = f"bridge-{mode}-{current}{'-vs-' + base if base else ''}"
+    sheets = {"Lines": lines} if format == "csv" else {"Summary": summary, "Lines": lines}
+    what = f"Cost bridge, {mode.upper()} {current}{' vs ' + base if base else ''} (EUR)" + (f"; {'; '.join(shown)}" if shown else "")
+    return _send(sheets, name, format, _stamp(what))
+
+
+@app.get("/api/download/flags/{cycle}")
+def download_flags(cycle: str, format: Fmt = "xlsx"):
+    import pandas as pd
+    f = guard(ws().flags, cycle)["flags"]
+    df = pd.DataFrame(f)
+    for c in ("coc_limit", "nmci_limit"):
+        if c in df:
+            df[c] = df[c].map(lambda v: "" if v is None else f"{v[0]} to {v[1]}")
+    return _send({"Price approvals": df}, f"price-approvals-{cycle}", format, _stamp(f"Price approvals for {cycle}"))
+
+
+@app.get("/api/download/audit")
+def download_audit(format: Fmt = "xlsx", table: str | None = None, cycle: str | None = None):
+    import pandas as pd
+    recs = ws().audit(100000, table, cycle)
+
+    def changes(r):
+        ch = r.get("changes") or {}
+        return "; ".join(f"{k}: {v.get('old')} -> {v.get('new')}" for k, v in ch.items())
+    df = pd.DataFrame([{"time": r.get("time"), "user": r.get("user"), "role": r.get("role"), "action": r.get("action"),
+                        "table": r.get("table"), "cycle": r.get("cycle"),
+                        "row": ", ".join(f"{k}={v}" for k, v in (r.get("row") or {}).items()),
+                        "changes": changes(r), "reason": r.get("reason"), "detail": r.get("detail") or r.get("note")}
+                       for r in recs],
+                      columns=["time", "user", "role", "action", "table", "cycle", "row", "changes", "reason", "detail"])
+    return _send({"Audit log": df}, "audit-log", format, _stamp("Audit log, newest first"))
 
 
 @app.get("/api/audit")

@@ -1,6 +1,6 @@
 import { Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { fmtTime, PageTitle } from "../components/plan-ui";
+import { DownloadMenu, fmtTime, PageTitle } from "../components/plan-ui";
 import { plan } from "../lib/data";
 import { ROLE_LABEL, type AuditRec } from "../lib/plan";
 import { usePlan } from "../lib/planCtx";
@@ -22,7 +22,8 @@ export default function AuditPage() {
 
   return (
     <>
-      <PageTitle title="Audit log" sub="Every load, edit, approval and stage change: who, when, what changed from and to, and why. Newest first." />
+      <PageTitle title="Audit log" sub="Every load, edit, approval and stage change: who, when, what changed from and to, and why. Newest first."
+        right={plan.kind === "api" ? <DownloadMenu url="/api/download/audit" /> : undefined} />
       <label className="mb-4 flex h-9 w-80 max-w-full items-center gap-2 rounded-[9px] border border-line-strong bg-surface px-3 shadow-card">
         <Search className="size-4 text-muted" />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search by person, table, key, cycle" aria-label="Search the log" className="w-full bg-transparent text-[13px] outline-none" />
