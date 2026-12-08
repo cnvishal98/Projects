@@ -105,6 +105,8 @@ Real data is expected as separate extracts that the backend must join:
 - Keep the engine a pure function of (current rows, base rows) with no I/O, so it can be tested and reused
 - Follow the data handling rules below
 - All money is shown in reporting currency (EUR, formatted as €); cost increases are adverse (red), decreases favourable
+- Don't take screenshots, and don't leave files that take up space (images, dumps, copies of data). Check UI changes
+  with the type check, tests and a headless run that reports console errors; delete scratch files when done
 
 ## Data handling (client data)
 
