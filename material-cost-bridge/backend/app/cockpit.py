@@ -181,6 +181,7 @@ class Cockpit:
 
         prev = self._previous_cycle(cycle)
         prev_prices: dict[str, dict[str, float]] = {}
+        prev_origin: dict[str, dict[str, tuple]] = {}
         if prev:
             pr = self.compute(prev)
             idx = {q: i for i, q in enumerate(pr["quarters"])}
@@ -189,9 +190,10 @@ class Cockpit:
                      and row["price"][idx[q]]}
                 if d:
                     prev_prices[k] = d
+                    prev_origin[k] = {q: row["origin"][idx[q]] for q in d}
 
-        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "act_q": act_q, "hist": hist, "fq": fq,
-               "quarters": [*hist, *fq], "vol": vol, "rev": rev, "fx": self._fx(cycle, fq)}
+        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "prev_origin": prev_origin, "act_q": act_q, "hist": hist, "fq": fq,
+               "quarters": [*hist, *fq], "vol": vol, "rev": rev, "cycle": cycle, "fx": self._fx(cycle, fq)}
         attrs = [dict(zip(ATTRS, rec)) for rec in db._q(f"SELECT {', '.join(ATTRS)} FROM md_five_key")]
         # reference EUR price per GLI and unit (median of each key's latest actual EUR price), to value missing prices of
         # keys that have no price of their own
@@ -238,28 +240,37 @@ class Cockpit:
         ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
         price = [ka.get(q, (0, 0, 0))[1] for q in hist]
         src = ["Actual"] * len(hist)
-        latest = next((ka[q][1] for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), 0.0)
+        latest_q = next((q for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), None)
+        latest = ka[latest_q][1] if latest_q else 0.0
+        cyc = ctx.get("cycle", "")
+        ko_origin = ctx.get("prev_origin", {}).get(k, {})
         flags = set()
 
-        def track(use_override: bool) -> tuple[list[float], list[str]]:
-            before, ps, ss = latest, [], []
+        def track(use_override: bool) -> tuple[list[float], list[str], list]:
+            """Price, source and origin per forecast quarter. The origin is where the price first came from,
+            (source, quarter, cycle): for a carried price the quarter it was carried from, for a previous-cycle price
+            that cycle's own origin."""
+            before, ps, ss, os_ = latest, [], [], []
+            org = ("Actual", latest_q, cyc) if latest_q else None
             for i, q in enumerate(fq):
                 if use_override and q in ko:
-                    p, s = ko[q], "Override"
+                    p, s, org = ko[q], "Override", ("Override", q, cyc)
                 elif kc.get(q):
-                    p, s = kc[q], "CPE"
+                    p, s, org = kc[q], "CPE", ("CPE", q, cyc)
                 elif kp.get(q):
                     p, s = kp[q], "Previous cycle"
+                    org = ko_origin.get(q) or ("Previous cycle", q, cyc)
                 elif before:
                     p, s = before, ("Last actual" if i == 0 else "Previous quarter")
                 else:
-                    p, s = 0.0, "Missing"
+                    p, s, org = 0.0, "Missing", None
                 ps.append(p)
                 ss.append(s)
+                os_.append(org)
                 before = p
-            return ps, ss
+            return ps, ss, os_
 
-        fp, fs = track(True)
+        fp, fs, fo = track(True)
         calc = track(False)[0] if ko else fp
         price += fp
         src += fs
@@ -324,8 +335,8 @@ class Cockpit:
             "new": not any(ka.get(q, (0,))[0] for q in hist),
             "spend_4q": sum(ka.get(q, (0, 0, 0))[2] for q in hist),
             "volume_4q": sum(ka.get(q, (0,))[0] for q in hist),
-            "latest_actual": latest,
-            "price": price, "src": src,
+            "latest_actual": latest, "latest_q": latest_q,
+            "price": price, "src": src, "origin": [*([None] * len(hist)), *fo],
             "cpe": [kc.get(q, 0.0) for q in quarters],
             "prev": [kp.get(q, 0.0) for q in quarters],
             "override": [ko.get(q) for q in quarters],
@@ -479,7 +490,7 @@ class Cockpit:
     def _out(r: dict, f: set[str]) -> dict:
         return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
                 "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
-                "price": r["price"], "src": r["src"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
+                "latest_q": r["latest_q"], "price": r["price"], "src": r["src"], "origin": r["origin"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
                 "calc": r["calc"], "vol": r["vol"], "rate": r["rate"], "fc_volume": r["fc_volume"],
                 "qoq_max": r["qoq_max"], "coc_pct": r["coc_pct"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
                 "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),

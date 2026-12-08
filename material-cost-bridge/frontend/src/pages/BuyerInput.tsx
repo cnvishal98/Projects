@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Eye, FileUp, Layers, Redo2, RotateCcw, Save, Search, Undo2, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DownloadMenu, fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
@@ -21,7 +21,8 @@ interface Summary {
 interface Row {
   key: string; gli_code: string; description: string; site_code: string; site: string; country: string; supplier: string; buyer: string;
   network: string; pt: string; pc: string; uom: string; incoterm_code: string; oc: string; gli_classification: string;
-  tier: string; status: string; spend_4q: number; volume_4q: number; latest_actual: number;
+  tier: string; status: string; spend_4q: number; volume_4q: number; latest_actual: number; latest_q: string | null;
+  origin: ([string, string | null, string] | null)[];
   price: number[]; src: string[]; cpe: number[]; prev: number[]; override: (number | null)[]; flags: string[];
   calc: number[]; vol: number[]; rate: number[]; fc_volume: number; qoq_max: number | null; coc_pct: number | null; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
   missing_volume: number; exposure_basis: string; reviewed_by: [string, string] | null;
@@ -97,6 +98,7 @@ export default function BuyerInputPage() {
   const [upload, setUpload] = useState(false);
   const [bulk, setBulk] = useState(false);
   const [sel, setSel] = useState<Sel | null>(null);
+  const [trace, setTrace] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [lastSave, setLastSave] = useState<{ changes: Change[]; reason: string } | null>(null);
   const [tick, setTick] = useState(0);
@@ -185,7 +187,7 @@ export default function BuyerInputPage() {
   const dSpend = pv ? pv.totals.spend_after - pv.totals.spend_before : 0;
 
   return (
-    <>
+    <div className={cx("transition-[padding]", trace && "md:pr-[408px]")}>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em]">Buyer input</h1>
@@ -228,6 +230,7 @@ export default function BuyerInputPage() {
                   <option value="volume">Forecast volume</option><option value="exposure">Missing price exposure</option>
                   <option value="override_impact">Override impact</option><option value="exceptions">Most exceptions</option><option value="spend_4q">Actual spend, last 4Q</option><option value="key">5 Key</option>
                 </select></label>
+              <Button icon={<Route className="size-4" />} onClick={() => setTrace((t) => !t)} aria-pressed={trace} title="Where the selected price comes from (or click a price's coloured dot)">Price trace</Button>
               <Button icon={<Layers className="size-4" />} disabled={!editable || !v.total} onClick={() => setBulk(true)} title="Change many prices at once: the selected cells, or every key in the filters">Bulk change</Button>
               <span className="flex items-center gap-1 text-[12.5px] text-muted">
                 <span className="tnum">{v.total ? `${n0(offset + 1)}–${n0(Math.min(offset + PAGE, v.total))}` : "0"}</span>
@@ -236,7 +239,7 @@ export default function BuyerInputPage() {
               </span>
             </div>
             <Legend v={v} />
-            <Grid v={v} dr={dr} pv={pv} mode={mode} editable={editable} onOpen={setDetail} onReview={review} sel={sel} setSel={setSel} />
+            <Grid v={v} dr={dr} pv={pv} mode={mode} editable={editable} onOpen={setDetail} onReview={review} sel={sel} setSel={setSel} onTrace={() => setTrace(true)} />
             {!v.total && <p className="px-4 py-6 text-center text-[13px] text-muted">No keys match these filters.</p>}
           </section>
         </>
@@ -264,9 +267,10 @@ export default function BuyerInputPage() {
 
       {detail && v && <KeyDetail cycle={cycle} k={detail} onClose={() => setDetail(null)} />}
       {upload && <UploadOverrides cycle={cycle} v={v} onClose={() => setUpload(false)} onDone={() => { setUpload(false); setTick((t) => t + 1); }} />}
+      {trace && v && <PriceTrace v={v} cycle={cycle} r={sel ? v.rows[sel.a[0]] ?? null : null} ci={sel ? sel.a[1] : 0} dr={dr} pv={pv} onClose={() => setTrace(false)} />}
       {bulk && v && <BulkChange v={v} f={f} cycle={cycle} sel={sel} dr={dr} pv={pv} onClose={() => setBulk(false)} />}
       {reviewOpen && v && <ReviewChanges v={v} pv={pv} busy={busy} onClose={() => setReviewOpen(false)} onSave={save} onDrop={(ids) => dr.apply((d) => { const n = { ...d }; ids.forEach((i) => delete n[i]); return n; })} />}
-    </>
+    </div>
   );
 }
 
@@ -640,7 +644,7 @@ function Legend({ v }: { v: View }) {
         {sw("bg-adv-soft", "Missing, with demand")}
         {sw("bg-focus/15 ring-1 ring-inset ring-focus", "Unsaved")}
         <span className="inline-flex items-center gap-1"><CornerDownRight className="size-3" />Follows an unsaved change</span>
-        <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full bg-[#d08a00]" />Dot: price source</span>
+        <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full bg-[#d08a00]" />Dot: price source, click it for the trace</span>
       </span>
     </div>
   );
@@ -650,9 +654,9 @@ const CHK_W = 40, KEY_W = 280, SPEND_W = 96, IMP_W = 96;   // the frozen columns
 
 /** Scrolls on its own and fills the window: header rows stay at the top, 5 Key and the money on the left.
  *  Works like a spreadsheet: a selection, typing, copy and paste, Delete, undo. */
-function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview }: {
+function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrace }: {
   v: View; dr: DraftApi; pv: Preview | null; mode: CellMode; editable: boolean; sel: Sel | null; setSel: React.Dispatch<React.SetStateAction<Sel | null>>;
-  onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void;
+  onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void; onTrace: () => void;
 }) {
   const { toast } = usePlan();
   const nh = v.actualised.length, nf = v.forecast.length, nr = v.rows.length;
@@ -761,6 +765,7 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview }: {
     e.preventDefault();
     if (ed) commit();
     focusBox();
+    if ((e.target as HTMLElement).closest("[data-trace]")) onTrace();
     setSel((s) => (e.shiftKey && s ? { a: s.a, b: p } : { a: p, b: p }));
     drag.current = true;
   };
@@ -862,7 +867,7 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview }: {
                         isDraft && "bg-focus/10 shadow-[inset_0_0_0_1px_var(--focus)]",
                         inSel && "!bg-focus/20", active && "shadow-[inset_0_0_0_2px_var(--ink)]")}>
                       <div className="flex items-center justify-end gap-1.5 leading-tight">
-                        <span aria-hidden className="size-1.5 shrink-0 rounded-full" style={{ background: SOURCE_COLOR[c.src] ?? "#94a3b8" }} />
+                        <span data-trace title={`${c.src}: click to see where this price comes from`} className="-m-1 cursor-help rounded-full p-1 hover:bg-surface-3"><span className="block size-2 rounded-full" style={{ background: SOURCE_COLOR[c.src] ?? "#94a3b8" }} /></span>
                         <span className={cx("tnum", isDraft && "font-semibold text-focus", !isDraft && c.src === "Override" && "font-semibold", c.carried && "italic text-focus",
                           !c.price && (vol ? "font-medium text-adv-text" : "text-muted"))}>{c.price ? fp(c.price) : isDraft && c.draft === "" ? "…" : "Missing"}</span>
                       </div>
@@ -1201,5 +1206,116 @@ function UploadOverrides({ cycle, v, onClose, onDone }: { cycle: string; v: View
           <input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Q1 supplier price list" /></label>
       </div>
     </Modal>
+  );
+}
+
+/** Side panel for the selected forecast cell: where its price comes from, traced to the original source, and how the
+ *  price order was applied. Follows the selection while open. */
+function PriceTrace({ v, cycle, r, ci, dr, pv, onClose }: { v: View; cycle: string; r: Row | null; ci: number; dr: DraftApi; pv: Preview | null; onClose: () => void }) {
+  const [det, setDet] = useState<Detail | null>(null);
+  const nh = v.actualised.length;
+  useEffect(() => {
+    setDet(null);
+    if (!r || !r.override.some((x) => x != null)) return;
+    let live = true;
+    getJson<Detail>(`/api/cockpit/${encodeURIComponent(cycle)}/key?key=${encodeURIComponent(r.key)}`).then((d) => live && setDet(d)).catch(() => {});
+    return () => { live = false; };
+  }, [cycle, r]);
+  const pk = r ? pv?.keys.find((k) => k.key === r.key) : undefined;
+  const cells = r ? v.forecast.map((q, j) => cellView(r, nh, j, q, dr.draft, pk)) : [];
+  const q = v.forecast[ci];
+  const i = nh + ci;
+  const c = cells[ci];
+  // walk back over carried quarters to the quarter the price came from
+  let j = ci;
+  const chain: number[] = [];
+  while (c && j > 0 && cells[j].src === "Previous quarter") { chain.push(j); j--; }
+  const root = cells[j];
+  const rootQ = v.forecast[j];
+  const o = r?.origin[nh + j];
+  const isDraft = (x: number) => r ? dr.draft[`${r.key}|${v.forecast[x]}`] !== undefined && dr.draft[`${r.key}|${v.forecast[x]}`] !== "" : false;
+  const saved = det?.overrides.find((x) => x.quarter === rootQ);
+  const describe = (): React.ReactNode => {
+    if (!root || !r) return null;
+    switch (root.src) {
+      case "Override": return isDraft(j) ? <>Your <b>unsaved override</b> for {rootQ}.</> :
+        <>Override for {rootQ}{saved ? <> by <b>{saved.by}</b>, {fmtTime(saved.at)}: “{saved.reason}”</> : " (loading who and why…)"}.</>;
+      case "CPE": return <>The <b>CPE price</b> loaded for {cycle}, quarter {rootQ}.</>;
+      case "Previous cycle": return <>The <b>{v.previous_cycle}</b> forecast price for {rootQ}.{o && o[2] !== cycle && o[0] !== "Previous cycle" && <> In {o[2]} that price came from {o[0] === "Actual" ? <>the actual price of <b>{o[1]}</b></> : <>its <b>{o[0]}</b> for <b>{o[1]}</b></>}.</>}</>;
+      case "Last actual": return <>The <b>latest actual price</b>{r.latest_q ? <>, quarter <b>{r.latest_q}</b></> : ""}, carried into the first forecast quarter.</>;
+      case "Missing": return <>No override, CPE, previous-cycle or actual price for this key{ci > 0 ? " up to this quarter" : ""}.</>;
+      default: return <>{root.src}</>;
+    }
+  };
+  const before = ci === 0 ? r?.latest_actual ?? 0 : cells[ci - 1]?.price ?? 0;
+  const ovr = r ? (dr.draft[`${r.key}|${q}`] !== undefined ? (dr.draft[`${r.key}|${q}`] === "" ? null : Number(dr.draft[`${r.key}|${q}`])) : r.override[i]) : null;
+  const steps: { name: string; val: number | null; none: string }[] = r ? [
+    { name: "Override", val: ovr ?? null, none: "none" },
+    { name: "CPE", val: r.cpe[i] || null, none: "none loaded for this quarter" },
+    { name: "Previous cycle", val: r.prev[i] || null, none: v.previous_cycle ? `no price in ${v.previous_cycle}` : "no earlier cycle loaded" },
+    ci === 0 ? { name: "Last actual", val: r.latest_actual || null, none: "no actual price" } : { name: "Previous quarter", val: before || null, none: `${v.forecast[ci - 1]} has no price` },
+  ] : [];
+  const used = steps.findIndex((s) => s.val != null);
+  const vol = r?.vol[i] ?? null, rate = r?.rate[i] ?? 0;
+  const qoq = c ? rel(c.price, before) : null, coc = c && r ? rel(c.price, r.prev[i] ?? 0) : null;
+  return (
+    <aside className="anim-fade fixed inset-y-0 right-0 z-40 flex w-[400px] max-w-[92vw] flex-col border-l border-line bg-surface shadow-pop" aria-label="Price trace">
+      <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
+        <div className="min-w-0">
+          <div className="text-[12px] font-medium text-muted">Price trace</div>
+          {r && c ? <><div className="truncate text-[15px] font-semibold">{r.description || r.key}</div><div className="truncate font-mono text-[11px] text-muted">{r.key}</div></> : <div className="text-[14px] text-ink-2">Select a forecast cell in the grid.</div>}
+        </div>
+        <button onClick={onClose} aria-label="Close price trace" className="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"><X className="size-5" /></button>
+      </div>
+      {r && c && (
+        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-[13px] text-ink-2">
+          <div className="flex items-baseline justify-between">
+            <span className="text-muted">{q}</span>
+            <span className="tnum text-[22px] font-semibold text-ink">{c.price ? fp(c.price) : "Missing"} <span className="text-[12px] font-normal text-muted">{r.oc} / {r.uom}</span></span>
+          </div>
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">Where it comes from</h3>
+            <div className="flex items-center gap-2 font-medium text-ink"><span className="size-2.5 rounded-full" style={{ background: SOURCE_COLOR[c.src] ?? "#94a3b8" }} />{c.src}{isDraft(ci) && <span className="rounded bg-focus/15 px-1.5 text-[11px] text-focus">unsaved</span>}</div>
+            {chain.length > 0 && (
+              <ol className="mt-2 space-y-1 border-l-2 border-line pl-3">
+                {chain.map((x) => <li key={x} className="text-[12.5px]"><span className="tnum">{v.forecast[x]}</span>: carried from <span className="tnum">{v.forecast[x - 1]}</span></li>)}
+                <li className="text-[12.5px]"><span className="tnum font-medium">{rootQ}</span>: <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full" style={{ background: SOURCE_COLOR[root.src] ?? "#94a3b8" }} />{root.src}</span></li>
+              </ol>
+            )}
+            <p className="mt-2 leading-snug">{describe()}</p>
+          </section>
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">How the price was chosen</h3>
+            <p className="mb-2 text-[12px] text-muted">The first of these that has a price is used.</p>
+            <ol className="space-y-1">
+              {steps.map((s, k) => (
+                <li key={s.name} className={cx("flex items-center gap-2 rounded-lg px-2.5 py-1.5", k === used ? "bg-surface-2 font-medium text-ink ring-1 ring-inset ring-line" : k > used && used >= 0 ? "opacity-50" : "")}>
+                  <span className="tnum w-4 text-muted">{k + 1}</span>
+                  <span className="size-1.5 rounded-full" style={{ background: SOURCE_COLOR[s.name] }} />
+                  <span className="flex-1">{s.name}</span>
+                  <span className="tnum text-right text-[12.5px]">{s.val != null ? fp(s.val) : <span className="text-muted">{s.none}</span>}</span>
+                  {k === used && <Check className="size-4 text-fav-text" aria-label="Used" />}
+                </li>
+              ))}
+              {used < 0 && <li className="flex items-center gap-2 rounded-lg bg-adv-soft px-2.5 py-1.5 font-medium text-adv-text"><span className="w-4" />Missing: none of the above</li>}
+            </ol>
+          </section>
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">This quarter</h3>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+              {([
+                ["Against the quarter before", qoq == null ? "N/A" : `${fpct(qoq)} (${ci === 0 ? `last actual${r.latest_q ? ` ${r.latest_q}` : ""}` : v.forecast[ci - 1]}: ${before ? fp(before) : "–"})`],
+                ["Against the previous cycle", !v.previous_cycle ? "N/A: no earlier cycle loaded" : coc == null ? `N/A: no ${v.previous_cycle} price` : `${fpct(coc)} (${v.previous_cycle}: ${fp(r.prev[i])})`],
+                ["Forecast volume", vol == null ? "No volume loaded" : `${n0(Math.round(vol))} ${r.uom}`],
+                ["OC → EUR rate", rate ? rate.toLocaleString("en-GB", { maximumFractionDigits: 4 }) : "No rate"],
+                ["Forecast spend", vol && rate && c.price ? eur(c.price * vol * rate) : "–"],
+                ["Without override", r.calc[i] ? fp(r.calc[i]) : "–"],
+              ] as const).map(([a, b]) => <div key={a} className="contents"><dt className="text-muted">{a}</dt><dd className="tnum text-right text-ink">{b}</dd></div>)}
+            </dl>
+          </section>
+          <p className="text-[11.5px] text-muted">Use the arrow keys to move through the grid; this panel follows the selected cell.</p>
+        </div>
+      )}
+    </aside>
   );
 }

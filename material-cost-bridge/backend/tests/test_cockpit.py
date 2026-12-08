@@ -243,3 +243,17 @@ def test_override_history_and_cells(ck):
     assert c["quarters"] == ["FY27-Q1"] and {x["key"]: x["price"] for x in c["keys"]} == {K1: [9.0], K3: [0.0]}
     with pytest.raises(InputError):
         ck.cells("Oct-26", ["FY27-Q1"], limit=1)
+
+
+def test_price_origin_traced(ck):
+    rows = {r["key"]: r for r in ck.view("Oct-26")["rows"]}
+    o1 = rows[K1]["origin"][2:]
+    # FY26-Q4 from Aug-26, where it was K1's last actual (FY26-Q2); FY27-Q1 the CPE of Oct-26
+    assert o1[0] == ["Actual", "FY26-Q2", "Aug-26"] or o1[0] == ("Actual", "FY26-Q2", "Aug-26")
+    assert tuple(o1[1]) == ("CPE", "FY27-Q1", "Oct-26")
+    assert rows[K1]["latest_q"] == "FY26-Q3"
+    # K2: Aug-26's CPE for FY26-Q4, carried forward in Aug-26 and then taken over as the previous cycle's price
+    assert all(tuple(x) == ("CPE", "FY26-Q4", "Aug-26") for x in rows[K2]["origin"][2:])
+    ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": 2}], "x", "Ann")
+    r3 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K3)
+    assert r3["origin"][2] is None and tuple(r3["origin"][6]) == ("Override", "FY27-Q2", "Oct-26")
