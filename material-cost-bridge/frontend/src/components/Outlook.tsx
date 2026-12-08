@@ -35,6 +35,7 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
     }
     return out;
   }, [rows]);
+  const left = useMemo(() => lines.reduce((a, l) => a + (l.excluded_spend ?? 0), 0), [lines]);
   const max = Math.max(1, ...rows.flatMap((r) => [r.spend, r.baseSpend]));
 
   return (
@@ -46,7 +47,7 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
             <div key={r.q} className="flex min-w-[46px] flex-1 flex-col items-center gap-1" title={`${qLabel(r.q)}: ${eur(r.spend)} (${base}: ${eur(r.baseSpend)})`}>
               <div className="flex h-[150px] w-full items-end justify-center gap-[3px]">
                 <span className="w-[42%] rounded-t-[3px] bg-surface-3" style={{ height: `${(r.baseSpend / max) * 100}%` }} />
-                <span className={cx("w-[42%] rounded-t-[3px]", r.actual ? "bg-ink-2" : "bg-total")} style={{ height: `${(r.spend / max) * 100}%` }} />
+                <span className={cx("w-[42%] rounded-t-[3px]", r.actual ? "bg-ink-2" : "bg-ink-2/45")} style={{ height: `${(r.spend / max) * 100}%` }} />
               </div>
               <span className={cx("text-[11px]", r.actual ? "font-medium text-ink-2" : "text-muted")}>{r.q.replace("FY", "").replace("-", " ")}</span>
             </div>
@@ -55,7 +56,7 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
         <div className="flex flex-wrap gap-4 border-t border-line px-5 py-2.5 text-[12px] text-muted">
           <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-[3px] bg-surface-3" />{base}</span>
           <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-[3px] bg-ink-2" />{current} actual</span>
-          <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-[3px] bg-total" />{current} forecast</span>
+          <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-[3px] bg-ink-2/45" />{current} forecast</span>
         </div>
       </section>
 
@@ -87,7 +88,8 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
             })}
           </tbody>
         </table>
-        <p className="border-t border-line px-4 py-2 text-[12px] text-muted">All values in EUR. Change is this cycle minus the base cycle: a cost increase is +. Volume is in each key's own unit, summed.</p>
+        <p className="border-t border-line px-4 py-2 text-[12px] text-muted">All values in EUR. Change is this cycle minus the base cycle: a cost increase is +. Volume is in each key's own unit, summed.
+          {left >= 0.5 && <> Forecast spend of {eur(left)} is left out by the price limits (see Check the forecast).</>}</p>
       </section>
     </div>
   );

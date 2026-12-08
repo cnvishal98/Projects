@@ -69,7 +69,7 @@ export default function DataPage() {
   return (
     <>
       <PageTitle title="Calculation inputs"
-        sub="The tables the forecast and bridge calculate from today (made-up demo data: forecast volume, cost models, commodity prices, FX by currency, limits). They will be replaced by the tables on the Data screen as the calculation moves onto your data."
+        sub="The tables the forecast and bridge calculate from today (made-up demo data: forecast volume, cost model index, FX by currency, limits). They will be replaced by the tables on the Data screen as the calculation moves onto your data."
         right={source.kind === "api" ? <div className="flex flex-wrap gap-2">
           <DownloadMenu url="/api/download/all" label="Download everything" csv={false} />
           <Button icon={<FileUp className="size-4" />} onClick={() => setZip(true)}>Replace everything</Button>

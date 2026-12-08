@@ -1036,8 +1036,6 @@ def call(op: str, args_json: str) -> str:
             out = w.flags(a["cycle"])
         elif op == "act":
             out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))
-        elif op == "new_cycle":
-            out = w.new_cycle(a["cycle"], a["cycle_month"], int(a.get("actualised_quarters") or 0), a.get("copy_from"), user, role)
         elif op == "audit":
             out = w.audit()
         elif op == "reset":
@@ -1090,7 +1088,7 @@ TRACE_BOOL = ["coc_outlier", "nmci_outlier", "approved"]
 MODES = ("coc", "yoy", "qoq")
 ID_COLS = {c: str for c in [
     "cycle", "key", "quarter", "currency", "table", "group", "category", "country", "market", "source", "month",
-    "feedstock", "component", "model", "lag", "item", "embedded_key", "pam_key", "country_code", "supplier_code", "muc",
+    "embedded_key", "pam_key", "country_code", "supplier_code", "muc",
     "purchase_commodity", "oc", "lc", "creation_date", "classification", "eu_segment", "type", "material_code",
     "cycle_month", "gli_type", "uom", "payment_term", "supplier", "site", "material", "segregation_cycle",
     "segregation_basis", "new_gli_after"]}
@@ -1349,14 +1347,13 @@ def template_zip() -> bytes:
     """A small, self-consistent slice of the demo inputs (a few keys and everything they need), as a starting point."""
     t = {n: pd.read_csv(DEMO_DIR / f"{n}.csv", dtype=str, keep_default_na=False) for n in pipeline.INPUTS}
     k = t["keys"]
-    pick = pd.concat([k[k["model"] != ""].groupby("category").head(2), k[k["model"] == ""].head(2)])
-    keys, models = set(pick["key"]), set(pick["model"]) - {""}
+    cm = k["key"].isin(set(t["cost_model_index"]["key"]))
+    pick = pd.concat([k[cm].groupby("category").head(2), k[~cm].head(2)])
+    keys = set(pick["key"])
     emb = set(embedded_key(pick))
     for n, df in t.items():
         if "key" in df.columns:
             t[n] = df[df["key"].isin(keys)]
-        elif n in ("models", "model_feedstocks", "model_conversion", "price_index"):
-            t[n] = df[df["model"].isin(models)]
         elif n == "embedded_exposure":
             t[n] = df[df["embedded_key"].isin(emb)]
     buf = io.BytesIO()
@@ -1421,22 +1418,14 @@ TABLES: dict[str, dict] = {
     "gli_parameters": T(label="GLI Top/Tail cut-off by category", kind="master", owners={"admin"}, nk=["category"]),
     "validation_limits": T(label="Price validation limits", kind="master", owners={"admin"}, nk=["table", "country", "group"]),
     "deviation_bands": T(label="Code churn deviation bands", kind="master", owners={"admin"}, nk=["category"]),
-    "models": T(label="Cost models", kind="master", owners={"analyst"}, nk=["model"]),
-    "model_feedstocks": T(label="Cost model recipes (feedstocks)", kind="master", owners={"analyst"}, nk=["model", "feedstock"]),
-    "model_conversion": T(label="Cost model conversion weights", kind="master", owners={"analyst"}, nk=["model", "component"]),
-    "commodities": T(label="Commodities", kind="master", owners={"analyst"}, nk=["feedstock"]),
     "snapshot_first_cycle": T(label="Opening snapshot (first cycle)", kind="master", owners={"admin"}, nk=["key", "quarter"]),
     "actuals": T(label="Actual purchases", kind="transaction", owners={"data"}, nk=["key", "quarter"]),
     "forecast_volume": T(label="Forecast volume", kind="transaction", owners={"data"}, nk=["cycle", "key", "quarter"]),
     "fx": T(label="FX rates", kind="transaction", owners={"data"}, nk=["cycle", "currency", "quarter"]),
     "cpe_prices": T(label="Contract prices (CPE)", kind="transaction", owners={"buyer", "data"}, nk=["cycle", "key", "quarter"]),
-    "commodity_prices": T(label="Commodity prices", kind="transaction", owners={"analyst"}, nk=["cycle", "feedstock", "month"]),
-    "conversion_cost": T(label="Conversion cost movement", kind="transaction", owners={"analyst"}, nk=["cycle", "component", "country", "quarter"]),
-    "price_index": T(label="Price indices", kind="transaction", owners={"analyst"}, nk=["cycle", "model", "quarter"]),
+    "cost_model_index": T(label="Cost model index", kind="transaction", owners={"analyst", "data"}, nk=["cycle", "key", "quarter"]),
     "embedded_exposure": T(label="Embedded currency exposure", kind="transaction", owners={"analyst"}, nk=["cycle", "embedded_key", "currency", "quarter"]),
-    "commodity_buyer_input": T(label="Buyer quarter-on-quarter %", kind="planner", owners={"buyer"}, nk=["cycle", "feedstock", "quarter"]),
     "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),
-    "index_overrides": T(label="Index overrides", kind="planner", owners={"analyst"}, nk=["cycle", "model", "quarter", "item"]),
     "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),
     "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),
 }
@@ -1444,10 +1433,11 @@ COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 # when each kind of cycle-scoped table may change, by the cycle's state
 OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
-REQUIRED_FOR_RUN = ["forecast_volume", "fx", "commodity_prices", "conversion_cost", "price_index", "embedded_exposure",
-                    "commodity_buyer_input"]
-CARRY_FORWARD = ["commodity_buyer_input", "conversion_cost", "price_index", "embedded_exposure", "index_overrides",
-                 "gli_overrides"]
+REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]
+# Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold
+# these tables; they are ignored.
+RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",
+           "price_index", "commodity_buyer_input", "index_overrides"}
 
 NUMERIC = set(pipeline.NUMERIC)
 BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",
@@ -1596,6 +1586,13 @@ class Workspace:
             store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
                                      "is_demo": demo, "created": now()})
         self.tables = self._read()
+        missing = [n for n in pipeline.INPUTS if n not in self.tables]
+        if missing and store.read_doc("meta", {}).get("is_demo"):     # a demo workspace from an older version: start again
+            store.clear()
+            return self._seed(None, None, None)
+        for n in missing:                                          # an older own workspace: add the new table, empty
+            store.write_table(n, pd.DataFrame(columns=pipeline.INPUTS[n]))
+            self.tables[n] = pd.DataFrame(columns=pipeline.INPUTS[n])
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
             st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}
@@ -1792,10 +1789,6 @@ class Workspace:
             flag(~df["key"].isin(set(self.tables["keys"]["key"])), "key not in the material keys table")
         if "cycle" in df.columns and name != "cycles":
             flag(~df["cycle"].isin(set(self.tables["cycles"]["cycle"])), "cycle not set up yet")
-        if "model" in df.columns and name not in ("models",):
-            flag((df["model"] != "") & ~df["model"].isin(set(self.tables["models"]["model"])), "cost model not in the cost models table")
-        if "feedstock" in df.columns and name not in ("commodities", "model_feedstocks"):
-            flag(~df["feedstock"].isin(set(self.tables["commodities"]["feedstock"])), "commodity not in the commodities table")
         if "currency" in df.columns and name in ("fx",):
             flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")
         return errs
@@ -1967,37 +1960,6 @@ class Workspace:
         return {"ok": True, "state": to}
 
     @_action
-    def new_cycle(self, cycle: str, cycle_month: str, actualised_quarters: int, copy_from: str | None,
-                  user: str, role: str) -> dict:
-        self._check_role(role, {"fpa"})
-        cycle = cycle.strip()
-        cyc = self.tables["cycles"]
-        if not re.match(r"^[A-Za-z]{3}-\\d{2}$", cycle):
-            raise service.DataError("Name the cycle like Dec-26.")
-        if cycle in set(cyc["cycle"]):
-            raise service.DataError(f"{cycle} already exists.")
-        if not M_RX.match(cycle_month):
-            raise service.DataError("Cycle month must look like 2026-12.")
-        src = copy_from or cyc["cycle"].iloc[-1]
-        if src not in set(cyc["cycle"]):
-            raise service.DataError(f"Unknown cycle '{src}'.")
-        base = cyc[cyc["cycle"] == src].iloc[0].to_dict()
-        row = {**base, "cycle": cycle, "cycle_month": cycle_month, "actualised_quarters": str(int(actualised_quarters)),
-               "snapshot_only": "False"}
-        self._save("cycles", pd.concat([cyc, pd.DataFrame([row])], ignore_index=True))
-        copied = {}
-        for n in CARRY_FORWARD:
-            df = self.tables[n]
-            part = df[df["cycle"] == src].assign(cycle=cycle)
-            if len(part):
-                self._save(n, pd.concat([df, part], ignore_index=True))
-                copied[n] = int(len(part))
-        self._set_state(cycle, "open", user, f"copied settings from {src}")
-        self._audit(user, role, "new_cycle", cycle=cycle, detail=f"Started from {src}; carried forward "
-                    + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
-        return {"ok": True, "copied": copied}
-
-    @_action
     def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:
         row = {"cycle": cycle, **settings}
         return self.upsert("cycles", row, reason, user, role)
@@ -2118,9 +2080,9 @@ plus CC Volume. Price validation needs the COC NMCI, so it lives in engine/pipel
 Pure function: DataFrames in, DataFrame out. Prices are in original (purchase) currency.
 
 Input \`grid\`: one row per key x quarter of the cycle, every quarter present, with columns
-    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model, oc_eq_lc,
+    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model (a cost model index is given), oc_eq_lc,
     actual_price_oc, latest4q_price_oc, cpe_price_oc, override_price_oc, wap_0503_oc, wap_1601_oc,
-    final_index, price_index (14.18 Price Index, optional), emb_factor_coc, actual_volume, forecast_volume,
+    final_index (the cost model index, given as data), emb_factor_coc, actual_volume, forecast_volume,
     prev_price_oc, prev_source            (previous cycle snapshot, 05.10 / 05.03)
 """
 
@@ -2223,8 +2185,6 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         net = np.where(cm, _n(d["final_index"]), 0.0)
         pack_ok = (is_base & np.isin(src, [PCP, PQA])) | (is_base & top & (src == PCODE)) | \\
                   (is_base & tail & (src == PCWAP)) | (~is_base & (src == IDXPREQ))
-        price_index = _n(d["price_index"]) if "price_index" in d else np.zeros(len(d))
-        pack_ok &= ~(tail & (price_index == 0))
         # Actualized is not in the zero list: actualised quarters carry the index too (display only:
         # impacts use actual prices there, and PREVIOUS(Forecast Price) starts from the base quarter)
         fni = np.where(np.isin(src, [CPE, OVR, ROLLOVER, MISSING]), 0.0, np.where(~pack, net, np.where(pack_ok, net, 0.0)))
@@ -2299,12 +2259,6 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
 
-
-def final_end_rate(fx: pd.DataFrame, currency: str, region_eu: bool) -> pd.Series:
-    """'Final End rate' of a currency by quarter, for one cycle: END EUR in the EU region, else END USD."""
-    col = "end_eur" if region_eu else "end_usd"
-    s = fx[fx["currency"] == currency].set_index("quarter")[col]
-    return s.astype(float)
 `,l=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
@@ -2503,6 +2457,16 @@ def quarter_index(label: str) -> int:
     return int(m.group(1)) * 4 + int(m.group(2)) - 1
 
 
+def quarter_label(qi: int) -> str:
+    return f"FY{qi // 4}-Q{qi % 4 + 1}"
+
+
+def month_ord(m: str) -> int:
+    """Month 'YYYY-MM' as an ordinal (months since year 2000)."""
+    y, mm = str(m).split("-")[:2]
+    return (int(y) % 100) * 12 + int(mm) - 1
+
+
 def _num(s: pd.Series) -> np.ndarray:
     return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=float)
 
@@ -2677,216 +2641,17 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,d=`"""Commodity index per cost model (Anaplan 14.04 - 14.21), for one cycle.
-
-    14.18 Final Index = Price Index                       if the model's Price Index applicability is on
-                      = Index Override                    else if an override is entered
-                      = Feedstock + Conversion Cost + Feedstock Forex + Conversion Forex   otherwise
-
-  Feedstock Index (14.09)      = sum over the model's feedstocks of  QoQ movement x weightage
-                                 QoQ movement = override, else buyer input QoQ (Non-CRM), else the lagged
-                                 movement of the monthly commodity price (Net if entered, else Gross) (14.23)
-  Conversion Cost Index (14.15)= sum over components of  (override or country QoQ input, 14.24) x weightage
-  Feedstock Forex (14.10)      = sum of  forex movement(model currency / feedstock currency, lag) x weightage
-                                 x (1 + feedstock QoQ movement)
-  Conversion Forex (14.14)     = same with the conversion component's currency and QoQ movement
-  Feedstock / both forex parts count only if the model's applicability for them is on (14.03).
-  The logistics index (14.16/14.17) is calculated in Anaplan but is NOT part of Total Index, so it is not used.
-
-Lags. Commodity price movement uses 3-month windows; the window ends this many months before quarter end:
-    No Lag 0, One Quarter 3, Quarter+1 4, Quarter+2 5, Two Quarters 6        (01.05 month parameters)
-  movement(q) = avg(window q) / avg(window q-1) - 1   (0 if the earlier window averages 0)
-Forex movement uses quarterly Final End rates R:
-    No Lag R0/R1-1, One Quarter R1/R2-1, Two Quarters R2/R3-1,
-    Quarter+1 (2R1+R2)/(2R2+R3)-1, Quarter+2 (2R2+R3)/(2R3+R4)-1        (Rn = n quarters back)
-  Anaplan returns 0 for a division by zero; so does this module.
-
-Pure: DataFrames in, DataFrame out.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine.fx import final_end_rate
-from engine.impacts import quarter_index
-
-PRICE_SHIFT = {"No Lag": 0, "One Quarter": 3, "Quarter+1": 4, "Quarter+2": 5, "Two Quarters": 6}
-LAGS = list(PRICE_SHIFT)
-OUT = ["model", "quarter", "feedstock_index", "conversion_index", "feedstock_forex", "conversion_forex",
-       "total_index", "price_index", "final_index",
-       # parts used by the NMCI breakdown (14.26 / 14.27): not gated by applicability, as in 14.18
-       "gross_feedstock_index", "feedstock_index_wo", "conversion_index_wo"]
-
-
-def month_ord(m: str) -> int:
-    y, mm = str(m).split("-")[:2]
-    return (int(y) % 100) * 12 + int(mm) - 1
-
-
-def quarter_label(qi: int) -> str:
-    return f"FY{qi // 4}-Q{qi % 4 + 1}"
-
-
-def _q_end_month(qi: int) -> int:
-    return (qi // 4) * 12 + (qi % 4) * 3 + 2
-
-
-def price_movement(monthly: dict[int, float], qi: int, lag: str) -> float:
-    """14.23 'Final Price QOQ' (or 'Gross QOQ' on gross prices) for one quarter. monthly: month ordinal -> price."""
-    if lag not in PRICE_SHIFT:
-        return 0.0
-    s = PRICE_SHIFT[lag]
-
-    def window(q):
-        end = _q_end_month(q) - s
-        return sum(monthly.get(m, 0.0) for m in (end - 2, end - 1, end)) / 3
-
-    prev = window(qi - 1)
-    return window(qi) / prev - 1 if prev != 0 else 0.0
-
-
-def forex_movement(rate: dict[int, float], qi: int, lag: str) -> float:
-    """14.10 / 14.14 'Forex Movement' for one quarter. rate: quarter index -> exchange rate."""
-    R = lambda n: rate.get(qi - n, 0.0)  # noqa: E731
-
-    def ratio(a, b):
-        return a / b - 1 if b != 0 else 0.0
-
-    if lag == "No Lag":
-        return ratio(R(0), R(1))
-    if lag == "One Quarter":
-        return ratio(R(1), R(2))
-    if lag == "Two Quarters":
-        return ratio(R(2), R(3))
-    if lag == "Quarter+1":
-        return ratio(2 * R(1) + R(2), 2 * R(2) + R(3))
-    if lag == "Quarter+2":
-        return ratio(2 * R(2) + R(3), 2 * R(3) + R(4))
-    return 0.0
-
-
-def _b(v) -> bool:
-    return str(v).strip().lower() in ("true", "1", "yes", "y", "t")
-
-
-def _f(v) -> float:
-    try:
-        x = float(v)
-        return 0.0 if np.isnan(x) else x
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def model_index(*, quarters: list[str], models: pd.DataFrame, model_feedstocks: pd.DataFrame, commodities: pd.DataFrame,
-                commodity_prices: pd.DataFrame, buyer_input: pd.DataFrame, model_conversion: pd.DataFrame,
-                conversion_cost: pd.DataFrame, price_index: pd.DataFrame, overrides: pd.DataFrame,
-                fx: pd.DataFrame, currencies: pd.DataFrame) -> pd.DataFrame:
-    """Final Index per model x quarter for ONE cycle (all inputs already filtered to that cycle).
-
-    overrides: model, quarter, item, value  -- item = a feedstock name (14.09 Override QoQ % Movement),
-               a conversion component (14.15 Override), or 'Final Index' (14.18 Index Override)."""
-    qis = [quarter_index(q) for q in quarters]
-    eu = dict(zip(currencies["currency"], currencies["eu_segment"].astype(str).str.upper().eq("EU")))
-    com = commodities.set_index("feedstock")
-
-    prices: dict[str, dict[int, float]] = {}
-    gross_prices: dict[str, dict[int, float]] = {}
-    for f, d in commodity_prices.groupby("feedstock"):
-        net = pd.to_numeric(d["net"], errors="coerce").fillna(0.0)
-        gross = pd.to_numeric(d["gross"], errors="coerce").fillna(0.0)
-        prices[f] = dict(zip(d["month"].map(month_ord), np.where(net != 0, net, gross)))
-        gross_prices[f] = dict(zip(d["month"].map(month_ord), gross))
-    buyer = {(r.feedstock, quarter_index(r.quarter)): _f(r.qoq) for r in buyer_input.itertuples()}
-    conv = {(r.component, r.country, quarter_index(r.quarter)): _f(r.qoq) for r in conversion_cost.itertuples()}
-    pidx = {(r.model, quarter_index(r.quarter)): _f(r.index) for r in price_index.itertuples()}
-    ovr = {(r.model, quarter_index(r.quarter), str(r.item)): _f(r.value) for r in overrides.itertuples()}
-
-    rate_cache: dict[tuple, dict[int, float]] = {}
-
-    def xrate(model_ccy: str, other_ccy: str) -> dict[int, float]:
-        k = (model_ccy, other_ccy)
-        if k not in rate_cache:
-            region = eu.get(model_ccy, True)
-            a = final_end_rate(fx, model_ccy, region)
-            b = final_end_rate(fx, other_ccy, region)
-            rate_cache[k] = {quarter_index(q): (a.get(q, 0.0) / b.get(q, 0.0) if b.get(q, 0.0) else 0.0) for q in a.index}
-        return rate_cache[k]
-
-    # Look-ups built once (not per model and quarter): commodity type and currency, each model's feedstock and
-    # conversion lines as plain tuples.
-    com_type = {f: str(t) for f, t in zip(com.index, com["type"])}
-    com_ccy = {f: c for f, c in zip(com.index, com["currency"])} if "currency" in com.columns else {}
-
-    def lines(df: pd.DataFrame, cols: list[str]) -> dict[str, list[dict]]:
-        out: dict[str, list[dict]] = {}
-        for r in df[["model", *[c for c in cols if c in df.columns]]].to_dict("records"):
-            out.setdefault(r["model"], []).append(r)
-        return out
-
-    fs_by = lines(model_feedstocks, ["feedstock", "weightage", "lag", "currency"])
-    cc_by = lines(model_conversion, ["component", "weightage", "lag", "currency"])
-    fs_prep = {}
-    for mdl, fl in fs_by.items():
-        out = []
-        for f in fl:
-            kind = com_type.get(f["feedstock"], "EA")
-            ccy = com_ccy.get(f["feedstock"]) if kind.upper() == "EA" and f["feedstock"] in com_type else (f.get("currency") or "")
-            out.append((str(f["feedstock"]), f["feedstock"], _f(f["weightage"]), str(f["lag"]), kind.upper().startswith("NON"), ccy))
-        fs_prep[mdl] = out
-    cc_prep = {mdl: [(str(c["component"]), c["component"], _f(c["weightage"]), str(c["lag"]), c.get("currency") or "")
-                     for c in cl] for mdl, cl in cc_by.items()}
-
-    rows = []
-    for m in models.itertuples():
-        appl = {c: _b(getattr(m, c, False)) for c in ("feedstock", "feedstock_forex", "conversion_forex", "price_index")}
-        fs = fs_prep.get(m.model, [])
-        cc = cc_prep.get(m.model, [])
-        for qi in qis:
-            fi = ffx = ci = cfx = gfi = fwo = cwo = 0.0
-            for name, feed, w, lag, non, f_ccy in fs:
-                o = ovr.get((m.model, qi, name), 0.0)
-                if non:
-                    base = gross = buyer.get((feed, qi), 0.0)
-                else:
-                    base = price_movement(prices.get(feed, {}), qi, lag)
-                    gross = price_movement(gross_prices.get(feed, {}), qi, lag)
-                mv = o if o != 0 else base
-                fi += mv * w
-                fwo += base * w          # 14.09 'Final QOQ Movement - without Override with Wgt.'
-                gfi += gross * w         # 14.09 'QOQ Movement based on Gross Price with Wgt.'
-                ffx += forex_movement(xrate(m.currency, f_ccy), qi, lag) * w * (1 + mv) if f_ccy else 0.0
-            for name, comp, w, lag, c_ccy in cc:
-                o = ovr.get((m.model, qi, name), 0.0)
-                raw = conv.get((comp, m.country, qi), 0.0)
-                mv = o if o != 0 else raw
-                ci += mv * w
-                cwo += raw * w           # 14.15 'Final QOQ Movement - without Override with Wgt.'
-                cfx += forex_movement(xrate(m.currency, c_ccy), qi, lag) * w * (1 + mv) if c_ccy else 0.0
-            fi = fi if appl["feedstock"] else 0.0
-            ffx = ffx if appl["feedstock_forex"] else 0.0
-            cfx = cfx if appl["conversion_forex"] else 0.0
-            total = fi + ci + ffx + cfx
-            p = pidx.get((m.model, qi), 0.0) if appl["price_index"] else 0.0
-            io = ovr.get((m.model, qi, "Final Index"), 0.0)
-            final = p if appl["price_index"] else (io if io != 0 else total)
-            rows.append((m.model, quarter_label(qi), fi, ci, ffx, cfx, total, p, final, gfi, fwo, cwo))
-    return pd.DataFrame(rows, columns=OUT)
-`,f=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,d=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
 Sign convention as everywhere: positive = saving. Every part is gated by "base spend = 0 or current spend = 0 -> 0",
 and Others = NMCI - the sum of the named parts, so the parts always add up to NMCI.
 
-Index parts per model x quarter (14.18 / 14.26), from engine/index.py:
-    gross    Gross Feedstock Index       (gross commodity price movement x weight; buyer QoQ for non-market feedstocks)
-    fs_wo    Feedstock Index w/o override (net price movement x weight)
-    fs       Feedstock Index with override (and gated by the feedstock applicability)
-    cc_wo    Conversion Cost Index w/o override;   cc  with override
-    forex    Feedstock Forex + Conversion Forex;    final  14.18 Final Index
-Models with a supplier Price Index get 0 for every factor, so their NMCI lands in Others / (Contract) Actualization.
+Index parts per key x quarter, given as data with the cost model index (table cost_model_index):
+    fs       feedstock part     cc  conversion part     forex  currency part     final  the whole index
+Cost models are not built in this app for now, so there is no gross / net / override split: a part that is not given
+is 0, and whatever the parts do not explain lands in Others.
 
 COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot), BQ = base quarter:
     Actualization           t < BQ:  (Pp - Pc) x Vc - Direct - Embedded
@@ -2901,8 +2666,7 @@ COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot)
       (1 + previous cycle's Final Index), 0 if d <= 0.
   CF (d = 1..5) = prod over FBQ+1..t of (1 + previous cycle's part) - prod of (1 + this cycle's part); 0 otherwise.
       Conversion factors are ROUNDed to 2 decimals when d = 1 (as in the blueprint).
-  Gross = CF_gross x ..;  Net = CF_fs_wo x .. - Gross;  Feedstock override = CF_fs x .. - Gross - Net;
-  Conversion = CF_cc_wo x ..;  Conversion override = CF_cc x .. - Conversion.
+  Feedstock = CF_fs x ..;  Conversion = CF_cc x .. .
 
 YOY (07.01), against the same quarter last year:
     Base Actualization = C1 + C2 + C3 + C4 (14.28): the gap between each of the last four quarters' price and the
@@ -2911,16 +2675,13 @@ YOY (07.01), against the same quarter last year:
         C(m), a = t - m (m = 3, 2, 1, 0 for C1..C4): 0 if spend[a] = 0 (C1-C3);
             spend[a-1] <> 0:  (P[a-1] x R(m) - P[a]) x R(m-1) .. R(0) x V[t]
             else spend[a-2] <> 0:  (P[a-2] x R(m+1) x R(m) - P[a]) x R(m-1) .. R(0) x V[t];  else 0
-    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (minus earlier parts as for COC; forex minus Embedded)
+    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (forex minus Embedded)
         with Y = prod over t-3..t of (1 + this cycle's part) - 1.
 
 QOQ (07.03), against the previous quarter:
     Actualization           t < BQ:  (Pq-1 - Pq) x Vq - Direct - Embedded
     Contract Actualization  t = BQ and CPE flag
-    Gross = -Pq-1 x gross[t] x Vq;  Net = -Pq-1 x fs[t] x Vq - Gross   (with override, as in the blueprint)
-    Feedstock override = -(Pq-1 x fs[t] x Vq - Gross - Net)            (the -1 covers the whole IF, as in the blueprint)
-    Conversion = -Pq-1 x cc_wo[t] x Vq;  Conversion override = -(Pq-1 x cc[t] x Vq) - Conversion
-    Forex = -Pq-1 x forex[t] x Vq - Embedded;   all 0 for Price Index models.
+    Feedstock = -Pq-1 x fs[t] x Vq;  Conversion = -Pq-1 x cc[t] x Vq;  Forex = -Pq-1 x forex[t] x Vq - Embedded
 
 Pure functions: DataFrames in, DataFrame out.
 """
@@ -2932,10 +2693,10 @@ import pandas as pd
 
 from engine.impacts import quarter_index
 
-PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "gross_feedstock", "net_feedstock",
-         "feedstock_override", "conversion", "conversion_override", "forex", "others"]
+PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",
+         "others"]
 COLS = [f"nmci_{p}" for p in PARTS]
-IDX = ["idx_gross", "idx_fs_wo", "idx_fs", "idx_cc_wo", "idx_cc", "idx_forex", "idx_final"]
+IDX = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
 OVERRIDES = "Overrides"
 CPE = "CPE"
 
@@ -3006,11 +2767,6 @@ def _base_quarter(rows: pd.DataFrame) -> int | None:
     return min(map(quarter_index, fc)) if len(fc) else None
 
 
-def _key_flag(G: _Grid, rows: pd.DataFrame, col: str) -> np.ndarray:
-    s = rows.drop_duplicates("key").set_index("key")[col].astype(bool)
-    return np.array([bool(s.get(k, False)) for k in G.keys])[:, None].repeat(G.nq, 1)
-
-
 def _cpe(G: _Grid, rows: pd.DataFrame, bq: int):
     """CPE flag (CPE at BQ <> 0 and source = Overrides) and CPE Base Quarter (override at BQ <> 0 or source at BQ = CPE)."""
     src = G.mat(rows, "price_source", fill="")
@@ -3037,7 +2793,6 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
     if bq is None:
         return _finish(G, L, gate, {}, lines)
     t = G.t
-    pidx = _key_flag(G, current, "price_index_model")
     flag, cpe_base = _cpe(G, current, bq)
     pyq3 = quarter_index(str(current["pyq3"].dropna().iloc[0])) if "pyq3" in current and current["pyq3"].notna().any() else bq - 5
     pq = bq - 1
@@ -3062,13 +2817,13 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
         return np.cumprod(np.where(t > fbq, 1 + a, 1.0), axis=1)
 
     pni = G.mat(previous, "idx_final")
-    pcf = _z(pidx | (d <= 0), cum(pni))
+    pcf = _z(d <= 0, cum(pni))
 
     def cf(part: str, round1: bool = False) -> np.ndarray:
         v = cum(G.mat(previous, part)) - cum(G.mat(current, part))
         if round1:
             v = np.where(d == 1, np.round(v, 2), v)
-        return _z(pidx | (d <= 0) | (d > 5), v)
+        return _z((d <= 0) | (d > 5), v)
 
     vc = L["cur_volume"]
     base = vc * pc_f
@@ -3078,11 +2833,8 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
     p["actualization"] = np.where(t < bq, nmci_fx, 0.0)
     p["contract_actualization"] = np.where(at_bq & flag, nmci_fx, 0.0)
     p["baseline"] = np.where((t > bq) | (at_bq & ~cpe_base), (pp_oc_f - pc_oc_f) * pcf * vc * G.mat(current, "oc_to_eur_prev"), 0.0)
-    p["gross_feedstock"] = _z(at_bq, cf("idx_gross") * base)
-    p["net_feedstock"] = _z(at_bq, cf("idx_fs_wo") * base - p["gross_feedstock"])
-    p["feedstock_override"] = _z(at_bq, cf("idx_fs") * base - p["gross_feedstock"] - p["net_feedstock"])
-    p["conversion"] = _z(at_bq, cf("idx_cc_wo", True) * base)
-    p["conversion_override"] = _z(at_bq, cf("idx_cc", True) * base - p["conversion"])
+    p["feedstock"] = _z(at_bq, cf("idx_fs") * base)
+    p["conversion"] = _z(at_bq, cf("idx_cc", True) * base)
     p["forex"] = np.where(t > bq, cf("idx_forex") * base - L["embedded_fx"], 0.0)
     return _finish(G, L, gate, p, lines)
 
@@ -3092,7 +2844,6 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
 def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.yoy output. rows: the cycle's pipeline rows."""
     G, L, gate = _setup(lines, rows)
-    pidx = _key_flag(G, rows, "price_index_model")
     P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]
     idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")
 
@@ -3112,15 +2863,12 @@ def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
 
     def y(part: str) -> np.ndarray:
         x = G.mat(rows, part)
-        return _z(pidx, (1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)
+        return ((1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)
 
     base = -1 * L["base_price"] * V
     p = {"base_actualization": C(3) + C(2) + C(1) + C(0)}
-    p["gross_feedstock"] = base * y("idx_gross")
-    p["net_feedstock"] = base * y("idx_fs_wo") - p["gross_feedstock"]
-    p["feedstock_override"] = base * y("idx_fs") - p["gross_feedstock"] - p["net_feedstock"]
-    p["conversion"] = base * y("idx_cc_wo")
-    p["conversion_override"] = base * y("idx_cc") - p["conversion"]
+    p["feedstock"] = base * y("idx_fs")
+    p["conversion"] = base * y("idx_cc")
     p["forex"] = base * y("idx_forex") - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
 
@@ -3132,7 +2880,6 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     G, L, gate = _setup(lines, rows)
     bq = _base_quarter(rows)
     t = G.t
-    pidx = _key_flag(G, rows, "price_index_model")
     flag = _cpe(G, rows, bq)[0] & (t == bq) if bq is not None else np.zeros_like(t, bool)
     bq = bq if bq is not None else 10**9
     pq, vq = L["base_price"], L["cur_volume"]
@@ -3141,19 +2888,16 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p = {}
     p["actualization"] = np.where((t < bq) & ~flag, nmci_fx, 0.0)
     p["contract_actualization"] = np.where((t == bq) & flag, nmci_fx, 0.0)
-    p["gross_feedstock"] = _z(pidx, -pq * ix["idx_gross"] * vq)
-    p["net_feedstock"] = _z(pidx, -pq * ix["idx_fs"] * vq - p["gross_feedstock"])
-    p["feedstock_override"] = _z(pidx, -(pq * ix["idx_fs"] * vq - p["gross_feedstock"] - p["net_feedstock"]))
-    p["conversion"] = _z(pidx, -pq * ix["idx_cc_wo"] * vq)
-    p["conversion_override"] = _z(pidx, -(pq * ix["idx_cc"] * vq) - p["conversion"])
-    p["forex"] = _z(pidx, -pq * ix["idx_forex"] * vq - L["embedded_fx"])
+    p["feedstock"] = -pq * ix["idx_fs"] * vq
+    p["conversion"] = -pq * ix["idx_cc"] * vq
+    p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
-`,p=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,f=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
     04.03 GLI type, Top / Tail  engine/gli.py
-    14.xx index per cost model  engine/index.py
+    cost model index            given per cycle x key x quarter (table cost_model_index), not calculated here
     06.02 embedded factors      engine/embedded.py
     16.01 / 05.03 weighted-average prices   engine/wap.py
     04.02 Forecast Engine       engine/forecast.py
@@ -3167,10 +2911,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from engine import embedded, fx as fxm, gli, impacts, index as idxm, wap as wapm
+from engine import embedded, fx as fxm, gli, impacts, wap as wapm
 from engine.forecast import FP, forecast_cycle
-from engine.impacts import quarter_index
-from engine.index import month_ord
+from engine.impacts import month_ord, quarter_index, quarter_label
 
 INPUTS: dict[str, list[str]] = {
     # parameters (01.01 / 01.02 per cycle)
@@ -3180,7 +2923,7 @@ INPUTS: dict[str, list[str]] = {
     "fx": ["cycle", "currency", "quarter", "avg_eur", "end_eur", "avg_usd", "end_usd"],
     # master data
     "keys": ["key", "material_code", "material", "category", "site", "country", "country_code", "uom", "payment_term",
-             "oc", "lc", "supplier", "supplier_code", "market", "model", "pam_key", "creation_date", "purchase_commodity",
+             "oc", "lc", "supplier", "supplier_code", "market", "pam_key", "creation_date", "purchase_commodity",
              "muc", "gli_excluded"],
     "gli_parameters": ["category", "percentage"],
     # transactions
@@ -3189,15 +2932,10 @@ INPUTS: dict[str, list[str]] = {
     "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],
     "overrides": ["cycle", "key", "quarter", "override_price_oc"],
     "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],
-    # index (14.xx)
-    "models": ["model", "country", "currency", "feedstock", "conversion_cost", "feedstock_forex", "conversion_forex", "price_index"],
-    "model_feedstocks": ["model", "feedstock", "weightage", "lag", "currency"],
-    "commodities": ["feedstock", "type", "currency"],
-    "commodity_prices": ["cycle", "feedstock", "month", "gross", "net"],
-    "commodity_buyer_input": ["cycle", "feedstock", "quarter", "qoq"],
-    "model_conversion": ["model", "component", "weightage", "currency", "lag"],
-    "conversion_cost": ["cycle", "component", "country", "quarter", "qoq"],
-    "price_index": ["cycle", "model", "quarter", "index"],
+    # cost model index: the quarter's price movement from the cost model, given as data (not calculated here).
+    # A key with a row in the cycle counts as having a cost model. feedstock / conversion / forex are the index's
+    # parts for the NMCI breakdown (blank = 0; what they don't cover shows as Others).
+    "cost_model_index": ["cycle", "key", "quarter", "index", "feedstock", "conversion", "forex"],
     # embedded exposure (06.02)
     "embedded_exposure": ["cycle", "embedded_key", "currency", "quarter", "exposure_pct"],
     # validation (03.10 - 03.12, 02.10 / 02.11)
@@ -3206,21 +2944,20 @@ INPUTS: dict[str, list[str]] = {
 }
 OPTIONAL: dict[str, list[str]] = {
     "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals
-    "index_overrides": ["cycle", "model", "quarter", "item", "value"],
     "gli_overrides": ["cycle", "country", "material_code", "classification"],
 }
 ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]
-IDX_PARTS = ["idx_gross", "idx_fs_wo", "idx_fs", "idx_cc_wo", "idx_cc", "idx_forex", "idx_final"]
-BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "price_index_model",
-                "pyq3", *IDX_PARTS]
+IDX_PARTS = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
+INDEX_PARTS = {"feedstock": "idx_fs", "conversion": "idx_cc", "forex": "idx_forex", "index": "idx_final"}
+BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "pyq3", *IDX_PARTS]
 TRACE = ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "forecast_price",
          "prev_price_oc", "coc_movement", "qoq_movement", "nmci_pre_validation", "coc_outlier", "nmci_outlier", "approved",
          "gli_tier", "gli_status", "wap_oc", "latest4q_price_oc"]
 
 
 NUMERIC = {"actual_volume", "actual_spend_oc", "actual_spend_eur", "forecast_volume", "cpe_price_oc", "override_price_oc",
-           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "weightage", "gross", "net", "qoq", "index",
-           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev", "value",
+           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "index", "feedstock", "conversion", "forex",
+           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev",
            "actualised_quarters"}
 
 
@@ -3286,8 +3023,6 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
     keys = t["keys"].copy()
     keys["gli_excluded"] = _bool(keys["gli_excluded"])
-    keys["model"] = keys["model"].fillna("").astype(str).replace("nan", "")
-    keys["has_cost_model"] = keys["model"] != ""
     keys["oc_eq_lc"] = keys["oc"] == keys["lc"]
     keys["org_currency"], keys["local_currency"] = keys["oc"], keys["lc"]
     keys["embedded_key"] = embedded.embedded_key(keys)
@@ -3315,19 +3050,14 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     def by_cycle(df: pd.DataFrame, name: str) -> pd.DataFrame:
         return df[df["cycle"] == name].drop(columns="cycle")
 
-    pidx_models = set(t["models"].loc[_bool(t["models"]["price_index"]), "model"])
+    cmi = t["cost_model_index"].copy()
+    for c in INDEX_PARTS:
+        cmi[c] = pd.to_numeric(cmi[c], errors="coerce").fillna(0.0) if c in cmi else 0.0
 
     def cycle_index(name: str) -> pd.DataFrame:
-        """14.18 per model x quarter for one cycle, with the NMCI-breakdown parts (14.26) as idx_* columns."""
-        i = idxm.model_index(
-            quarters=quarters, models=t["models"], model_feedstocks=t["model_feedstocks"], commodities=t["commodities"],
-            commodity_prices=by_cycle(t["commodity_prices"], name), buyer_input=by_cycle(t["commodity_buyer_input"], name),
-            model_conversion=t["model_conversion"], conversion_cost=by_cycle(t["conversion_cost"], name),
-            price_index=by_cycle(t["price_index"], name), overrides=by_cycle(opt["index_overrides"], name),
-            fx=by_cycle(fx_all, name), currencies=t["currencies"])
-        return i.assign(idx_gross=i["gross_feedstock_index"], idx_fs_wo=i["feedstock_index_wo"], idx_fs=i["feedstock_index"],
-                        idx_cc_wo=i["conversion_index_wo"], idx_cc=i["conversion_index"],
-                        idx_forex=i["feedstock_forex"] + i["conversion_forex"], idx_final=i["final_index"])
+        """The cost model index per key x quarter for one cycle, with its NMCI-breakdown parts as idx_* columns."""
+        i = by_cycle(cmi, name)[["key", "quarter", *INDEX_PARTS]].drop_duplicates(["key", "quarter"], keep="last")
+        return i.rename(columns=INDEX_PARTS).assign(final_index=lambda d: d["idx_final"])
 
     # ---------- the first cycle's snapshot ----------
     first = cycles.iloc[0]
@@ -3339,7 +3069,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     s0 = s0.merge(kr0, on=["key", "quarter"], how="left").fillna({"oc_to_eur": 0.0, "end_rate_to_lc": 0.0, "avg_eur_lc": 0.0})
     s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]
     snaps[first["cycle"]] = s0
-    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]), pidx_models)
+    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
     out = []
 
     for i, cyc in cycles.iterrows():
@@ -3368,7 +3098,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             new_gli_after=new_after, segregation_basis=_segregation_basis(cyc), percentage=pct,
             overrides=by_cycle(opt["gli_overrides"], name) if len(opt["gli_overrides"]) else None)
 
-        # ---------- 14.xx index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------
+        # ---------- cost model index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------
         idx = cycle_index(name)
         if not bool(cyc["model_logic"]):         # 04.02 Net Index = 0 when Model Logic is off
             idx["final_index"] = 0.0
@@ -3389,7 +3119,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
              .merge(by_cycle(t["overrides"], name), on=["key", "quarter"], how="left")
              .merge(w16, on=["key", "quarter"], how="left")
              .merge(w05.rename(columns={"top_avg_oc": "wap_0503_oc"}), on=["key", "quarter"], how="left")
-             .merge(idx[["model", "quarter", "final_index", "price_index", *IDX_PARTS]], on=["model", "quarter"], how="left")
+             .merge(idx[["key", "quarter", "final_index", *IDX_PARTS]], on=["key", "quarter"], how="left")
              .merge(emb.rename(columns={"coc_oc": "emb_factor_coc_oc", "coc_eur": "emb_factor_coc", "yoy": "emb_factor_yoy",
                                         "qoq": "emb_factor_qoq"}), on=["embedded_key", "quarter"], how="left")
              .merge(snap[["key", "quarter", "price_oc", "volume", "source"]].rename(
@@ -3397,7 +3127,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
              .merge(kr, on=["key", "quarter"], how="left")
              .merge(kr_p[["key", "quarter", "oc_to_eur"]].rename(columns={"oc_to_eur": "oc_to_eur_prev"}), on=["key", "quarter"], how="left"))
         num = ["actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur", "latest4q_price_oc", "forecast_volume",
-               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index", "price_index",
+               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index",
                "emb_factor_coc_oc", "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "prev_price_oc", "prev_volume",
                "end_rate_to_lc", "oc_to_eur", "avg_eur_lc", "oc_to_eur_prev", *IDX_PARTS]
         g = _num(g, num)
@@ -3405,10 +3135,10 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         g["gli_tier"] = g["gli_tier"].fillna("Tail").astype(str)
         g["gli_type_yoy"] = g["gli_type_yoy"].fillna(False).astype(bool)
         g["wap_1601_oc"] = g["wap_oc"]
+        g["has_cost_model"] = g["key"].isin(set(idx["key"]))
 
         eng = forecast_cycle(g.assign(emb_factor_coc=g["emb_factor_coc_oc"]), heavy=bool(cyc["heavy"]))
         g = g.drop(columns=["actualised"]).merge(eng.drop(columns=["prev_price_oc"]), on=["key", "quarter"], how="left")
-        g["price_index_model"] = g["model"].isin(pidx_models)
         g["pyq3"] = _previous_year_q3(cyc)
         rows = _impact_rows(g, name, n_act, quarters)
 
@@ -3420,7 +3150,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         cp_ = rows["_cur_price"].to_numpy(float)
         ref_coc = (g["wap_oc"] * g["oc_to_eur_prev"]).to_numpy(float)
         wy = rows[["key", "quarter"]].merge(
-            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: idxm.quarter_label(quarter_index(q) + 4))),
+            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: quarter_label(quarter_index(q) + 4))),
             on=["key", "quarter"], how="left")["wap_eur"].fillna(0.0).to_numpy(float)
 
         def deviation(ref):
@@ -3497,11 +3227,11 @@ def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -
 
 
 def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: pd.DataFrame, quarters: list[str],
-                   idx: pd.DataFrame, pidx_models: set[str]) -> pd.DataFrame:
+                   idx: pd.DataFrame) -> pd.DataFrame:
     """Impact-input rows for the snapshot cycle, so the first real cycle has a COC base (and an index snapshot)."""
     n_act = int(cyc["actualised_quarters"])
-    g = (snap.merge(keys[["key", "oc_eq_lc", "model"]], on="key", how="left")
-         .merge(idx[["model", "quarter", *IDX_PARTS]], on=["model", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})
+    g = (snap.merge(keys[["key", "oc_eq_lc"]], on="key", how="left")
+         .merge(idx[["key", "quarter", *IDX_PARTS]], on=["key", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})
          .merge(act[["key", "quarter", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")
          ).fillna({"actual_price_eur": 0, "actual_volume": 0, "actual_spend_eur": 0})
     a = g["quarter"].map(lambda q: quarters.index(q) < n_act)
@@ -3512,9 +3242,9 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "forecast_volume": g["volume"], "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"],
         "oc_eq_lc": g["oc_eq_lc"], "emb_factor_coc": 0.0, "emb_factor_yoy": 0.0, "emb_factor_qoq": 0.0, "price_validation": 0,
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
-        "price_index_model": g["model"].isin(pidx_models), **{c: g[c] for c in IDX_PARTS},
+        **{c: g[c] for c in IDX_PARTS},
     })
-`,m=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,p=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -3588,7 +3318,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,h=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,m=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -4107,2180 +3837,2284 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,g=`feedstock,type,currency\r
-Aluminium,EA,USD\r
-PET resin,EA,USD\r
-Polyethylene,EA,USD\r
-Containerboard,EA,EUR\r
-Glass energy,EA,EUR\r
-Raw sugar,EA,USD\r
-Corn,EA,USD\r
-Orange juice,EA,USD\r
-Industrial CO2,Non-CRM,EUR\r
-`,_=`cycle,feedstock,quarter,qoq\r
-Nov-25,Industrial CO2,FY25-Q1,0.0\r
-Nov-25,Industrial CO2,FY25-Q2,0.02\r
-Nov-25,Industrial CO2,FY25-Q3,0.0098\r
-Nov-25,Industrial CO2,FY25-Q4,0.01955\r
-Nov-25,Industrial CO2,FY26-Q1,0.0122\r
-Nov-25,Industrial CO2,FY26-Q2,0.00477\r
-Nov-25,Industrial CO2,FY26-Q3,0.01101\r
-Nov-25,Industrial CO2,FY26-Q4,0.01168\r
-Nov-25,Industrial CO2,FY27-Q1,0.01446\r
-Nov-25,Industrial CO2,FY27-Q2,0.01617\r
-Nov-25,Industrial CO2,FY27-Q3,0.00101\r
-Nov-25,Industrial CO2,FY27-Q4,0.01219\r
-Feb-26,Industrial CO2,FY25-Q1,0.0\r
-Feb-26,Industrial CO2,FY25-Q2,0.02\r
-Feb-26,Industrial CO2,FY25-Q3,0.0098\r
-Feb-26,Industrial CO2,FY25-Q4,0.00971\r
-Feb-26,Industrial CO2,FY26-Q1,0.02781\r
-Feb-26,Industrial CO2,FY26-Q2,0.00897\r
-Feb-26,Industrial CO2,FY26-Q3,0.02269\r
-Feb-26,Industrial CO2,FY26-Q4,0.01476\r
-Feb-26,Industrial CO2,FY27-Q1,0.01166\r
-Feb-26,Industrial CO2,FY27-Q2,0.00433\r
-Feb-26,Industrial CO2,FY27-Q3,-0.00071\r
-Feb-26,Industrial CO2,FY27-Q4,0.01429\r
-Aug-26,Industrial CO2,FY25-Q1,0.0\r
-Aug-26,Industrial CO2,FY25-Q2,0.02\r
-Aug-26,Industrial CO2,FY25-Q3,0.0098\r
-Aug-26,Industrial CO2,FY25-Q4,0.00971\r
-Aug-26,Industrial CO2,FY26-Q1,0.01923\r
-Aug-26,Industrial CO2,FY26-Q2,0.00943\r
-Aug-26,Industrial CO2,FY26-Q3,0.02664\r
-Aug-26,Industrial CO2,FY26-Q4,0.01335\r
-Aug-26,Industrial CO2,FY27-Q1,0.01309\r
-Aug-26,Industrial CO2,FY27-Q2,0.00711\r
-Aug-26,Industrial CO2,FY27-Q3,0.00398\r
-Aug-26,Industrial CO2,FY27-Q4,0.00761\r
-Oct-26,Industrial CO2,FY25-Q1,0.0\r
-Oct-26,Industrial CO2,FY25-Q2,0.02\r
-Oct-26,Industrial CO2,FY25-Q3,0.0098\r
-Oct-26,Industrial CO2,FY25-Q4,0.00971\r
-Oct-26,Industrial CO2,FY26-Q1,0.01923\r
-Oct-26,Industrial CO2,FY26-Q2,0.00943\r
-Oct-26,Industrial CO2,FY26-Q3,0.01869\r
-Oct-26,Industrial CO2,FY26-Q4,0.00718\r
-Oct-26,Industrial CO2,FY27-Q1,0.0039\r
-Oct-26,Industrial CO2,FY27-Q2,0.01792\r
-Oct-26,Industrial CO2,FY27-Q3,0.01194\r
-Oct-26,Industrial CO2,FY27-Q4,0.00416\r
-`,v=`cycle,feedstock,month,gross,net\r
-Nov-25,Aluminium,2024-01,2439.5,2259.5\r
-Nov-25,Aluminium,2024-02,2448.0,2268.0\r
-Nov-25,Aluminium,2024-03,2456.5,2276.5\r
-Nov-25,Aluminium,2024-04,2465.0,2285.0\r
-Nov-25,Aluminium,2024-05,2473.5,2293.5\r
-Nov-25,Aluminium,2024-06,2482.0,2302.0\r
-Nov-25,Aluminium,2024-07,2490.5,2310.5\r
-Nov-25,Aluminium,2024-08,2499.0,2319.0\r
-Nov-25,Aluminium,2024-09,2507.5,2327.5\r
-Nov-25,Aluminium,2024-10,2516.0,2336.0\r
-Nov-25,Aluminium,2024-11,2524.5,2344.5\r
-Nov-25,Aluminium,2024-12,2533.0,2353.0\r
-Nov-25,Aluminium,2025-01,2541.5,2361.5\r
-Nov-25,Aluminium,2025-02,2550.0,2368.0\r
-Nov-25,Aluminium,2025-03,2493.3333,2309.3333\r
-Nov-25,Aluminium,2025-04,2436.6667,2250.6667\r
-Nov-25,Aluminium,2025-05,2380.0,2192.0\r
-Nov-25,Aluminium,2025-06,2406.6667,2216.6667\r
-Nov-25,Aluminium,2025-07,2433.3333,2241.3333\r
-Nov-25,Aluminium,2025-08,2460.0,2266.0\r
-Nov-25,Aluminium,2025-09,2510.0,2314.0\r
-Nov-25,Aluminium,2025-10,2560.0,2362.0\r
-Nov-25,Aluminium,2025-11,2610.0,2410.0\r
-Nov-25,Aluminium,2025-12,2658.0888,2456.0888\r
-Nov-25,Aluminium,2026-01,2663.192,2459.192\r
-Nov-25,Aluminium,2026-02,2670.7275,2464.7275\r
-Nov-25,Aluminium,2026-03,2671.3534,2463.3534\r
-Nov-25,Aluminium,2026-04,2625.455,2415.455\r
-Nov-25,Aluminium,2026-05,2621.1008,2409.1008\r
-Nov-25,Aluminium,2026-06,2655.9364,2441.9364\r
-Nov-25,Aluminium,2026-07,2727.0426,2511.0426\r
-Nov-25,Aluminium,2026-08,2798.3226,2580.3226\r
-Nov-25,Aluminium,2026-09,2781.4613,2561.4613\r
-Nov-25,Aluminium,2026-10,2823.7522,2601.7522\r
-Nov-25,Aluminium,2026-11,2852.8584,2628.8584\r
-Nov-25,Aluminium,2026-12,2869.1552,2643.1552\r
-Nov-25,Aluminium,2027-01,2926.029,2698.029\r
-Nov-25,Aluminium,2027-02,2900.7575,2670.7575\r
-Nov-25,Aluminium,2027-03,2926.8172,2694.8172\r
-Nov-25,Aluminium,2027-04,2923.7793,2689.7793\r
-Nov-25,Aluminium,2027-05,2918.8872,2682.8872\r
-Nov-25,Aluminium,2027-06,2940.2129,2702.2129\r
-Nov-25,Aluminium,2027-07,3006.1213,2766.1213\r
-Nov-25,Aluminium,2027-08,2999.3558,2757.3558\r
-Nov-25,Aluminium,2027-09,3049.7125,2805.7125\r
-Nov-25,Aluminium,2027-10,3037.702,2791.702\r
-Nov-25,Aluminium,2027-11,3054.6936,2806.6936\r
-Nov-25,Aluminium,2027-12,3054.4399,2804.4399\r
-Nov-25,PET resin,2024-01,1100.1667,0\r
-Nov-25,PET resin,2024-02,1104.0,0\r
-Nov-25,PET resin,2024-03,1107.8333,0\r
-Nov-25,PET resin,2024-04,1111.6667,0\r
-Nov-25,PET resin,2024-05,1115.5,0\r
-Nov-25,PET resin,2024-06,1119.3333,0\r
-Nov-25,PET resin,2024-07,1123.1667,0\r
-Nov-25,PET resin,2024-08,1127.0,0\r
-Nov-25,PET resin,2024-09,1130.8333,0\r
-Nov-25,PET resin,2024-10,1134.6667,0\r
-Nov-25,PET resin,2024-11,1138.5,0\r
-Nov-25,PET resin,2024-12,1142.3333,0\r
-Nov-25,PET resin,2025-01,1146.1667,0\r
-Nov-25,PET resin,2025-02,1150.0,0\r
-Nov-25,PET resin,2025-03,1136.6667,0\r
-Nov-25,PET resin,2025-04,1123.3333,0\r
-Nov-25,PET resin,2025-05,1110.0,0\r
-Nov-25,PET resin,2025-06,1093.3333,0\r
-Nov-25,PET resin,2025-07,1076.6667,0\r
-Nov-25,PET resin,2025-08,1060.0,0\r
-Nov-25,PET resin,2025-09,1048.3333,0\r
-Nov-25,PET resin,2025-10,1036.6667,0\r
-Nov-25,PET resin,2025-11,1025.0,0\r
-Nov-25,PET resin,2025-12,1013.8881,0\r
-Nov-25,PET resin,2026-01,1028.5172,0\r
-Nov-25,PET resin,2026-02,1030.0377,0\r
-Nov-25,PET resin,2026-03,1035.032,0\r
-Nov-25,PET resin,2026-04,1034.2425,0\r
-Nov-25,PET resin,2026-05,1041.4045,0\r
-Nov-25,PET resin,2026-06,1039.0633,0\r
-Nov-25,PET resin,2026-07,1040.0119,0\r
-Nov-25,PET resin,2026-08,1053.7,0\r
-Nov-25,PET resin,2026-09,1045.3723,0\r
-Nov-25,PET resin,2026-10,1037.3313,0\r
-Nov-25,PET resin,2026-11,1046.1922,0\r
-Nov-25,PET resin,2026-12,1051.3514,0\r
-Nov-25,PET resin,2027-01,1047.2321,0\r
-Nov-25,PET resin,2027-02,1040.6726,0\r
-Nov-25,PET resin,2027-03,1043.7875,0\r
-Nov-25,PET resin,2027-04,1031.9745,0\r
-Nov-25,PET resin,2027-05,1039.3164,0\r
-Nov-25,PET resin,2027-06,1036.1719,0\r
-Nov-25,PET resin,2027-07,1022.1466,0\r
-Nov-25,PET resin,2027-08,1040.4085,0\r
-Nov-25,PET resin,2027-09,1036.4094,0\r
-Nov-25,PET resin,2027-10,1033.3419,0\r
-Nov-25,PET resin,2027-11,1019.7833,0\r
-Nov-25,PET resin,2027-12,1026.6705,0\r
-Nov-25,Polyethylene,2024-01,1195.8333,0\r
-Nov-25,Polyethylene,2024-02,1200.0,0\r
-Nov-25,Polyethylene,2024-03,1204.1667,0\r
-Nov-25,Polyethylene,2024-04,1208.3333,0\r
-Nov-25,Polyethylene,2024-05,1212.5,0\r
-Nov-25,Polyethylene,2024-06,1216.6667,0\r
-Nov-25,Polyethylene,2024-07,1220.8333,0\r
-Nov-25,Polyethylene,2024-08,1225.0,0\r
-Nov-25,Polyethylene,2024-09,1229.1667,0\r
-Nov-25,Polyethylene,2024-10,1233.3333,0\r
-Nov-25,Polyethylene,2024-11,1237.5,0\r
-Nov-25,Polyethylene,2024-12,1241.6667,0\r
-Nov-25,Polyethylene,2025-01,1245.8333,0\r
-Nov-25,Polyethylene,2025-02,1250.0,0\r
-Nov-25,Polyethylene,2025-03,1241.6667,0\r
-Nov-25,Polyethylene,2025-04,1233.3333,0\r
-Nov-25,Polyethylene,2025-05,1225.0,0\r
-Nov-25,Polyethylene,2025-06,1216.6667,0\r
-Nov-25,Polyethylene,2025-07,1208.3333,0\r
-Nov-25,Polyethylene,2025-08,1200.0,0\r
-Nov-25,Polyethylene,2025-09,1195.0,0\r
-Nov-25,Polyethylene,2025-10,1190.0,0\r
-Nov-25,Polyethylene,2025-11,1185.0,0\r
-Nov-25,Polyethylene,2025-12,1174.4429,0\r
-Nov-25,Polyethylene,2026-01,1194.4898,0\r
-Nov-25,Polyethylene,2026-02,1189.8759,0\r
-Nov-25,Polyethylene,2026-03,1182.4267,0\r
-Nov-25,Polyethylene,2026-04,1190.5888,0\r
-Nov-25,Polyethylene,2026-05,1187.0651,0\r
-Nov-25,Polyethylene,2026-06,1205.637,0\r
-Nov-25,Polyethylene,2026-07,1193.7184,0\r
-Nov-25,Polyethylene,2026-08,1207.7968,0\r
-Nov-25,Polyethylene,2026-09,1199.0098,0\r
-Nov-25,Polyethylene,2026-10,1204.4321,0\r
-Nov-25,Polyethylene,2026-11,1198.4001,0\r
-Nov-25,Polyethylene,2026-12,1194.197,0\r
-Nov-25,Polyethylene,2027-01,1195.5003,0\r
-Nov-25,Polyethylene,2027-02,1200.56,0\r
-Nov-25,Polyethylene,2027-03,1205.8464,0\r
-Nov-25,Polyethylene,2027-04,1197.7576,0\r
-Nov-25,Polyethylene,2027-05,1207.6119,0\r
-Nov-25,Polyethylene,2027-06,1203.2306,0\r
-Nov-25,Polyethylene,2027-07,1205.3916,0\r
-Nov-25,Polyethylene,2027-08,1209.7822,0\r
-Nov-25,Polyethylene,2027-09,1208.672,0\r
-Nov-25,Polyethylene,2027-10,1214.5008,0\r
-Nov-25,Polyethylene,2027-11,1218.9071,0\r
-Nov-25,Polyethylene,2027-12,1216.4407,0\r
-Nov-25,Containerboard,2024-01,95.6667,0\r
-Nov-25,Containerboard,2024-02,96.0,0\r
-Nov-25,Containerboard,2024-03,96.3333,0\r
-Nov-25,Containerboard,2024-04,96.6667,0\r
-Nov-25,Containerboard,2024-05,97.0,0\r
-Nov-25,Containerboard,2024-06,97.3333,0\r
-Nov-25,Containerboard,2024-07,97.6667,0\r
-Nov-25,Containerboard,2024-08,98.0,0\r
-Nov-25,Containerboard,2024-09,98.3333,0\r
-Nov-25,Containerboard,2024-10,98.6667,0\r
-Nov-25,Containerboard,2024-11,99.0,0\r
-Nov-25,Containerboard,2024-12,99.3333,0\r
-Nov-25,Containerboard,2025-01,99.6667,0\r
-Nov-25,Containerboard,2025-02,100.0,0\r
-Nov-25,Containerboard,2025-03,99.6667,0\r
-Nov-25,Containerboard,2025-04,99.3333,0\r
-Nov-25,Containerboard,2025-05,99.0,0\r
-Nov-25,Containerboard,2025-06,98.6667,0\r
-Nov-25,Containerboard,2025-07,98.3333,0\r
-Nov-25,Containerboard,2025-08,98.0,0\r
-Nov-25,Containerboard,2025-09,97.6667,0\r
-Nov-25,Containerboard,2025-10,97.3333,0\r
-Nov-25,Containerboard,2025-11,97.0,0\r
-Nov-25,Containerboard,2025-12,95.9957,0\r
-Nov-25,Containerboard,2026-01,95.5518,0\r
-Nov-25,Containerboard,2026-02,96.0609,0\r
-Nov-25,Containerboard,2026-03,95.8518,0\r
-Nov-25,Containerboard,2026-04,95.4162,0\r
-Nov-25,Containerboard,2026-05,95.4032,0\r
-Nov-25,Containerboard,2026-06,94.7069,0\r
-Nov-25,Containerboard,2026-07,94.9752,0\r
-Nov-25,Containerboard,2026-08,95.2129,0\r
-Nov-25,Containerboard,2026-09,95.5612,0\r
-Nov-25,Containerboard,2026-10,94.6593,0\r
-Nov-25,Containerboard,2026-11,94.9136,0\r
-Nov-25,Containerboard,2026-12,93.2765,0\r
-Nov-25,Containerboard,2027-01,94.3246,0\r
-Nov-25,Containerboard,2027-02,93.5153,0\r
-Nov-25,Containerboard,2027-03,93.3898,0\r
-Nov-25,Containerboard,2027-04,93.6827,0\r
-Nov-25,Containerboard,2027-05,93.3595,0\r
-Nov-25,Containerboard,2027-06,92.3937,0\r
-Nov-25,Containerboard,2027-07,92.2539,0\r
-Nov-25,Containerboard,2027-08,93.2093,0\r
-Nov-25,Containerboard,2027-09,92.5134,0\r
-Nov-25,Containerboard,2027-10,92.7667,0\r
-Nov-25,Containerboard,2027-11,91.606,0\r
-Nov-25,Containerboard,2027-12,91.6497,0\r
-Nov-25,Glass energy,2024-01,95.6667,0\r
-Nov-25,Glass energy,2024-02,96.0,0\r
-Nov-25,Glass energy,2024-03,96.3333,0\r
-Nov-25,Glass energy,2024-04,96.6667,0\r
-Nov-25,Glass energy,2024-05,97.0,0\r
-Nov-25,Glass energy,2024-06,97.3333,0\r
-Nov-25,Glass energy,2024-07,97.6667,0\r
-Nov-25,Glass energy,2024-08,98.0,0\r
-Nov-25,Glass energy,2024-09,98.3333,0\r
-Nov-25,Glass energy,2024-10,98.6667,0\r
-Nov-25,Glass energy,2024-11,99.0,0\r
-Nov-25,Glass energy,2024-12,99.3333,0\r
-Nov-25,Glass energy,2025-01,99.6667,0\r
-Nov-25,Glass energy,2025-02,100.0,0\r
-Nov-25,Glass energy,2025-03,101.3333,0\r
-Nov-25,Glass energy,2025-04,102.6667,0\r
-Nov-25,Glass energy,2025-05,104.0,0\r
-Nov-25,Glass energy,2025-06,103.3333,0\r
-Nov-25,Glass energy,2025-07,102.6667,0\r
-Nov-25,Glass energy,2025-08,102.0,0\r
-Nov-25,Glass energy,2025-09,101.6667,0\r
-Nov-25,Glass energy,2025-10,101.3333,0\r
-Nov-25,Glass energy,2025-11,101.0,0\r
-Nov-25,Glass energy,2025-12,101.9134,0\r
-Nov-25,Glass energy,2026-01,102.8357,0\r
-Nov-25,Glass energy,2026-02,103.7322,0\r
-Nov-25,Glass energy,2026-03,104.1955,0\r
-Nov-25,Glass energy,2026-04,105.1675,0\r
-Nov-25,Glass energy,2026-05,107.4829,0\r
-Nov-25,Glass energy,2026-06,108.0553,0\r
-Nov-25,Glass energy,2026-07,108.0882,0\r
-Nov-25,Glass energy,2026-08,109.1617,0\r
-Nov-25,Glass energy,2026-09,109.964,0\r
-Nov-25,Glass energy,2026-10,109.3535,0\r
-Nov-25,Glass energy,2026-11,109.5605,0\r
-Nov-25,Glass energy,2026-12,109.2522,0\r
-Nov-25,Glass energy,2027-01,107.5592,0\r
-Nov-25,Glass energy,2027-02,107.996,0\r
-Nov-25,Glass energy,2027-03,108.5281,0\r
-Nov-25,Glass energy,2027-04,108.4486,0\r
-Nov-25,Glass energy,2027-05,108.3389,0\r
-Nov-25,Glass energy,2027-06,106.9765,0\r
-Nov-25,Glass energy,2027-07,107.2408,0\r
-Nov-25,Glass energy,2027-08,108.0281,0\r
-Nov-25,Glass energy,2027-09,107.6836,0\r
-Nov-25,Glass energy,2027-10,107.8131,0\r
-Nov-25,Glass energy,2027-11,109.1409,0\r
-Nov-25,Glass energy,2027-12,109.7989,0\r
-Nov-25,Raw sugar,2024-01,18.655,17.5088\r
-Nov-25,Raw sugar,2024-02,18.72,17.5712\r
-Nov-25,Raw sugar,2024-03,18.785,17.6336\r
-Nov-25,Raw sugar,2024-04,18.85,17.696\r
-Nov-25,Raw sugar,2024-05,18.915,17.7584\r
-Nov-25,Raw sugar,2024-06,18.98,17.8208\r
-Nov-25,Raw sugar,2024-07,19.045,17.8832\r
-Nov-25,Raw sugar,2024-08,19.11,17.9456\r
-Nov-25,Raw sugar,2024-09,19.175,18.008\r
-Nov-25,Raw sugar,2024-10,19.24,18.0704\r
-Nov-25,Raw sugar,2024-11,19.305,18.1328\r
-Nov-25,Raw sugar,2024-12,19.37,18.1952\r
-Nov-25,Raw sugar,2025-01,19.435,18.2576\r
-Nov-25,Raw sugar,2025-02,19.5,18.32\r
-Nov-25,Raw sugar,2025-03,19.0333,17.872\r
-Nov-25,Raw sugar,2025-04,18.5667,17.424\r
-Nov-25,Raw sugar,2025-05,18.1,16.976\r
-Nov-25,Raw sugar,2025-06,17.6,16.496\r
-Nov-25,Raw sugar,2025-07,17.1,16.016\r
-Nov-25,Raw sugar,2025-08,16.6,15.536\r
-Nov-25,Raw sugar,2025-09,16.3667,15.312\r
-Nov-25,Raw sugar,2025-10,16.1333,15.088\r
-Nov-25,Raw sugar,2025-11,15.9,14.864\r
-Nov-25,Raw sugar,2025-12,15.6399,14.6143\r
-Nov-25,Raw sugar,2026-01,15.3468,14.333\r
-Nov-25,Raw sugar,2026-02,14.9604,13.9619\r
-Nov-25,Raw sugar,2026-03,15.3181,14.3054\r
-Nov-25,Raw sugar,2026-04,15.5514,14.5294\r
-Nov-25,Raw sugar,2026-05,15.7099,14.6815\r
-Nov-25,Raw sugar,2026-06,15.8136,14.7811\r
-Nov-25,Raw sugar,2026-07,16.0166,14.976\r
-Nov-25,Raw sugar,2026-08,16.4068,15.3505\r
-Nov-25,Raw sugar,2026-09,16.3887,15.3332\r
-Nov-25,Raw sugar,2026-10,16.5326,15.4713\r
-Nov-25,Raw sugar,2026-11,17.012,15.9315\r
-Nov-25,Raw sugar,2026-12,16.905,15.8288\r
-Nov-25,Raw sugar,2027-01,16.9581,15.8798\r
-Nov-25,Raw sugar,2027-02,17.0324,15.9511\r
-Nov-25,Raw sugar,2027-03,17.0315,15.9502\r
-Nov-25,Raw sugar,2027-04,17.3682,16.2735\r
-Nov-25,Raw sugar,2027-05,17.2915,16.1999\r
-Nov-25,Raw sugar,2027-06,17.5023,16.4022\r
-Nov-25,Raw sugar,2027-07,17.3687,16.274\r
-Nov-25,Raw sugar,2027-08,17.5028,16.4027\r
-Nov-25,Raw sugar,2027-09,17.5671,16.4644\r
-Nov-25,Raw sugar,2027-10,17.4297,16.3325\r
-Nov-25,Raw sugar,2027-11,17.7375,16.628\r
-Nov-25,Raw sugar,2027-12,17.5309,16.4297\r
-Nov-25,Corn,2024-01,449.6333,0\r
-Nov-25,Corn,2024-02,451.2,0\r
-Nov-25,Corn,2024-03,452.7667,0\r
-Nov-25,Corn,2024-04,454.3333,0\r
-Nov-25,Corn,2024-05,455.9,0\r
-Nov-25,Corn,2024-06,457.4667,0\r
-Nov-25,Corn,2024-07,459.0333,0\r
-Nov-25,Corn,2024-08,460.6,0\r
-Nov-25,Corn,2024-09,462.1667,0\r
-Nov-25,Corn,2024-10,463.7333,0\r
-Nov-25,Corn,2024-11,465.3,0\r
-Nov-25,Corn,2024-12,466.8667,0\r
-Nov-25,Corn,2025-01,468.4333,0\r
-Nov-25,Corn,2025-02,470.0,0\r
-Nov-25,Corn,2025-03,460.6667,0\r
-Nov-25,Corn,2025-04,451.3333,0\r
-Nov-25,Corn,2025-05,442.0,0\r
-Nov-25,Corn,2025-06,435.0,0\r
-Nov-25,Corn,2025-07,428.0,0\r
-Nov-25,Corn,2025-08,421.0,0\r
-Nov-25,Corn,2025-09,424.3333,0\r
-Nov-25,Corn,2025-10,427.6667,0\r
-Nov-25,Corn,2025-11,431.0,0\r
-Nov-25,Corn,2025-12,438.4223,0\r
-Nov-25,Corn,2026-01,446.6722,0\r
-Nov-25,Corn,2026-02,453.8754,0\r
-Nov-25,Corn,2026-03,451.7407,0\r
-Nov-25,Corn,2026-04,454.9437,0\r
-Nov-25,Corn,2026-05,462.9294,0\r
-Nov-25,Corn,2026-06,469.9436,0\r
-Nov-25,Corn,2026-07,467.7556,0\r
-Nov-25,Corn,2026-08,478.3384,0\r
-Nov-25,Corn,2026-09,479.5758,0\r
-Nov-25,Corn,2026-10,487.2533,0\r
-Nov-25,Corn,2026-11,491.8297,0\r
-Nov-25,Corn,2026-12,493.7116,0\r
-Nov-25,Corn,2027-01,503.7069,0\r
-Nov-25,Corn,2027-02,504.0454,0\r
-Nov-25,Corn,2027-03,504.8093,0\r
-Nov-25,Corn,2027-04,506.2306,0\r
-Nov-25,Corn,2027-05,517.1852,0\r
-Nov-25,Corn,2027-06,521.3221,0\r
-Nov-25,Corn,2027-07,517.4565,0\r
-Nov-25,Corn,2027-08,521.4214,0\r
-Nov-25,Corn,2027-09,530.0495,0\r
-Nov-25,Corn,2027-10,529.8534,0\r
-Nov-25,Corn,2027-11,538.9827,0\r
-Nov-25,Corn,2027-12,540.4661,0\r
-Nov-25,Orange juice,2024-01,4.4007,0\r
-Nov-25,Orange juice,2024-02,4.416,0\r
-Nov-25,Orange juice,2024-03,4.4313,0\r
-Nov-25,Orange juice,2024-04,4.4467,0\r
-Nov-25,Orange juice,2024-05,4.462,0\r
-Nov-25,Orange juice,2024-06,4.4773,0\r
-Nov-25,Orange juice,2024-07,4.4927,0\r
-Nov-25,Orange juice,2024-08,4.508,0\r
-Nov-25,Orange juice,2024-09,4.5233,0\r
-Nov-25,Orange juice,2024-10,4.5387,0\r
-Nov-25,Orange juice,2024-11,4.554,0\r
-Nov-25,Orange juice,2024-12,4.5693,0\r
-Nov-25,Orange juice,2025-01,4.5847,0\r
-Nov-25,Orange juice,2025-02,4.6,0\r
-Nov-25,Orange juice,2025-03,4.1667,0\r
-Nov-25,Orange juice,2025-04,3.7333,0\r
-Nov-25,Orange juice,2025-05,3.3,0\r
-Nov-25,Orange juice,2025-06,3.1,0\r
-Nov-25,Orange juice,2025-07,2.9,0\r
-Nov-25,Orange juice,2025-08,2.7,0\r
-Nov-25,Orange juice,2025-09,2.6167,0\r
-Nov-25,Orange juice,2025-10,2.5333,0\r
-Nov-25,Orange juice,2025-11,2.45,0\r
-Nov-25,Orange juice,2025-12,2.4456,0\r
-Nov-25,Orange juice,2026-01,2.5014,0\r
-Nov-25,Orange juice,2026-02,2.4992,0\r
-Nov-25,Orange juice,2026-03,2.4437,0\r
-Nov-25,Orange juice,2026-04,2.367,0\r
-Nov-25,Orange juice,2026-05,2.3062,0\r
-Nov-25,Orange juice,2026-06,2.2623,0\r
-Nov-25,Orange juice,2026-07,2.2521,0\r
-Nov-25,Orange juice,2026-08,2.2122,0\r
-Nov-25,Orange juice,2026-09,2.2778,0\r
-Nov-25,Orange juice,2026-10,2.2928,0\r
-Nov-25,Orange juice,2026-11,2.3406,0\r
-Nov-25,Orange juice,2026-12,2.3753,0\r
-Nov-25,Orange juice,2027-01,2.3932,0\r
-Nov-25,Orange juice,2027-02,2.4138,0\r
-Nov-25,Orange juice,2027-03,2.4658,0\r
-Nov-25,Orange juice,2027-04,2.5165,0\r
-Nov-25,Orange juice,2027-05,2.5452,0\r
-Nov-25,Orange juice,2027-06,2.5793,0\r
-Nov-25,Orange juice,2027-07,2.5615,0\r
-Nov-25,Orange juice,2027-08,2.6112,0\r
-Nov-25,Orange juice,2027-09,2.6104,0\r
-Nov-25,Orange juice,2027-10,2.6417,0\r
-Nov-25,Orange juice,2027-11,2.6853,0\r
-Nov-25,Orange juice,2027-12,2.6794,0\r
-Feb-26,Aluminium,2024-01,2439.5,2259.5\r
-Feb-26,Aluminium,2024-02,2448.0,2268.0\r
-Feb-26,Aluminium,2024-03,2456.5,2276.5\r
-Feb-26,Aluminium,2024-04,2465.0,2285.0\r
-Feb-26,Aluminium,2024-05,2473.5,2293.5\r
-Feb-26,Aluminium,2024-06,2482.0,2302.0\r
-Feb-26,Aluminium,2024-07,2490.5,2310.5\r
-Feb-26,Aluminium,2024-08,2499.0,2319.0\r
-Feb-26,Aluminium,2024-09,2507.5,2327.5\r
-Feb-26,Aluminium,2024-10,2516.0,2336.0\r
-Feb-26,Aluminium,2024-11,2524.5,2344.5\r
-Feb-26,Aluminium,2024-12,2533.0,2353.0\r
-Feb-26,Aluminium,2025-01,2541.5,2361.5\r
-Feb-26,Aluminium,2025-02,2550.0,2368.0\r
-Feb-26,Aluminium,2025-03,2493.3333,2309.3333\r
-Feb-26,Aluminium,2025-04,2436.6667,2250.6667\r
-Feb-26,Aluminium,2025-05,2380.0,2192.0\r
-Feb-26,Aluminium,2025-06,2406.6667,2216.6667\r
-Feb-26,Aluminium,2025-07,2433.3333,2241.3333\r
-Feb-26,Aluminium,2025-08,2460.0,2266.0\r
-Feb-26,Aluminium,2025-09,2510.0,2314.0\r
-Feb-26,Aluminium,2025-10,2560.0,2362.0\r
-Feb-26,Aluminium,2025-11,2610.0,2410.0\r
-Feb-26,Aluminium,2025-12,2626.6667,2424.6667\r
-Feb-26,Aluminium,2026-01,2643.3333,2439.3333\r
-Feb-26,Aluminium,2026-02,2660.0,2454.0\r
-Feb-26,Aluminium,2026-03,2637.0913,2429.0913\r
-Feb-26,Aluminium,2026-04,2587.1271,2377.1271\r
-Feb-26,Aluminium,2026-05,2586.4152,2374.4152\r
-Feb-26,Aluminium,2026-06,2616.0184,2402.0184\r
-Feb-26,Aluminium,2026-07,2671.3025,2455.3025\r
-Feb-26,Aluminium,2026-08,2744.4865,2526.4865\r
-Feb-26,Aluminium,2026-09,2745.1943,2525.1943\r
-Feb-26,Aluminium,2026-10,2798.4559,2576.4559\r
-Feb-26,Aluminium,2026-11,2792.382,2568.382\r
-Feb-26,Aluminium,2026-12,2804.9539,2578.9539\r
-Feb-26,Aluminium,2027-01,2802.6522,2574.6522\r
-Feb-26,Aluminium,2027-02,2861.2381,2631.2381\r
-Feb-26,Aluminium,2027-03,2831.3422,2599.3422\r
-Feb-26,Aluminium,2027-04,2845.4333,2611.4333\r
-Feb-26,Aluminium,2027-05,2858.1398,2622.1398\r
-Feb-26,Aluminium,2027-06,2864.0048,2626.0048\r
-Feb-26,Aluminium,2027-07,2908.8723,2668.8723\r
-Feb-26,Aluminium,2027-08,2895.0242,2653.0242\r
-Feb-26,Aluminium,2027-09,2907.1789,2663.1789\r
-Feb-26,Aluminium,2027-10,2906.8534,2660.8534\r
-Feb-26,Aluminium,2027-11,2916.7853,2668.7853\r
-Feb-26,Aluminium,2027-12,2925.888,2675.888\r
-Feb-26,PET resin,2024-01,1100.1667,0\r
-Feb-26,PET resin,2024-02,1104.0,0\r
-Feb-26,PET resin,2024-03,1107.8333,0\r
-Feb-26,PET resin,2024-04,1111.6667,0\r
-Feb-26,PET resin,2024-05,1115.5,0\r
-Feb-26,PET resin,2024-06,1119.3333,0\r
-Feb-26,PET resin,2024-07,1123.1667,0\r
-Feb-26,PET resin,2024-08,1127.0,0\r
-Feb-26,PET resin,2024-09,1130.8333,0\r
-Feb-26,PET resin,2024-10,1134.6667,0\r
-Feb-26,PET resin,2024-11,1138.5,0\r
-Feb-26,PET resin,2024-12,1142.3333,0\r
-Feb-26,PET resin,2025-01,1146.1667,0\r
-Feb-26,PET resin,2025-02,1150.0,0\r
-Feb-26,PET resin,2025-03,1136.6667,0\r
-Feb-26,PET resin,2025-04,1123.3333,0\r
-Feb-26,PET resin,2025-05,1110.0,0\r
-Feb-26,PET resin,2025-06,1093.3333,0\r
-Feb-26,PET resin,2025-07,1076.6667,0\r
-Feb-26,PET resin,2025-08,1060.0,0\r
-Feb-26,PET resin,2025-09,1048.3333,0\r
-Feb-26,PET resin,2025-10,1036.6667,0\r
-Feb-26,PET resin,2025-11,1025.0,0\r
-Feb-26,PET resin,2025-12,1028.3333,0\r
-Feb-26,PET resin,2026-01,1031.6667,0\r
-Feb-26,PET resin,2026-02,1035.0,0\r
-Feb-26,PET resin,2026-03,1036.057,0\r
-Feb-26,PET resin,2026-04,1053.1592,0\r
-Feb-26,PET resin,2026-05,1054.8642,0\r
-Feb-26,PET resin,2026-06,1077.6918,0\r
-Feb-26,PET resin,2026-07,1070.5407,0\r
-Feb-26,PET resin,2026-08,1095.668,0\r
-Feb-26,PET resin,2026-09,1104.958,0\r
-Feb-26,PET resin,2026-10,1111.0883,0\r
-Feb-26,PET resin,2026-11,1106.3704,0\r
-Feb-26,PET resin,2026-12,1118.1087,0\r
-Feb-26,PET resin,2027-01,1108.1285,0\r
-Feb-26,PET resin,2027-02,1129.7701,0\r
-Feb-26,PET resin,2027-03,1134.3416,0\r
-Feb-26,PET resin,2027-04,1132.7978,0\r
-Feb-26,PET resin,2027-05,1142.5663,0\r
-Feb-26,PET resin,2027-06,1139.0411,0\r
-Feb-26,PET resin,2027-07,1151.0581,0\r
-Feb-26,PET resin,2027-08,1142.0341,0\r
-Feb-26,PET resin,2027-09,1139.3109,0\r
-Feb-26,PET resin,2027-10,1146.3608,0\r
-Feb-26,PET resin,2027-11,1165.5357,0\r
-Feb-26,PET resin,2027-12,1165.8167,0\r
-Feb-26,Polyethylene,2024-01,1195.8333,0\r
-Feb-26,Polyethylene,2024-02,1200.0,0\r
-Feb-26,Polyethylene,2024-03,1204.1667,0\r
-Feb-26,Polyethylene,2024-04,1208.3333,0\r
-Feb-26,Polyethylene,2024-05,1212.5,0\r
-Feb-26,Polyethylene,2024-06,1216.6667,0\r
-Feb-26,Polyethylene,2024-07,1220.8333,0\r
-Feb-26,Polyethylene,2024-08,1225.0,0\r
-Feb-26,Polyethylene,2024-09,1229.1667,0\r
-Feb-26,Polyethylene,2024-10,1233.3333,0\r
-Feb-26,Polyethylene,2024-11,1237.5,0\r
-Feb-26,Polyethylene,2024-12,1241.6667,0\r
-Feb-26,Polyethylene,2025-01,1245.8333,0\r
-Feb-26,Polyethylene,2025-02,1250.0,0\r
-Feb-26,Polyethylene,2025-03,1241.6667,0\r
-Feb-26,Polyethylene,2025-04,1233.3333,0\r
-Feb-26,Polyethylene,2025-05,1225.0,0\r
-Feb-26,Polyethylene,2025-06,1216.6667,0\r
-Feb-26,Polyethylene,2025-07,1208.3333,0\r
-Feb-26,Polyethylene,2025-08,1200.0,0\r
-Feb-26,Polyethylene,2025-09,1195.0,0\r
-Feb-26,Polyethylene,2025-10,1190.0,0\r
-Feb-26,Polyethylene,2025-11,1185.0,0\r
-Feb-26,Polyethylene,2025-12,1186.6667,0\r
-Feb-26,Polyethylene,2026-01,1188.3333,0\r
-Feb-26,Polyethylene,2026-02,1190.0,0\r
-Feb-26,Polyethylene,2026-03,1198.7195,0\r
-Feb-26,Polyethylene,2026-04,1206.8353,0\r
-Feb-26,Polyethylene,2026-05,1197.1678,0\r
-Feb-26,Polyethylene,2026-06,1197.104,0\r
-Feb-26,Polyethylene,2026-07,1216.3837,0\r
-Feb-26,Polyethylene,2026-08,1203.3528,0\r
-Feb-26,Polyethylene,2026-09,1218.7858,0\r
-Feb-26,Polyethylene,2026-10,1204.3091,0\r
-Feb-26,Polyethylene,2026-11,1223.5393,0\r
-Feb-26,Polyethylene,2026-12,1202.7203,0\r
-Feb-26,Polyethylene,2027-01,1212.3347,0\r
-Feb-26,Polyethylene,2027-02,1216.2812,0\r
-Feb-26,Polyethylene,2027-03,1206.9778,0\r
-Feb-26,Polyethylene,2027-04,1225.9586,0\r
-Feb-26,Polyethylene,2027-05,1229.3314,0\r
-Feb-26,Polyethylene,2027-06,1218.0521,0\r
-Feb-26,Polyethylene,2027-07,1226.9246,0\r
-Feb-26,Polyethylene,2027-08,1217.9906,0\r
-Feb-26,Polyethylene,2027-09,1220.8306,0\r
-Feb-26,Polyethylene,2027-10,1231.7466,0\r
-Feb-26,Polyethylene,2027-11,1229.6379,0\r
-Feb-26,Polyethylene,2027-12,1217.7744,0\r
-Feb-26,Containerboard,2024-01,95.6667,0\r
-Feb-26,Containerboard,2024-02,96.0,0\r
-Feb-26,Containerboard,2024-03,96.3333,0\r
-Feb-26,Containerboard,2024-04,96.6667,0\r
-Feb-26,Containerboard,2024-05,97.0,0\r
-Feb-26,Containerboard,2024-06,97.3333,0\r
-Feb-26,Containerboard,2024-07,97.6667,0\r
-Feb-26,Containerboard,2024-08,98.0,0\r
-Feb-26,Containerboard,2024-09,98.3333,0\r
-Feb-26,Containerboard,2024-10,98.6667,0\r
-Feb-26,Containerboard,2024-11,99.0,0\r
-Feb-26,Containerboard,2024-12,99.3333,0\r
-Feb-26,Containerboard,2025-01,99.6667,0\r
-Feb-26,Containerboard,2025-02,100.0,0\r
-Feb-26,Containerboard,2025-03,99.6667,0\r
-Feb-26,Containerboard,2025-04,99.3333,0\r
-Feb-26,Containerboard,2025-05,99.0,0\r
-Feb-26,Containerboard,2025-06,98.6667,0\r
-Feb-26,Containerboard,2025-07,98.3333,0\r
-Feb-26,Containerboard,2025-08,98.0,0\r
-Feb-26,Containerboard,2025-09,97.6667,0\r
-Feb-26,Containerboard,2025-10,97.3333,0\r
-Feb-26,Containerboard,2025-11,97.0,0\r
-Feb-26,Containerboard,2025-12,97.1667,0\r
-Feb-26,Containerboard,2026-01,97.3333,0\r
-Feb-26,Containerboard,2026-02,97.5,0\r
-Feb-26,Containerboard,2026-03,99.2702,0\r
-Feb-26,Containerboard,2026-04,99.3471,0\r
-Feb-26,Containerboard,2026-05,100.7825,0\r
-Feb-26,Containerboard,2026-06,100.4438,0\r
-Feb-26,Containerboard,2026-07,101.4572,0\r
-Feb-26,Containerboard,2026-08,102.6963,0\r
-Feb-26,Containerboard,2026-09,102.407,0\r
-Feb-26,Containerboard,2026-10,103.18,0\r
-Feb-26,Containerboard,2026-11,104.956,0\r
-Feb-26,Containerboard,2026-12,104.9845,0\r
-Feb-26,Containerboard,2027-01,106.7726,0\r
-Feb-26,Containerboard,2027-02,107.2065,0\r
-Feb-26,Containerboard,2027-03,107.5995,0\r
-Feb-26,Containerboard,2027-04,108.6114,0\r
-Feb-26,Containerboard,2027-05,109.8835,0\r
-Feb-26,Containerboard,2027-06,109.5928,0\r
-Feb-26,Containerboard,2027-07,111.779,0\r
-Feb-26,Containerboard,2027-08,112.7664,0\r
-Feb-26,Containerboard,2027-09,112.3401,0\r
-Feb-26,Containerboard,2027-10,113.0585,0\r
-Feb-26,Containerboard,2027-11,115.2246,0\r
-Feb-26,Containerboard,2027-12,115.5369,0\r
-Feb-26,Glass energy,2024-01,95.6667,0\r
-Feb-26,Glass energy,2024-02,96.0,0\r
-Feb-26,Glass energy,2024-03,96.3333,0\r
-Feb-26,Glass energy,2024-04,96.6667,0\r
-Feb-26,Glass energy,2024-05,97.0,0\r
-Feb-26,Glass energy,2024-06,97.3333,0\r
-Feb-26,Glass energy,2024-07,97.6667,0\r
-Feb-26,Glass energy,2024-08,98.0,0\r
-Feb-26,Glass energy,2024-09,98.3333,0\r
-Feb-26,Glass energy,2024-10,98.6667,0\r
-Feb-26,Glass energy,2024-11,99.0,0\r
-Feb-26,Glass energy,2024-12,99.3333,0\r
-Feb-26,Glass energy,2025-01,99.6667,0\r
-Feb-26,Glass energy,2025-02,100.0,0\r
-Feb-26,Glass energy,2025-03,101.3333,0\r
-Feb-26,Glass energy,2025-04,102.6667,0\r
-Feb-26,Glass energy,2025-05,104.0,0\r
-Feb-26,Glass energy,2025-06,103.3333,0\r
-Feb-26,Glass energy,2025-07,102.6667,0\r
-Feb-26,Glass energy,2025-08,102.0,0\r
-Feb-26,Glass energy,2025-09,101.6667,0\r
-Feb-26,Glass energy,2025-10,101.3333,0\r
-Feb-26,Glass energy,2025-11,101.0,0\r
-Feb-26,Glass energy,2025-12,101.6667,0\r
-Feb-26,Glass energy,2026-01,102.3333,0\r
-Feb-26,Glass energy,2026-02,103.0,0\r
-Feb-26,Glass energy,2026-03,105.346,0\r
-Feb-26,Glass energy,2026-04,106.0772,0\r
-Feb-26,Glass energy,2026-05,107.8426,0\r
-Feb-26,Glass energy,2026-06,107.3057,0\r
-Feb-26,Glass energy,2026-07,108.7125,0\r
-Feb-26,Glass energy,2026-08,110.7576,0\r
-Feb-26,Glass energy,2026-09,110.3588,0\r
-Feb-26,Glass energy,2026-10,110.1848,0\r
-Feb-26,Glass energy,2026-11,109.6311,0\r
-Feb-26,Glass energy,2026-12,109.26,0\r
-Feb-26,Glass energy,2027-01,110.577,0\r
-Feb-26,Glass energy,2027-02,108.811,0\r
-Feb-26,Glass energy,2027-03,110.5786,0\r
-Feb-26,Glass energy,2027-04,110.4147,0\r
-Feb-26,Glass energy,2027-05,110.5994,0\r
-Feb-26,Glass energy,2027-06,109.006,0\r
-Feb-26,Glass energy,2027-07,110.3734,0\r
-Feb-26,Glass energy,2027-08,111.0727,0\r
-Feb-26,Glass energy,2027-09,111.0635,0\r
-Feb-26,Glass energy,2027-10,112.8842,0\r
-Feb-26,Glass energy,2027-11,112.9576,0\r
-Feb-26,Glass energy,2027-12,113.6238,0\r
-Feb-26,Raw sugar,2024-01,18.655,17.5088\r
-Feb-26,Raw sugar,2024-02,18.72,17.5712\r
-Feb-26,Raw sugar,2024-03,18.785,17.6336\r
-Feb-26,Raw sugar,2024-04,18.85,17.696\r
-Feb-26,Raw sugar,2024-05,18.915,17.7584\r
-Feb-26,Raw sugar,2024-06,18.98,17.8208\r
-Feb-26,Raw sugar,2024-07,19.045,17.8832\r
-Feb-26,Raw sugar,2024-08,19.11,17.9456\r
-Feb-26,Raw sugar,2024-09,19.175,18.008\r
-Feb-26,Raw sugar,2024-10,19.24,18.0704\r
-Feb-26,Raw sugar,2024-11,19.305,18.1328\r
-Feb-26,Raw sugar,2024-12,19.37,18.1952\r
-Feb-26,Raw sugar,2025-01,19.435,18.2576\r
-Feb-26,Raw sugar,2025-02,19.5,18.32\r
-Feb-26,Raw sugar,2025-03,19.0333,17.872\r
-Feb-26,Raw sugar,2025-04,18.5667,17.424\r
-Feb-26,Raw sugar,2025-05,18.1,16.976\r
-Feb-26,Raw sugar,2025-06,17.6,16.496\r
-Feb-26,Raw sugar,2025-07,17.1,16.016\r
-Feb-26,Raw sugar,2025-08,16.6,15.536\r
-Feb-26,Raw sugar,2025-09,16.3667,15.312\r
-Feb-26,Raw sugar,2025-10,16.1333,15.088\r
-Feb-26,Raw sugar,2025-11,15.9,14.864\r
-Feb-26,Raw sugar,2025-12,15.6333,14.608\r
-Feb-26,Raw sugar,2026-01,15.3667,14.352\r
-Feb-26,Raw sugar,2026-02,15.1,14.096\r
-Feb-26,Raw sugar,2026-03,15.3344,14.3211\r
-Feb-26,Raw sugar,2026-04,15.1923,14.1846\r
-Feb-26,Raw sugar,2026-05,15.3274,14.3143\r
-Feb-26,Raw sugar,2026-06,15.5061,14.4859\r
-Feb-26,Raw sugar,2026-07,15.7826,14.7513\r
-Feb-26,Raw sugar,2026-08,15.7203,14.6915\r
-Feb-26,Raw sugar,2026-09,15.9514,14.9133\r
-Feb-26,Raw sugar,2026-10,16.2079,15.1596\r
-Feb-26,Raw sugar,2026-11,16.2319,15.1827\r
-Feb-26,Raw sugar,2026-12,16.13,15.0848\r
-Feb-26,Raw sugar,2027-01,16.1981,15.1502\r
-Feb-26,Raw sugar,2027-02,16.0442,15.0025\r
-Feb-26,Raw sugar,2027-03,16.0027,14.9625\r
-Feb-26,Raw sugar,2027-04,16.1117,15.0673\r
-Feb-26,Raw sugar,2027-05,16.0243,14.9833\r
-Feb-26,Raw sugar,2027-06,16.1152,15.0706\r
-Feb-26,Raw sugar,2027-07,15.9429,14.9052\r
-Feb-26,Raw sugar,2027-08,15.944,14.9063\r
-Feb-26,Raw sugar,2027-09,16.1097,15.0653\r
-Feb-26,Raw sugar,2027-10,16.1224,15.0775\r
-Feb-26,Raw sugar,2027-11,15.871,14.8362\r
-Feb-26,Raw sugar,2027-12,16.0357,14.9943\r
-Feb-26,Corn,2024-01,449.6333,0\r
-Feb-26,Corn,2024-02,451.2,0\r
-Feb-26,Corn,2024-03,452.7667,0\r
-Feb-26,Corn,2024-04,454.3333,0\r
-Feb-26,Corn,2024-05,455.9,0\r
-Feb-26,Corn,2024-06,457.4667,0\r
-Feb-26,Corn,2024-07,459.0333,0\r
-Feb-26,Corn,2024-08,460.6,0\r
-Feb-26,Corn,2024-09,462.1667,0\r
-Feb-26,Corn,2024-10,463.7333,0\r
-Feb-26,Corn,2024-11,465.3,0\r
-Feb-26,Corn,2024-12,466.8667,0\r
-Feb-26,Corn,2025-01,468.4333,0\r
-Feb-26,Corn,2025-02,470.0,0\r
-Feb-26,Corn,2025-03,460.6667,0\r
-Feb-26,Corn,2025-04,451.3333,0\r
-Feb-26,Corn,2025-05,442.0,0\r
-Feb-26,Corn,2025-06,435.0,0\r
-Feb-26,Corn,2025-07,428.0,0\r
-Feb-26,Corn,2025-08,421.0,0\r
-Feb-26,Corn,2025-09,424.3333,0\r
-Feb-26,Corn,2025-10,427.6667,0\r
-Feb-26,Corn,2025-11,431.0,0\r
-Feb-26,Corn,2025-12,436.0,0\r
-Feb-26,Corn,2026-01,441.0,0\r
-Feb-26,Corn,2026-02,446.0,0\r
-Feb-26,Corn,2026-03,450.9303,0\r
-Feb-26,Corn,2026-04,452.8388,0\r
-Feb-26,Corn,2026-05,452.0462,0\r
-Feb-26,Corn,2026-06,457.8758,0\r
-Feb-26,Corn,2026-07,459.6658,0\r
-Feb-26,Corn,2026-08,471.5943,0\r
-Feb-26,Corn,2026-09,476.1463,0\r
-Feb-26,Corn,2026-10,473.4624,0\r
-Feb-26,Corn,2026-11,485.5656,0\r
-Feb-26,Corn,2026-12,482.5213,0\r
-Feb-26,Corn,2027-01,492.4069,0\r
-Feb-26,Corn,2027-02,492.8146,0\r
-Feb-26,Corn,2027-03,492.5989,0\r
-Feb-26,Corn,2027-04,496.9212,0\r
-Feb-26,Corn,2027-05,501.2201,0\r
-Feb-26,Corn,2027-06,502.8356,0\r
-Feb-26,Corn,2027-07,506.5012,0\r
-Feb-26,Corn,2027-08,511.9121,0\r
-Feb-26,Corn,2027-09,507.7759,0\r
-Feb-26,Corn,2027-10,513.5972,0\r
-Feb-26,Corn,2027-11,522.3553,0\r
-Feb-26,Corn,2027-12,521.0868,0\r
-Feb-26,Orange juice,2024-01,4.4007,0\r
-Feb-26,Orange juice,2024-02,4.416,0\r
-Feb-26,Orange juice,2024-03,4.4313,0\r
-Feb-26,Orange juice,2024-04,4.4467,0\r
-Feb-26,Orange juice,2024-05,4.462,0\r
-Feb-26,Orange juice,2024-06,4.4773,0\r
-Feb-26,Orange juice,2024-07,4.4927,0\r
-Feb-26,Orange juice,2024-08,4.508,0\r
-Feb-26,Orange juice,2024-09,4.5233,0\r
-Feb-26,Orange juice,2024-10,4.5387,0\r
-Feb-26,Orange juice,2024-11,4.554,0\r
-Feb-26,Orange juice,2024-12,4.5693,0\r
-Feb-26,Orange juice,2025-01,4.5847,0\r
-Feb-26,Orange juice,2025-02,4.6,0\r
-Feb-26,Orange juice,2025-03,4.1667,0\r
-Feb-26,Orange juice,2025-04,3.7333,0\r
-Feb-26,Orange juice,2025-05,3.3,0\r
-Feb-26,Orange juice,2025-06,3.1,0\r
-Feb-26,Orange juice,2025-07,2.9,0\r
-Feb-26,Orange juice,2025-08,2.7,0\r
-Feb-26,Orange juice,2025-09,2.6167,0\r
-Feb-26,Orange juice,2025-10,2.5333,0\r
-Feb-26,Orange juice,2025-11,2.45,0\r
-Feb-26,Orange juice,2025-12,2.4667,0\r
-Feb-26,Orange juice,2026-01,2.4833,0\r
-Feb-26,Orange juice,2026-02,2.5,0\r
-Feb-26,Orange juice,2026-03,2.4079,0\r
-Feb-26,Orange juice,2026-04,2.3785,0\r
-Feb-26,Orange juice,2026-05,2.2898,0\r
-Feb-26,Orange juice,2026-06,2.2625,0\r
-Feb-26,Orange juice,2026-07,2.2163,0\r
-Feb-26,Orange juice,2026-08,2.1802,0\r
-Feb-26,Orange juice,2026-09,2.2471,0\r
-Feb-26,Orange juice,2026-10,2.2486,0\r
-Feb-26,Orange juice,2026-11,2.3053,0\r
-Feb-26,Orange juice,2026-12,2.3041,0\r
-Feb-26,Orange juice,2027-01,2.3693,0\r
-Feb-26,Orange juice,2027-02,2.3983,0\r
-Feb-26,Orange juice,2027-03,2.4258,0\r
-Feb-26,Orange juice,2027-04,2.4492,0\r
-Feb-26,Orange juice,2027-05,2.4716,0\r
-Feb-26,Orange juice,2027-06,2.4784,0\r
-Feb-26,Orange juice,2027-07,2.5182,0\r
-Feb-26,Orange juice,2027-08,2.5506,0\r
-Feb-26,Orange juice,2027-09,2.5441,0\r
-Feb-26,Orange juice,2027-10,2.5696,0\r
-Feb-26,Orange juice,2027-11,2.5632,0\r
-Feb-26,Orange juice,2027-12,2.576,0\r
-Aug-26,Aluminium,2024-01,2439.5,2259.5\r
-Aug-26,Aluminium,2024-02,2448.0,2268.0\r
-Aug-26,Aluminium,2024-03,2456.5,2276.5\r
-Aug-26,Aluminium,2024-04,2465.0,2285.0\r
-Aug-26,Aluminium,2024-05,2473.5,2293.5\r
-Aug-26,Aluminium,2024-06,2482.0,2302.0\r
-Aug-26,Aluminium,2024-07,2490.5,2310.5\r
-Aug-26,Aluminium,2024-08,2499.0,2319.0\r
-Aug-26,Aluminium,2024-09,2507.5,2327.5\r
-Aug-26,Aluminium,2024-10,2516.0,2336.0\r
-Aug-26,Aluminium,2024-11,2524.5,2344.5\r
-Aug-26,Aluminium,2024-12,2533.0,2353.0\r
-Aug-26,Aluminium,2025-01,2541.5,2361.5\r
-Aug-26,Aluminium,2025-02,2550.0,2368.0\r
-Aug-26,Aluminium,2025-03,2493.3333,2309.3333\r
-Aug-26,Aluminium,2025-04,2436.6667,2250.6667\r
-Aug-26,Aluminium,2025-05,2380.0,2192.0\r
-Aug-26,Aluminium,2025-06,2406.6667,2216.6667\r
-Aug-26,Aluminium,2025-07,2433.3333,2241.3333\r
-Aug-26,Aluminium,2025-08,2460.0,2266.0\r
-Aug-26,Aluminium,2025-09,2510.0,2314.0\r
-Aug-26,Aluminium,2025-10,2560.0,2362.0\r
-Aug-26,Aluminium,2025-11,2610.0,2410.0\r
-Aug-26,Aluminium,2025-12,2626.6667,2424.6667\r
-Aug-26,Aluminium,2026-01,2643.3333,2439.3333\r
-Aug-26,Aluminium,2026-02,2660.0,2454.0\r
-Aug-26,Aluminium,2026-03,2626.6667,2418.6667\r
-Aug-26,Aluminium,2026-04,2593.3333,2383.3333\r
-Aug-26,Aluminium,2026-05,2560.0,2348.0\r
-Aug-26,Aluminium,2026-06,2610.0,2396.0\r
-Aug-26,Aluminium,2026-07,2660.0,2444.0\r
-Aug-26,Aluminium,2026-08,2710.0,2492.0\r
-Aug-26,Aluminium,2026-09,2708.7377,2488.7377\r
-Aug-26,Aluminium,2026-10,2735.5072,2513.5072\r
-Aug-26,Aluminium,2026-11,2777.4116,2553.4116\r
-Aug-26,Aluminium,2026-12,2784.9129,2558.9129\r
-Aug-26,Aluminium,2027-01,2769.027,2541.027\r
-Aug-26,Aluminium,2027-02,2822.5619,2592.5619\r
-Aug-26,Aluminium,2027-03,2817.9461,2585.9461\r
-Aug-26,Aluminium,2027-04,2768.9174,2534.9174\r
-Aug-26,Aluminium,2027-05,2799.4462,2563.4462\r
-Aug-26,Aluminium,2027-06,2798.0933,2560.0933\r
-Aug-26,Aluminium,2027-07,2794.5826,2554.5826\r
-Aug-26,Aluminium,2027-08,2821.6267,2579.6267\r
-Aug-26,Aluminium,2027-09,2850.2711,2606.2711\r
-Aug-26,Aluminium,2027-10,2829.8683,2583.8683\r
-Aug-26,Aluminium,2027-11,2852.162,2604.162\r
-Aug-26,Aluminium,2027-12,2873.2799,2623.2799\r
-Aug-26,PET resin,2024-01,1100.1667,0\r
-Aug-26,PET resin,2024-02,1104.0,0\r
-Aug-26,PET resin,2024-03,1107.8333,0\r
-Aug-26,PET resin,2024-04,1111.6667,0\r
-Aug-26,PET resin,2024-05,1115.5,0\r
-Aug-26,PET resin,2024-06,1119.3333,0\r
-Aug-26,PET resin,2024-07,1123.1667,0\r
-Aug-26,PET resin,2024-08,1127.0,0\r
-Aug-26,PET resin,2024-09,1130.8333,0\r
-Aug-26,PET resin,2024-10,1134.6667,0\r
-Aug-26,PET resin,2024-11,1138.5,0\r
-Aug-26,PET resin,2024-12,1142.3333,0\r
-Aug-26,PET resin,2025-01,1146.1667,0\r
-Aug-26,PET resin,2025-02,1150.0,0\r
-Aug-26,PET resin,2025-03,1136.6667,0\r
-Aug-26,PET resin,2025-04,1123.3333,0\r
-Aug-26,PET resin,2025-05,1110.0,0\r
-Aug-26,PET resin,2025-06,1093.3333,0\r
-Aug-26,PET resin,2025-07,1076.6667,0\r
-Aug-26,PET resin,2025-08,1060.0,0\r
-Aug-26,PET resin,2025-09,1048.3333,0\r
-Aug-26,PET resin,2025-10,1036.6667,0\r
-Aug-26,PET resin,2025-11,1025.0,0\r
-Aug-26,PET resin,2025-12,1028.3333,0\r
-Aug-26,PET resin,2026-01,1031.6667,0\r
-Aug-26,PET resin,2026-02,1035.0,0\r
-Aug-26,PET resin,2026-03,1043.3333,0\r
-Aug-26,PET resin,2026-04,1051.6667,0\r
-Aug-26,PET resin,2026-05,1060.0,0\r
-Aug-26,PET resin,2026-06,1068.3333,0\r
-Aug-26,PET resin,2026-07,1076.6667,0\r
-Aug-26,PET resin,2026-08,1085.0,0\r
-Aug-26,PET resin,2026-09,1095.2627,0\r
-Aug-26,PET resin,2026-10,1090.7643,0\r
-Aug-26,PET resin,2026-11,1094.098,0\r
-Aug-26,PET resin,2026-12,1081.3851,0\r
-Aug-26,PET resin,2027-01,1082.4052,0\r
-Aug-26,PET resin,2027-02,1094.7764,0\r
-Aug-26,PET resin,2027-03,1085.3205,0\r
-Aug-26,PET resin,2027-04,1093.4279,0\r
-Aug-26,PET resin,2027-05,1102.0517,0\r
-Aug-26,PET resin,2027-06,1095.4876,0\r
-Aug-26,PET resin,2027-07,1092.4077,0\r
-Aug-26,PET resin,2027-08,1084.8921,0\r
-Aug-26,PET resin,2027-09,1085.627,0\r
-Aug-26,PET resin,2027-10,1088.573,0\r
-Aug-26,PET resin,2027-11,1104.8504,0\r
-Aug-26,PET resin,2027-12,1097.2323,0\r
-Aug-26,Polyethylene,2024-01,1195.8333,0\r
-Aug-26,Polyethylene,2024-02,1200.0,0\r
-Aug-26,Polyethylene,2024-03,1204.1667,0\r
-Aug-26,Polyethylene,2024-04,1208.3333,0\r
-Aug-26,Polyethylene,2024-05,1212.5,0\r
-Aug-26,Polyethylene,2024-06,1216.6667,0\r
-Aug-26,Polyethylene,2024-07,1220.8333,0\r
-Aug-26,Polyethylene,2024-08,1225.0,0\r
-Aug-26,Polyethylene,2024-09,1229.1667,0\r
-Aug-26,Polyethylene,2024-10,1233.3333,0\r
-Aug-26,Polyethylene,2024-11,1237.5,0\r
-Aug-26,Polyethylene,2024-12,1241.6667,0\r
-Aug-26,Polyethylene,2025-01,1245.8333,0\r
-Aug-26,Polyethylene,2025-02,1250.0,0\r
-Aug-26,Polyethylene,2025-03,1241.6667,0\r
-Aug-26,Polyethylene,2025-04,1233.3333,0\r
-Aug-26,Polyethylene,2025-05,1225.0,0\r
-Aug-26,Polyethylene,2025-06,1216.6667,0\r
-Aug-26,Polyethylene,2025-07,1208.3333,0\r
-Aug-26,Polyethylene,2025-08,1200.0,0\r
-Aug-26,Polyethylene,2025-09,1195.0,0\r
-Aug-26,Polyethylene,2025-10,1190.0,0\r
-Aug-26,Polyethylene,2025-11,1185.0,0\r
-Aug-26,Polyethylene,2025-12,1186.6667,0\r
-Aug-26,Polyethylene,2026-01,1188.3333,0\r
-Aug-26,Polyethylene,2026-02,1190.0,0\r
-Aug-26,Polyethylene,2026-03,1195.0,0\r
-Aug-26,Polyethylene,2026-04,1200.0,0\r
-Aug-26,Polyethylene,2026-05,1205.0,0\r
-Aug-26,Polyethylene,2026-06,1208.3333,0\r
-Aug-26,Polyethylene,2026-07,1211.6667,0\r
-Aug-26,Polyethylene,2026-08,1215.0,0\r
-Aug-26,Polyethylene,2026-09,1203.2921,0\r
-Aug-26,Polyethylene,2026-10,1225.1265,0\r
-Aug-26,Polyethylene,2026-11,1224.28,0\r
-Aug-26,Polyethylene,2026-12,1212.8886,0\r
-Aug-26,Polyethylene,2027-01,1205.7304,0\r
-Aug-26,Polyethylene,2027-02,1211.3976,0\r
-Aug-26,Polyethylene,2027-03,1217.8583,0\r
-Aug-26,Polyethylene,2027-04,1199.4466,0\r
-Aug-26,Polyethylene,2027-05,1210.1795,0\r
-Aug-26,Polyethylene,2027-06,1202.1591,0\r
-Aug-26,Polyethylene,2027-07,1202.5654,0\r
-Aug-26,Polyethylene,2027-08,1211.401,0\r
-Aug-26,Polyethylene,2027-09,1187.2689,0\r
-Aug-26,Polyethylene,2027-10,1193.5236,0\r
-Aug-26,Polyethylene,2027-11,1187.492,0\r
-Aug-26,Polyethylene,2027-12,1185.1386,0\r
-Aug-26,Containerboard,2024-01,95.6667,0\r
-Aug-26,Containerboard,2024-02,96.0,0\r
-Aug-26,Containerboard,2024-03,96.3333,0\r
-Aug-26,Containerboard,2024-04,96.6667,0\r
-Aug-26,Containerboard,2024-05,97.0,0\r
-Aug-26,Containerboard,2024-06,97.3333,0\r
-Aug-26,Containerboard,2024-07,97.6667,0\r
-Aug-26,Containerboard,2024-08,98.0,0\r
-Aug-26,Containerboard,2024-09,98.3333,0\r
-Aug-26,Containerboard,2024-10,98.6667,0\r
-Aug-26,Containerboard,2024-11,99.0,0\r
-Aug-26,Containerboard,2024-12,99.3333,0\r
-Aug-26,Containerboard,2025-01,99.6667,0\r
-Aug-26,Containerboard,2025-02,100.0,0\r
-Aug-26,Containerboard,2025-03,99.6667,0\r
-Aug-26,Containerboard,2025-04,99.3333,0\r
-Aug-26,Containerboard,2025-05,99.0,0\r
-Aug-26,Containerboard,2025-06,98.6667,0\r
-Aug-26,Containerboard,2025-07,98.3333,0\r
-Aug-26,Containerboard,2025-08,98.0,0\r
-Aug-26,Containerboard,2025-09,97.6667,0\r
-Aug-26,Containerboard,2025-10,97.3333,0\r
-Aug-26,Containerboard,2025-11,97.0,0\r
-Aug-26,Containerboard,2025-12,97.1667,0\r
-Aug-26,Containerboard,2026-01,97.3333,0\r
-Aug-26,Containerboard,2026-02,97.5,0\r
-Aug-26,Containerboard,2026-03,97.8333,0\r
-Aug-26,Containerboard,2026-04,98.1667,0\r
-Aug-26,Containerboard,2026-05,98.5,0\r
-Aug-26,Containerboard,2026-06,98.8333,0\r
-Aug-26,Containerboard,2026-07,99.1667,0\r
-Aug-26,Containerboard,2026-08,99.5,0\r
-Aug-26,Containerboard,2026-09,99.2656,0\r
-Aug-26,Containerboard,2026-10,101.8118,0\r
-Aug-26,Containerboard,2026-11,101.3159,0\r
-Aug-26,Containerboard,2026-12,102.3558,0\r
-Aug-26,Containerboard,2027-01,102.6647,0\r
-Aug-26,Containerboard,2027-02,102.4305,0\r
-Aug-26,Containerboard,2027-03,103.4207,0\r
-Aug-26,Containerboard,2027-04,104.0337,0\r
-Aug-26,Containerboard,2027-05,105.0188,0\r
-Aug-26,Containerboard,2027-06,105.0751,0\r
-Aug-26,Containerboard,2027-07,106.961,0\r
-Aug-26,Containerboard,2027-08,106.9994,0\r
-Aug-26,Containerboard,2027-09,108.6323,0\r
-Aug-26,Containerboard,2027-10,109.0828,0\r
-Aug-26,Containerboard,2027-11,110.425,0\r
-Aug-26,Containerboard,2027-12,111.0508,0\r
-Aug-26,Glass energy,2024-01,95.6667,0\r
-Aug-26,Glass energy,2024-02,96.0,0\r
-Aug-26,Glass energy,2024-03,96.3333,0\r
-Aug-26,Glass energy,2024-04,96.6667,0\r
-Aug-26,Glass energy,2024-05,97.0,0\r
-Aug-26,Glass energy,2024-06,97.3333,0\r
-Aug-26,Glass energy,2024-07,97.6667,0\r
-Aug-26,Glass energy,2024-08,98.0,0\r
-Aug-26,Glass energy,2024-09,98.3333,0\r
-Aug-26,Glass energy,2024-10,98.6667,0\r
-Aug-26,Glass energy,2024-11,99.0,0\r
-Aug-26,Glass energy,2024-12,99.3333,0\r
-Aug-26,Glass energy,2025-01,99.6667,0\r
-Aug-26,Glass energy,2025-02,100.0,0\r
-Aug-26,Glass energy,2025-03,101.3333,0\r
-Aug-26,Glass energy,2025-04,102.6667,0\r
-Aug-26,Glass energy,2025-05,104.0,0\r
-Aug-26,Glass energy,2025-06,103.3333,0\r
-Aug-26,Glass energy,2025-07,102.6667,0\r
-Aug-26,Glass energy,2025-08,102.0,0\r
-Aug-26,Glass energy,2025-09,101.6667,0\r
-Aug-26,Glass energy,2025-10,101.3333,0\r
-Aug-26,Glass energy,2025-11,101.0,0\r
-Aug-26,Glass energy,2025-12,101.6667,0\r
-Aug-26,Glass energy,2026-01,102.3333,0\r
-Aug-26,Glass energy,2026-02,103.0,0\r
-Aug-26,Glass energy,2026-03,104.0,0\r
-Aug-26,Glass energy,2026-04,105.0,0\r
-Aug-26,Glass energy,2026-05,106.0,0\r
-Aug-26,Glass energy,2026-06,106.6667,0\r
-Aug-26,Glass energy,2026-07,107.3333,0\r
-Aug-26,Glass energy,2026-08,108.0,0\r
-Aug-26,Glass energy,2026-09,107.7622,0\r
-Aug-26,Glass energy,2026-10,107.5506,0\r
-Aug-26,Glass energy,2026-11,105.9982,0\r
-Aug-26,Glass energy,2026-12,106.1036,0\r
-Aug-26,Glass energy,2027-01,105.8724,0\r
-Aug-26,Glass energy,2027-02,105.6158,0\r
-Aug-26,Glass energy,2027-03,104.8897,0\r
-Aug-26,Glass energy,2027-04,103.8063,0\r
-Aug-26,Glass energy,2027-05,103.2888,0\r
-Aug-26,Glass energy,2027-06,102.8509,0\r
-Aug-26,Glass energy,2027-07,103.2089,0\r
-Aug-26,Glass energy,2027-08,103.7313,0\r
-Aug-26,Glass energy,2027-09,101.8477,0\r
-Aug-26,Glass energy,2027-10,103.3801,0\r
-Aug-26,Glass energy,2027-11,103.6012,0\r
-Aug-26,Glass energy,2027-12,102.7732,0\r
-Aug-26,Raw sugar,2024-01,18.655,17.5088\r
-Aug-26,Raw sugar,2024-02,18.72,17.5712\r
-Aug-26,Raw sugar,2024-03,18.785,17.6336\r
-Aug-26,Raw sugar,2024-04,18.85,17.696\r
-Aug-26,Raw sugar,2024-05,18.915,17.7584\r
-Aug-26,Raw sugar,2024-06,18.98,17.8208\r
-Aug-26,Raw sugar,2024-07,19.045,17.8832\r
-Aug-26,Raw sugar,2024-08,19.11,17.9456\r
-Aug-26,Raw sugar,2024-09,19.175,18.008\r
-Aug-26,Raw sugar,2024-10,19.24,18.0704\r
-Aug-26,Raw sugar,2024-11,19.305,18.1328\r
-Aug-26,Raw sugar,2024-12,19.37,18.1952\r
-Aug-26,Raw sugar,2025-01,19.435,18.2576\r
-Aug-26,Raw sugar,2025-02,19.5,18.32\r
-Aug-26,Raw sugar,2025-03,19.0333,17.872\r
-Aug-26,Raw sugar,2025-04,18.5667,17.424\r
-Aug-26,Raw sugar,2025-05,18.1,16.976\r
-Aug-26,Raw sugar,2025-06,17.6,16.496\r
-Aug-26,Raw sugar,2025-07,17.1,16.016\r
-Aug-26,Raw sugar,2025-08,16.6,15.536\r
-Aug-26,Raw sugar,2025-09,16.3667,15.312\r
-Aug-26,Raw sugar,2025-10,16.1333,15.088\r
-Aug-26,Raw sugar,2025-11,15.9,14.864\r
-Aug-26,Raw sugar,2025-12,15.6333,14.608\r
-Aug-26,Raw sugar,2026-01,15.3667,14.352\r
-Aug-26,Raw sugar,2026-02,15.1,14.096\r
-Aug-26,Raw sugar,2026-03,15.2667,14.256\r
-Aug-26,Raw sugar,2026-04,15.4333,14.416\r
-Aug-26,Raw sugar,2026-05,15.6,14.576\r
-Aug-26,Raw sugar,2026-06,15.8333,14.8\r
-Aug-26,Raw sugar,2026-07,16.0667,15.024\r
-Aug-26,Raw sugar,2026-08,16.3,15.248\r
-Aug-26,Raw sugar,2026-09,16.3443,15.2905\r
-Aug-26,Raw sugar,2026-10,16.6777,15.6106\r
-Aug-26,Raw sugar,2026-11,16.7436,15.6738\r
-Aug-26,Raw sugar,2026-12,16.7002,15.6322\r
-Aug-26,Raw sugar,2027-01,16.7728,15.7019\r
-Aug-26,Raw sugar,2027-02,16.7414,15.6718\r
-Aug-26,Raw sugar,2027-03,16.4207,15.3639\r
-Aug-26,Raw sugar,2027-04,16.55,15.488\r
-Aug-26,Raw sugar,2027-05,16.6191,15.5543\r
-Aug-26,Raw sugar,2027-06,16.6337,15.5684\r
-Aug-26,Raw sugar,2027-07,16.5006,15.4406\r
-Aug-26,Raw sugar,2027-08,16.3366,15.2832\r
-Aug-26,Raw sugar,2027-09,16.5081,15.4478\r
-Aug-26,Raw sugar,2027-10,16.5054,15.4451\r
-Aug-26,Raw sugar,2027-11,16.3895,15.3339\r
-Aug-26,Raw sugar,2027-12,16.1695,15.1228\r
-Aug-26,Corn,2024-01,449.6333,0\r
-Aug-26,Corn,2024-02,451.2,0\r
-Aug-26,Corn,2024-03,452.7667,0\r
-Aug-26,Corn,2024-04,454.3333,0\r
-Aug-26,Corn,2024-05,455.9,0\r
-Aug-26,Corn,2024-06,457.4667,0\r
-Aug-26,Corn,2024-07,459.0333,0\r
-Aug-26,Corn,2024-08,460.6,0\r
-Aug-26,Corn,2024-09,462.1667,0\r
-Aug-26,Corn,2024-10,463.7333,0\r
-Aug-26,Corn,2024-11,465.3,0\r
-Aug-26,Corn,2024-12,466.8667,0\r
-Aug-26,Corn,2025-01,468.4333,0\r
-Aug-26,Corn,2025-02,470.0,0\r
-Aug-26,Corn,2025-03,460.6667,0\r
-Aug-26,Corn,2025-04,451.3333,0\r
-Aug-26,Corn,2025-05,442.0,0\r
-Aug-26,Corn,2025-06,435.0,0\r
-Aug-26,Corn,2025-07,428.0,0\r
-Aug-26,Corn,2025-08,421.0,0\r
-Aug-26,Corn,2025-09,424.3333,0\r
-Aug-26,Corn,2025-10,427.6667,0\r
-Aug-26,Corn,2025-11,431.0,0\r
-Aug-26,Corn,2025-12,436.0,0\r
-Aug-26,Corn,2026-01,441.0,0\r
-Aug-26,Corn,2026-02,446.0,0\r
-Aug-26,Corn,2026-03,448.0,0\r
-Aug-26,Corn,2026-04,450.0,0\r
-Aug-26,Corn,2026-05,452.0,0\r
-Aug-26,Corn,2026-06,455.0,0\r
-Aug-26,Corn,2026-07,458.0,0\r
-Aug-26,Corn,2026-08,461.0,0\r
-Aug-26,Corn,2026-09,459.7895,0\r
-Aug-26,Corn,2026-10,464.5219,0\r
-Aug-26,Corn,2026-11,469.5974,0\r
-Aug-26,Corn,2026-12,463.4295,0\r
-Aug-26,Corn,2027-01,465.3965,0\r
-Aug-26,Corn,2027-02,464.1881,0\r
-Aug-26,Corn,2027-03,463.5285,0\r
-Aug-26,Corn,2027-04,464.0213,0\r
-Aug-26,Corn,2027-05,467.7582,0\r
-Aug-26,Corn,2027-06,470.0658,0\r
-Aug-26,Corn,2027-07,471.778,0\r
-Aug-26,Corn,2027-08,471.5915,0\r
-Aug-26,Corn,2027-09,472.1553,0\r
-Aug-26,Corn,2027-10,467.9445,0\r
-Aug-26,Corn,2027-11,470.4212,0\r
-Aug-26,Corn,2027-12,463.9516,0\r
-Aug-26,Orange juice,2024-01,4.4007,0\r
-Aug-26,Orange juice,2024-02,4.416,0\r
-Aug-26,Orange juice,2024-03,4.4313,0\r
-Aug-26,Orange juice,2024-04,4.4467,0\r
-Aug-26,Orange juice,2024-05,4.462,0\r
-Aug-26,Orange juice,2024-06,4.4773,0\r
-Aug-26,Orange juice,2024-07,4.4927,0\r
-Aug-26,Orange juice,2024-08,4.508,0\r
-Aug-26,Orange juice,2024-09,4.5233,0\r
-Aug-26,Orange juice,2024-10,4.5387,0\r
-Aug-26,Orange juice,2024-11,4.554,0\r
-Aug-26,Orange juice,2024-12,4.5693,0\r
-Aug-26,Orange juice,2025-01,4.5847,0\r
-Aug-26,Orange juice,2025-02,4.6,0\r
-Aug-26,Orange juice,2025-03,4.1667,0\r
-Aug-26,Orange juice,2025-04,3.7333,0\r
-Aug-26,Orange juice,2025-05,3.3,0\r
-Aug-26,Orange juice,2025-06,3.1,0\r
-Aug-26,Orange juice,2025-07,2.9,0\r
-Aug-26,Orange juice,2025-08,2.7,0\r
-Aug-26,Orange juice,2025-09,2.6167,0\r
-Aug-26,Orange juice,2025-10,2.5333,0\r
-Aug-26,Orange juice,2025-11,2.45,0\r
-Aug-26,Orange juice,2025-12,2.4667,0\r
-Aug-26,Orange juice,2026-01,2.4833,0\r
-Aug-26,Orange juice,2026-02,2.5,0\r
-Aug-26,Orange juice,2026-03,2.4333,0\r
-Aug-26,Orange juice,2026-04,2.3667,0\r
-Aug-26,Orange juice,2026-05,2.3,0\r
-Aug-26,Orange juice,2026-06,2.2667,0\r
-Aug-26,Orange juice,2026-07,2.2333,0\r
-Aug-26,Orange juice,2026-08,2.2,0\r
-Aug-26,Orange juice,2026-09,2.2521,0\r
-Aug-26,Orange juice,2026-10,2.2638,0\r
-Aug-26,Orange juice,2026-11,2.2965,0\r
-Aug-26,Orange juice,2026-12,2.335,0\r
-Aug-26,Orange juice,2027-01,2.3895,0\r
-Aug-26,Orange juice,2027-02,2.4293,0\r
-Aug-26,Orange juice,2027-03,2.4549,0\r
-Aug-26,Orange juice,2027-04,2.4822,0\r
-Aug-26,Orange juice,2027-05,2.5329,0\r
-Aug-26,Orange juice,2027-06,2.5363,0\r
-Aug-26,Orange juice,2027-07,2.5896,0\r
-Aug-26,Orange juice,2027-08,2.6127,0\r
-Aug-26,Orange juice,2027-09,2.5959,0\r
-Aug-26,Orange juice,2027-10,2.6303,0\r
-Aug-26,Orange juice,2027-11,2.6779,0\r
-Aug-26,Orange juice,2027-12,2.6488,0\r
-Oct-26,Aluminium,2024-01,2439.5,2259.5\r
-Oct-26,Aluminium,2024-02,2448.0,2268.0\r
-Oct-26,Aluminium,2024-03,2456.5,2276.5\r
-Oct-26,Aluminium,2024-04,2465.0,2285.0\r
-Oct-26,Aluminium,2024-05,2473.5,2293.5\r
-Oct-26,Aluminium,2024-06,2482.0,2302.0\r
-Oct-26,Aluminium,2024-07,2490.5,2310.5\r
-Oct-26,Aluminium,2024-08,2499.0,2319.0\r
-Oct-26,Aluminium,2024-09,2507.5,2327.5\r
-Oct-26,Aluminium,2024-10,2516.0,2336.0\r
-Oct-26,Aluminium,2024-11,2524.5,2344.5\r
-Oct-26,Aluminium,2024-12,2533.0,2353.0\r
-Oct-26,Aluminium,2025-01,2541.5,2361.5\r
-Oct-26,Aluminium,2025-02,2550.0,2368.0\r
-Oct-26,Aluminium,2025-03,2493.3333,2309.3333\r
-Oct-26,Aluminium,2025-04,2436.6667,2250.6667\r
-Oct-26,Aluminium,2025-05,2380.0,2192.0\r
-Oct-26,Aluminium,2025-06,2406.6667,2216.6667\r
-Oct-26,Aluminium,2025-07,2433.3333,2241.3333\r
-Oct-26,Aluminium,2025-08,2460.0,2266.0\r
-Oct-26,Aluminium,2025-09,2510.0,2314.0\r
-Oct-26,Aluminium,2025-10,2560.0,2362.0\r
-Oct-26,Aluminium,2025-11,2610.0,2410.0\r
-Oct-26,Aluminium,2025-12,2626.6667,2424.6667\r
-Oct-26,Aluminium,2026-01,2643.3333,2439.3333\r
-Oct-26,Aluminium,2026-02,2660.0,2454.0\r
-Oct-26,Aluminium,2026-03,2626.6667,2418.6667\r
-Oct-26,Aluminium,2026-04,2593.3333,2383.3333\r
-Oct-26,Aluminium,2026-05,2560.0,2348.0\r
-Oct-26,Aluminium,2026-06,2610.0,2396.0\r
-Oct-26,Aluminium,2026-07,2660.0,2444.0\r
-Oct-26,Aluminium,2026-08,2710.0,2492.0\r
-Oct-26,Aluminium,2026-09,2726.6667,2506.6667\r
-Oct-26,Aluminium,2026-10,2743.3333,2521.3333\r
-Oct-26,Aluminium,2026-11,2742.8569,2518.8569\r
-Oct-26,Aluminium,2026-12,2738.0063,2512.0063\r
-Oct-26,Aluminium,2027-01,2748.622,2520.622\r
-Oct-26,Aluminium,2027-02,2785.2311,2555.2311\r
-Oct-26,Aluminium,2027-03,2723.7431,2491.7431\r
-Oct-26,Aluminium,2027-04,2754.2822,2520.2822\r
-Oct-26,Aluminium,2027-05,2736.8823,2500.8823\r
-Oct-26,Aluminium,2027-06,2703.1337,2465.1337\r
-Oct-26,Aluminium,2027-07,2707.0302,2467.0302\r
-Oct-26,Aluminium,2027-08,2740.1277,2498.1277\r
-Oct-26,Aluminium,2027-09,2759.8037,2515.8037\r
-Oct-26,Aluminium,2027-10,2732.9197,2486.9197\r
-Oct-26,Aluminium,2027-11,2750.7069,2502.7069\r
-Oct-26,Aluminium,2027-12,2747.2811,2497.2811\r
-Oct-26,PET resin,2024-01,1100.1667,0\r
-Oct-26,PET resin,2024-02,1104.0,0\r
-Oct-26,PET resin,2024-03,1107.8333,0\r
-Oct-26,PET resin,2024-04,1111.6667,0\r
-Oct-26,PET resin,2024-05,1115.5,0\r
-Oct-26,PET resin,2024-06,1119.3333,0\r
-Oct-26,PET resin,2024-07,1123.1667,0\r
-Oct-26,PET resin,2024-08,1127.0,0\r
-Oct-26,PET resin,2024-09,1130.8333,0\r
-Oct-26,PET resin,2024-10,1134.6667,0\r
-Oct-26,PET resin,2024-11,1138.5,0\r
-Oct-26,PET resin,2024-12,1142.3333,0\r
-Oct-26,PET resin,2025-01,1146.1667,0\r
-Oct-26,PET resin,2025-02,1150.0,0\r
-Oct-26,PET resin,2025-03,1136.6667,0\r
-Oct-26,PET resin,2025-04,1123.3333,0\r
-Oct-26,PET resin,2025-05,1110.0,0\r
-Oct-26,PET resin,2025-06,1093.3333,0\r
-Oct-26,PET resin,2025-07,1076.6667,0\r
-Oct-26,PET resin,2025-08,1060.0,0\r
-Oct-26,PET resin,2025-09,1048.3333,0\r
-Oct-26,PET resin,2025-10,1036.6667,0\r
-Oct-26,PET resin,2025-11,1025.0,0\r
-Oct-26,PET resin,2025-12,1028.3333,0\r
-Oct-26,PET resin,2026-01,1031.6667,0\r
-Oct-26,PET resin,2026-02,1035.0,0\r
-Oct-26,PET resin,2026-03,1043.3333,0\r
-Oct-26,PET resin,2026-04,1051.6667,0\r
-Oct-26,PET resin,2026-05,1060.0,0\r
-Oct-26,PET resin,2026-06,1068.3333,0\r
-Oct-26,PET resin,2026-07,1076.6667,0\r
-Oct-26,PET resin,2026-08,1085.0,0\r
-Oct-26,PET resin,2026-09,1090.0,0\r
-Oct-26,PET resin,2026-10,1095.0,0\r
-Oct-26,PET resin,2026-11,1108.5312,0\r
-Oct-26,PET resin,2026-12,1111.3449,0\r
-Oct-26,PET resin,2027-01,1128.5258,0\r
-Oct-26,PET resin,2027-02,1133.9035,0\r
-Oct-26,PET resin,2027-03,1140.0114,0\r
-Oct-26,PET resin,2027-04,1156.9625,0\r
-Oct-26,PET resin,2027-05,1156.643,0\r
-Oct-26,PET resin,2027-06,1170.5947,0\r
-Oct-26,PET resin,2027-07,1181.1106,0\r
-Oct-26,PET resin,2027-08,1193.8995,0\r
-Oct-26,PET resin,2027-09,1186.1304,0\r
-Oct-26,PET resin,2027-10,1210.8928,0\r
-Oct-26,PET resin,2027-11,1221.9909,0\r
-Oct-26,PET resin,2027-12,1208.4871,0\r
-Oct-26,Polyethylene,2024-01,1195.8333,0\r
-Oct-26,Polyethylene,2024-02,1200.0,0\r
-Oct-26,Polyethylene,2024-03,1204.1667,0\r
-Oct-26,Polyethylene,2024-04,1208.3333,0\r
-Oct-26,Polyethylene,2024-05,1212.5,0\r
-Oct-26,Polyethylene,2024-06,1216.6667,0\r
-Oct-26,Polyethylene,2024-07,1220.8333,0\r
-Oct-26,Polyethylene,2024-08,1225.0,0\r
-Oct-26,Polyethylene,2024-09,1229.1667,0\r
-Oct-26,Polyethylene,2024-10,1233.3333,0\r
-Oct-26,Polyethylene,2024-11,1237.5,0\r
-Oct-26,Polyethylene,2024-12,1241.6667,0\r
-Oct-26,Polyethylene,2025-01,1245.8333,0\r
-Oct-26,Polyethylene,2025-02,1250.0,0\r
-Oct-26,Polyethylene,2025-03,1241.6667,0\r
-Oct-26,Polyethylene,2025-04,1233.3333,0\r
-Oct-26,Polyethylene,2025-05,1225.0,0\r
-Oct-26,Polyethylene,2025-06,1216.6667,0\r
-Oct-26,Polyethylene,2025-07,1208.3333,0\r
-Oct-26,Polyethylene,2025-08,1200.0,0\r
-Oct-26,Polyethylene,2025-09,1195.0,0\r
-Oct-26,Polyethylene,2025-10,1190.0,0\r
-Oct-26,Polyethylene,2025-11,1185.0,0\r
-Oct-26,Polyethylene,2025-12,1186.6667,0\r
-Oct-26,Polyethylene,2026-01,1188.3333,0\r
-Oct-26,Polyethylene,2026-02,1190.0,0\r
-Oct-26,Polyethylene,2026-03,1195.0,0\r
-Oct-26,Polyethylene,2026-04,1200.0,0\r
-Oct-26,Polyethylene,2026-05,1205.0,0\r
-Oct-26,Polyethylene,2026-06,1208.3333,0\r
-Oct-26,Polyethylene,2026-07,1211.6667,0\r
-Oct-26,Polyethylene,2026-08,1215.0,0\r
-Oct-26,Polyethylene,2026-09,1218.3333,0\r
-Oct-26,Polyethylene,2026-10,1221.6667,0\r
-Oct-26,Polyethylene,2026-11,1222.275,0\r
-Oct-26,Polyethylene,2026-12,1219.7749,0\r
-Oct-26,Polyethylene,2027-01,1231.0148,0\r
-Oct-26,Polyethylene,2027-02,1210.4927,0\r
-Oct-26,Polyethylene,2027-03,1207.4458,0\r
-Oct-26,Polyethylene,2027-04,1226.3694,0\r
-Oct-26,Polyethylene,2027-05,1220.619,0\r
-Oct-26,Polyethylene,2027-06,1215.0557,0\r
-Oct-26,Polyethylene,2027-07,1210.2624,0\r
-Oct-26,Polyethylene,2027-08,1216.0187,0\r
-Oct-26,Polyethylene,2027-09,1224.8554,0\r
-Oct-26,Polyethylene,2027-10,1220.6418,0\r
-Oct-26,Polyethylene,2027-11,1213.8862,0\r
-Oct-26,Polyethylene,2027-12,1201.7759,0\r
-Oct-26,Containerboard,2024-01,95.6667,0\r
-Oct-26,Containerboard,2024-02,96.0,0\r
-Oct-26,Containerboard,2024-03,96.3333,0\r
-Oct-26,Containerboard,2024-04,96.6667,0\r
-Oct-26,Containerboard,2024-05,97.0,0\r
-Oct-26,Containerboard,2024-06,97.3333,0\r
-Oct-26,Containerboard,2024-07,97.6667,0\r
-Oct-26,Containerboard,2024-08,98.0,0\r
-Oct-26,Containerboard,2024-09,98.3333,0\r
-Oct-26,Containerboard,2024-10,98.6667,0\r
-Oct-26,Containerboard,2024-11,99.0,0\r
-Oct-26,Containerboard,2024-12,99.3333,0\r
-Oct-26,Containerboard,2025-01,99.6667,0\r
-Oct-26,Containerboard,2025-02,100.0,0\r
-Oct-26,Containerboard,2025-03,99.6667,0\r
-Oct-26,Containerboard,2025-04,99.3333,0\r
-Oct-26,Containerboard,2025-05,99.0,0\r
-Oct-26,Containerboard,2025-06,98.6667,0\r
-Oct-26,Containerboard,2025-07,98.3333,0\r
-Oct-26,Containerboard,2025-08,98.0,0\r
-Oct-26,Containerboard,2025-09,97.6667,0\r
-Oct-26,Containerboard,2025-10,97.3333,0\r
-Oct-26,Containerboard,2025-11,97.0,0\r
-Oct-26,Containerboard,2025-12,97.1667,0\r
-Oct-26,Containerboard,2026-01,97.3333,0\r
-Oct-26,Containerboard,2026-02,97.5,0\r
-Oct-26,Containerboard,2026-03,97.8333,0\r
-Oct-26,Containerboard,2026-04,98.1667,0\r
-Oct-26,Containerboard,2026-05,98.5,0\r
-Oct-26,Containerboard,2026-06,98.8333,0\r
-Oct-26,Containerboard,2026-07,99.1667,0\r
-Oct-26,Containerboard,2026-08,99.5,0\r
-Oct-26,Containerboard,2026-09,99.8333,0\r
-Oct-26,Containerboard,2026-10,100.1667,0\r
-Oct-26,Containerboard,2026-11,100.2658,0\r
-Oct-26,Containerboard,2026-12,100.8183,0\r
-Oct-26,Containerboard,2027-01,101.1232,0\r
-Oct-26,Containerboard,2027-02,100.8236,0\r
-Oct-26,Containerboard,2027-03,101.0693,0\r
-Oct-26,Containerboard,2027-04,101.4178,0\r
-Oct-26,Containerboard,2027-05,100.9692,0\r
-Oct-26,Containerboard,2027-06,100.3414,0\r
-Oct-26,Containerboard,2027-07,102.0574,0\r
-Oct-26,Containerboard,2027-08,101.3051,0\r
-Oct-26,Containerboard,2027-09,102.2802,0\r
-Oct-26,Containerboard,2027-10,101.9042,0\r
-Oct-26,Containerboard,2027-11,101.9696,0\r
-Oct-26,Containerboard,2027-12,101.6613,0\r
-Oct-26,Glass energy,2024-01,95.6667,0\r
-Oct-26,Glass energy,2024-02,96.0,0\r
-Oct-26,Glass energy,2024-03,96.3333,0\r
-Oct-26,Glass energy,2024-04,96.6667,0\r
-Oct-26,Glass energy,2024-05,97.0,0\r
-Oct-26,Glass energy,2024-06,97.3333,0\r
-Oct-26,Glass energy,2024-07,97.6667,0\r
-Oct-26,Glass energy,2024-08,98.0,0\r
-Oct-26,Glass energy,2024-09,98.3333,0\r
-Oct-26,Glass energy,2024-10,98.6667,0\r
-Oct-26,Glass energy,2024-11,99.0,0\r
-Oct-26,Glass energy,2024-12,99.3333,0\r
-Oct-26,Glass energy,2025-01,99.6667,0\r
-Oct-26,Glass energy,2025-02,100.0,0\r
-Oct-26,Glass energy,2025-03,101.3333,0\r
-Oct-26,Glass energy,2025-04,102.6667,0\r
-Oct-26,Glass energy,2025-05,104.0,0\r
-Oct-26,Glass energy,2025-06,103.3333,0\r
-Oct-26,Glass energy,2025-07,102.6667,0\r
-Oct-26,Glass energy,2025-08,102.0,0\r
-Oct-26,Glass energy,2025-09,101.6667,0\r
-Oct-26,Glass energy,2025-10,101.3333,0\r
-Oct-26,Glass energy,2025-11,101.0,0\r
-Oct-26,Glass energy,2025-12,101.6667,0\r
-Oct-26,Glass energy,2026-01,102.3333,0\r
-Oct-26,Glass energy,2026-02,103.0,0\r
-Oct-26,Glass energy,2026-03,104.0,0\r
-Oct-26,Glass energy,2026-04,105.0,0\r
-Oct-26,Glass energy,2026-05,106.0,0\r
-Oct-26,Glass energy,2026-06,106.6667,0\r
-Oct-26,Glass energy,2026-07,107.3333,0\r
-Oct-26,Glass energy,2026-08,108.0,0\r
-Oct-26,Glass energy,2026-09,107.6667,0\r
-Oct-26,Glass energy,2026-10,107.3333,0\r
-Oct-26,Glass energy,2026-11,107.2798,0\r
-Oct-26,Glass energy,2026-12,105.2513,0\r
-Oct-26,Glass energy,2027-01,105.5981,0\r
-Oct-26,Glass energy,2027-02,104.1013,0\r
-Oct-26,Glass energy,2027-03,103.4667,0\r
-Oct-26,Glass energy,2027-04,103.8787,0\r
-Oct-26,Glass energy,2027-05,103.9344,0\r
-Oct-26,Glass energy,2027-06,102.9681,0\r
-Oct-26,Glass energy,2027-07,102.1556,0\r
-Oct-26,Glass energy,2027-08,101.5964,0\r
-Oct-26,Glass energy,2027-09,102.6854,0\r
-Oct-26,Glass energy,2027-10,102.5423,0\r
-Oct-26,Glass energy,2027-11,102.5441,0\r
-Oct-26,Glass energy,2027-12,102.7036,0\r
-Oct-26,Raw sugar,2024-01,18.655,17.5088\r
-Oct-26,Raw sugar,2024-02,18.72,17.5712\r
-Oct-26,Raw sugar,2024-03,18.785,17.6336\r
-Oct-26,Raw sugar,2024-04,18.85,17.696\r
-Oct-26,Raw sugar,2024-05,18.915,17.7584\r
-Oct-26,Raw sugar,2024-06,18.98,17.8208\r
-Oct-26,Raw sugar,2024-07,19.045,17.8832\r
-Oct-26,Raw sugar,2024-08,19.11,17.9456\r
-Oct-26,Raw sugar,2024-09,19.175,18.008\r
-Oct-26,Raw sugar,2024-10,19.24,18.0704\r
-Oct-26,Raw sugar,2024-11,19.305,18.1328\r
-Oct-26,Raw sugar,2024-12,19.37,18.1952\r
-Oct-26,Raw sugar,2025-01,19.435,18.2576\r
-Oct-26,Raw sugar,2025-02,19.5,18.32\r
-Oct-26,Raw sugar,2025-03,19.0333,17.872\r
-Oct-26,Raw sugar,2025-04,18.5667,17.424\r
-Oct-26,Raw sugar,2025-05,18.1,16.976\r
-Oct-26,Raw sugar,2025-06,17.6,16.496\r
-Oct-26,Raw sugar,2025-07,17.1,16.016\r
-Oct-26,Raw sugar,2025-08,16.6,15.536\r
-Oct-26,Raw sugar,2025-09,16.3667,15.312\r
-Oct-26,Raw sugar,2025-10,16.1333,15.088\r
-Oct-26,Raw sugar,2025-11,15.9,14.864\r
-Oct-26,Raw sugar,2025-12,15.6333,14.608\r
-Oct-26,Raw sugar,2026-01,15.3667,14.352\r
-Oct-26,Raw sugar,2026-02,15.1,14.096\r
-Oct-26,Raw sugar,2026-03,15.2667,14.256\r
-Oct-26,Raw sugar,2026-04,15.4333,14.416\r
-Oct-26,Raw sugar,2026-05,15.6,14.576\r
-Oct-26,Raw sugar,2026-06,15.8333,14.8\r
-Oct-26,Raw sugar,2026-07,16.0667,15.024\r
-Oct-26,Raw sugar,2026-08,16.3,15.248\r
-Oct-26,Raw sugar,2026-09,16.5,15.44\r
-Oct-26,Raw sugar,2026-10,16.7,15.632\r
-Oct-26,Raw sugar,2026-11,17.0138,15.9333\r
-Oct-26,Raw sugar,2026-12,16.848,15.774\r
-Oct-26,Raw sugar,2027-01,16.9312,15.854\r
-Oct-26,Raw sugar,2027-02,16.776,15.7049\r
-Oct-26,Raw sugar,2027-03,16.9943,15.9145\r
-Oct-26,Raw sugar,2027-04,17.1079,16.0236\r
-Oct-26,Raw sugar,2027-05,16.9388,15.8612\r
-Oct-26,Raw sugar,2027-06,16.8778,15.8027\r
-Oct-26,Raw sugar,2027-07,17.0601,15.9777\r
-Oct-26,Raw sugar,2027-08,17.1678,16.0811\r
-Oct-26,Raw sugar,2027-09,17.0201,15.9393\r
-Oct-26,Raw sugar,2027-10,17.0321,15.9508\r
-Oct-26,Raw sugar,2027-11,17.0121,15.9316\r
-Oct-26,Raw sugar,2027-12,17.1116,16.0272\r
-Oct-26,Corn,2024-01,449.6333,0\r
-Oct-26,Corn,2024-02,451.2,0\r
-Oct-26,Corn,2024-03,452.7667,0\r
-Oct-26,Corn,2024-04,454.3333,0\r
-Oct-26,Corn,2024-05,455.9,0\r
-Oct-26,Corn,2024-06,457.4667,0\r
-Oct-26,Corn,2024-07,459.0333,0\r
-Oct-26,Corn,2024-08,460.6,0\r
-Oct-26,Corn,2024-09,462.1667,0\r
-Oct-26,Corn,2024-10,463.7333,0\r
-Oct-26,Corn,2024-11,465.3,0\r
-Oct-26,Corn,2024-12,466.8667,0\r
-Oct-26,Corn,2025-01,468.4333,0\r
-Oct-26,Corn,2025-02,470.0,0\r
-Oct-26,Corn,2025-03,460.6667,0\r
-Oct-26,Corn,2025-04,451.3333,0\r
-Oct-26,Corn,2025-05,442.0,0\r
-Oct-26,Corn,2025-06,435.0,0\r
-Oct-26,Corn,2025-07,428.0,0\r
-Oct-26,Corn,2025-08,421.0,0\r
-Oct-26,Corn,2025-09,424.3333,0\r
-Oct-26,Corn,2025-10,427.6667,0\r
-Oct-26,Corn,2025-11,431.0,0\r
-Oct-26,Corn,2025-12,436.0,0\r
-Oct-26,Corn,2026-01,441.0,0\r
-Oct-26,Corn,2026-02,446.0,0\r
-Oct-26,Corn,2026-03,448.0,0\r
-Oct-26,Corn,2026-04,450.0,0\r
-Oct-26,Corn,2026-05,452.0,0\r
-Oct-26,Corn,2026-06,455.0,0\r
-Oct-26,Corn,2026-07,458.0,0\r
-Oct-26,Corn,2026-08,461.0,0\r
-Oct-26,Corn,2026-09,464.3333,0\r
-Oct-26,Corn,2026-10,467.6667,0\r
-Oct-26,Corn,2026-11,470.9319,0\r
-Oct-26,Corn,2026-12,477.9858,0\r
-Oct-26,Corn,2027-01,476.9428,0\r
-Oct-26,Corn,2027-02,483.3467,0\r
-Oct-26,Corn,2027-03,483.3289,0\r
-Oct-26,Corn,2027-04,480.9104,0\r
-Oct-26,Corn,2027-05,489.5497,0\r
-Oct-26,Corn,2027-06,485.4691,0\r
-Oct-26,Corn,2027-07,495.1152,0\r
-Oct-26,Corn,2027-08,494.835,0\r
-Oct-26,Corn,2027-09,493.0759,0\r
-Oct-26,Corn,2027-10,497.2369,0\r
-Oct-26,Corn,2027-11,500.2891,0\r
-Oct-26,Corn,2027-12,501.6111,0\r
-Oct-26,Orange juice,2024-01,4.4007,0\r
-Oct-26,Orange juice,2024-02,4.416,0\r
-Oct-26,Orange juice,2024-03,4.4313,0\r
-Oct-26,Orange juice,2024-04,4.4467,0\r
-Oct-26,Orange juice,2024-05,4.462,0\r
-Oct-26,Orange juice,2024-06,4.4773,0\r
-Oct-26,Orange juice,2024-07,4.4927,0\r
-Oct-26,Orange juice,2024-08,4.508,0\r
-Oct-26,Orange juice,2024-09,4.5233,0\r
-Oct-26,Orange juice,2024-10,4.5387,0\r
-Oct-26,Orange juice,2024-11,4.554,0\r
-Oct-26,Orange juice,2024-12,4.5693,0\r
-Oct-26,Orange juice,2025-01,4.5847,0\r
-Oct-26,Orange juice,2025-02,4.6,0\r
-Oct-26,Orange juice,2025-03,4.1667,0\r
-Oct-26,Orange juice,2025-04,3.7333,0\r
-Oct-26,Orange juice,2025-05,3.3,0\r
-Oct-26,Orange juice,2025-06,3.1,0\r
-Oct-26,Orange juice,2025-07,2.9,0\r
-Oct-26,Orange juice,2025-08,2.7,0\r
-Oct-26,Orange juice,2025-09,2.6167,0\r
-Oct-26,Orange juice,2025-10,2.5333,0\r
-Oct-26,Orange juice,2025-11,2.45,0\r
-Oct-26,Orange juice,2025-12,2.4667,0\r
-Oct-26,Orange juice,2026-01,2.4833,0\r
-Oct-26,Orange juice,2026-02,2.5,0\r
-Oct-26,Orange juice,2026-03,2.4333,0\r
-Oct-26,Orange juice,2026-04,2.3667,0\r
-Oct-26,Orange juice,2026-05,2.3,0\r
-Oct-26,Orange juice,2026-06,2.2667,0\r
-Oct-26,Orange juice,2026-07,2.2333,0\r
-Oct-26,Orange juice,2026-08,2.2,0\r
-Oct-26,Orange juice,2026-09,2.2333,0\r
-Oct-26,Orange juice,2026-10,2.2667,0\r
-Oct-26,Orange juice,2026-11,2.2747,0\r
-Oct-26,Orange juice,2026-12,2.3113,0\r
-Oct-26,Orange juice,2027-01,2.3645,0\r
-Oct-26,Orange juice,2027-02,2.3741,0\r
-Oct-26,Orange juice,2027-03,2.3939,0\r
-Oct-26,Orange juice,2027-04,2.4131,0\r
-Oct-26,Orange juice,2027-05,2.4787,0\r
-Oct-26,Orange juice,2027-06,2.4404,0\r
-Oct-26,Orange juice,2027-07,2.4548,0\r
-Oct-26,Orange juice,2027-08,2.4588,0\r
-Oct-26,Orange juice,2027-09,2.5031,0\r
-Oct-26,Orange juice,2027-10,2.4837,0\r
-Oct-26,Orange juice,2027-11,2.49,0\r
-Oct-26,Orange juice,2027-12,2.5284,0\r
-`,y=`cycle,component,country,quarter,qoq\r
-Nov-25,Energy,Germany,FY25-Q1,0.00622\r
-Nov-25,Energy,Germany,FY25-Q2,0.00351\r
-Nov-25,Energy,Germany,FY25-Q3,0.00699\r
-Nov-25,Energy,Germany,FY25-Q4,0.00606\r
-Nov-25,Energy,Germany,FY26-Q1,0.00679\r
-Nov-25,Energy,Germany,FY26-Q2,0.00382\r
-Nov-25,Energy,Germany,FY26-Q3,0.0051\r
-Nov-25,Energy,Germany,FY26-Q4,0.00384\r
-Nov-25,Energy,Germany,FY27-Q1,0.00483\r
-Nov-25,Energy,Germany,FY27-Q2,0.00568\r
-Nov-25,Energy,Germany,FY27-Q3,0.00502\r
-Nov-25,Energy,Germany,FY27-Q4,0.00493\r
-Nov-25,Energy,Mexico,FY25-Q1,0.01469\r
-Nov-25,Energy,Mexico,FY25-Q2,0.01583\r
-Nov-25,Energy,Mexico,FY25-Q3,0.01009\r
-Nov-25,Energy,Mexico,FY25-Q4,0.00754\r
-Nov-25,Energy,Mexico,FY26-Q1,0.01085\r
-Nov-25,Energy,Mexico,FY26-Q2,0.00732\r
-Nov-25,Energy,Mexico,FY26-Q3,0.01016\r
-Nov-25,Energy,Mexico,FY26-Q4,0.01623\r
-Nov-25,Energy,Mexico,FY27-Q1,0.01011\r
-Nov-25,Energy,Mexico,FY27-Q2,0.0096\r
-Nov-25,Energy,Mexico,FY27-Q3,0.01617\r
-Nov-25,Energy,Mexico,FY27-Q4,0.01334\r
-Nov-25,Energy,Netherlands,FY25-Q1,0.00465\r
-Nov-25,Energy,Netherlands,FY25-Q2,0.00648\r
-Nov-25,Energy,Netherlands,FY25-Q3,0.00661\r
-Nov-25,Energy,Netherlands,FY25-Q4,0.00573\r
-Nov-25,Energy,Netherlands,FY26-Q1,0.006\r
-Nov-25,Energy,Netherlands,FY26-Q2,0.00535\r
-Nov-25,Energy,Netherlands,FY26-Q3,0.00359\r
-Nov-25,Energy,Netherlands,FY26-Q4,0.00488\r
-Nov-25,Energy,Netherlands,FY27-Q1,0.00482\r
-Nov-25,Energy,Netherlands,FY27-Q2,0.00508\r
-Nov-25,Energy,Netherlands,FY27-Q3,0.00601\r
-Nov-25,Energy,Netherlands,FY27-Q4,0.00366\r
-Nov-25,Energy,Poland,FY25-Q1,0.0126\r
-Nov-25,Energy,Poland,FY25-Q2,0.01173\r
-Nov-25,Energy,Poland,FY25-Q3,0.00799\r
-Nov-25,Energy,Poland,FY25-Q4,0.01078\r
-Nov-25,Energy,Poland,FY26-Q1,0.01035\r
-Nov-25,Energy,Poland,FY26-Q2,0.0067\r
-Nov-25,Energy,Poland,FY26-Q3,0.01106\r
-Nov-25,Energy,Poland,FY26-Q4,0.01004\r
-Nov-25,Energy,Poland,FY27-Q1,0.01035\r
-Nov-25,Energy,Poland,FY27-Q2,0.00616\r
-Nov-25,Energy,Poland,FY27-Q3,0.01057\r
-Nov-25,Energy,Poland,FY27-Q4,0.00973\r
-Nov-25,Energy,Türkiye,FY25-Q1,0.03949\r
-Nov-25,Energy,Türkiye,FY25-Q2,0.08257\r
-Nov-25,Energy,Türkiye,FY25-Q3,0.06662\r
-Nov-25,Energy,Türkiye,FY25-Q4,0.07133\r
-Nov-25,Energy,Türkiye,FY26-Q1,0.05698\r
-Nov-25,Energy,Türkiye,FY26-Q2,0.07988\r
-Nov-25,Energy,Türkiye,FY26-Q3,0.07811\r
-Nov-25,Energy,Türkiye,FY26-Q4,0.04825\r
-Nov-25,Energy,Türkiye,FY27-Q1,0.07647\r
-Nov-25,Energy,Türkiye,FY27-Q2,0.0802\r
-Nov-25,Energy,Türkiye,FY27-Q3,0.05614\r
-Nov-25,Energy,Türkiye,FY27-Q4,0.05277\r
-Nov-25,Energy,United Kingdom,FY25-Q1,0.00666\r
-Nov-25,Energy,United Kingdom,FY25-Q2,0.00315\r
-Nov-25,Energy,United Kingdom,FY25-Q3,0.00337\r
-Nov-25,Energy,United Kingdom,FY25-Q4,0.00673\r
-Nov-25,Energy,United Kingdom,FY26-Q1,0.00561\r
-Nov-25,Energy,United Kingdom,FY26-Q2,0.00565\r
-Nov-25,Energy,United Kingdom,FY26-Q3,0.00412\r
-Nov-25,Energy,United Kingdom,FY26-Q4,0.00544\r
-Nov-25,Energy,United Kingdom,FY27-Q1,0.00366\r
-Nov-25,Energy,United Kingdom,FY27-Q2,0.00507\r
-Nov-25,Energy,United Kingdom,FY27-Q3,0.00339\r
-Nov-25,Energy,United Kingdom,FY27-Q4,0.00339\r
-Nov-25,Labour,Germany,FY25-Q1,0.003\r
-Nov-25,Labour,Germany,FY25-Q2,0.00453\r
-Nov-25,Labour,Germany,FY25-Q3,0.00575\r
-Nov-25,Labour,Germany,FY25-Q4,0.00419\r
-Nov-25,Labour,Germany,FY26-Q1,0.00593\r
-Nov-25,Labour,Germany,FY26-Q2,0.00681\r
-Nov-25,Labour,Germany,FY26-Q3,0.00559\r
-Nov-25,Labour,Germany,FY26-Q4,0.00582\r
-Nov-25,Labour,Germany,FY27-Q1,0.00383\r
-Nov-25,Labour,Germany,FY27-Q2,0.00451\r
-Nov-25,Labour,Germany,FY27-Q3,0.0032\r
-Nov-25,Labour,Germany,FY27-Q4,0.00492\r
-Nov-25,Labour,Mexico,FY25-Q1,0.01435\r
-Nov-25,Labour,Mexico,FY25-Q2,0.01222\r
-Nov-25,Labour,Mexico,FY25-Q3,0.00809\r
-Nov-25,Labour,Mexico,FY25-Q4,0.01479\r
-Nov-25,Labour,Mexico,FY26-Q1,0.01229\r
-Nov-25,Labour,Mexico,FY26-Q2,0.01047\r
-Nov-25,Labour,Mexico,FY26-Q3,0.01456\r
-Nov-25,Labour,Mexico,FY26-Q4,0.01443\r
-Nov-25,Labour,Mexico,FY27-Q1,0.01258\r
-Nov-25,Labour,Mexico,FY27-Q2,0.00772\r
-Nov-25,Labour,Mexico,FY27-Q3,0.013\r
-Nov-25,Labour,Mexico,FY27-Q4,0.01184\r
-Nov-25,Labour,Netherlands,FY25-Q1,0.00368\r
-Nov-25,Labour,Netherlands,FY25-Q2,0.00505\r
-Nov-25,Labour,Netherlands,FY25-Q3,0.00617\r
-Nov-25,Labour,Netherlands,FY25-Q4,0.00468\r
-Nov-25,Labour,Netherlands,FY26-Q1,0.00677\r
-Nov-25,Labour,Netherlands,FY26-Q2,0.00353\r
-Nov-25,Labour,Netherlands,FY26-Q3,0.00372\r
-Nov-25,Labour,Netherlands,FY26-Q4,0.00494\r
-Nov-25,Labour,Netherlands,FY27-Q1,0.00566\r
-Nov-25,Labour,Netherlands,FY27-Q2,0.00372\r
-Nov-25,Labour,Netherlands,FY27-Q3,0.00699\r
-Nov-25,Labour,Netherlands,FY27-Q4,0.00637\r
-Nov-25,Labour,Poland,FY25-Q1,0.0073\r
-Nov-25,Labour,Poland,FY25-Q2,0.00807\r
-Nov-25,Labour,Poland,FY25-Q3,0.00946\r
-Nov-25,Labour,Poland,FY25-Q4,0.0056\r
-Nov-25,Labour,Poland,FY26-Q1,0.01095\r
-Nov-25,Labour,Poland,FY26-Q2,0.01056\r
-Nov-25,Labour,Poland,FY26-Q3,0.00733\r
-Nov-25,Labour,Poland,FY26-Q4,0.00905\r
-Nov-25,Labour,Poland,FY27-Q1,0.01044\r
-Nov-25,Labour,Poland,FY27-Q2,0.00692\r
-Nov-25,Labour,Poland,FY27-Q3,0.01106\r
-Nov-25,Labour,Poland,FY27-Q4,0.00979\r
-Nov-25,Labour,Türkiye,FY25-Q1,0.06969\r
-Nov-25,Labour,Türkiye,FY25-Q2,0.06469\r
-Nov-25,Labour,Türkiye,FY25-Q3,0.06445\r
-Nov-25,Labour,Türkiye,FY25-Q4,0.05474\r
-Nov-25,Labour,Türkiye,FY26-Q1,0.04255\r
-Nov-25,Labour,Türkiye,FY26-Q2,0.06213\r
-Nov-25,Labour,Türkiye,FY26-Q3,0.06981\r
-Nov-25,Labour,Türkiye,FY26-Q4,0.0445\r
-Nov-25,Labour,Türkiye,FY27-Q1,0.05267\r
-Nov-25,Labour,Türkiye,FY27-Q2,0.06137\r
-Nov-25,Labour,Türkiye,FY27-Q3,0.05496\r
-Nov-25,Labour,Türkiye,FY27-Q4,0.06845\r
-Nov-25,Labour,United Kingdom,FY25-Q1,0.00326\r
-Nov-25,Labour,United Kingdom,FY25-Q2,0.00463\r
-Nov-25,Labour,United Kingdom,FY25-Q3,0.0046\r
-Nov-25,Labour,United Kingdom,FY25-Q4,0.00603\r
-Nov-25,Labour,United Kingdom,FY26-Q1,0.00458\r
-Nov-25,Labour,United Kingdom,FY26-Q2,0.00376\r
-Nov-25,Labour,United Kingdom,FY26-Q3,0.00699\r
-Nov-25,Labour,United Kingdom,FY26-Q4,0.006\r
-Nov-25,Labour,United Kingdom,FY27-Q1,0.00494\r
-Nov-25,Labour,United Kingdom,FY27-Q2,0.00398\r
-Nov-25,Labour,United Kingdom,FY27-Q3,0.00353\r
-Nov-25,Labour,United Kingdom,FY27-Q4,0.00602\r
-Feb-26,Energy,Germany,FY25-Q1,0.00349\r
-Feb-26,Energy,Germany,FY25-Q2,0.00582\r
-Feb-26,Energy,Germany,FY25-Q3,0.00443\r
-Feb-26,Energy,Germany,FY25-Q4,0.00565\r
-Feb-26,Energy,Germany,FY26-Q1,0.00431\r
-Feb-26,Energy,Germany,FY26-Q2,0.00332\r
-Feb-26,Energy,Germany,FY26-Q3,0.00536\r
-Feb-26,Energy,Germany,FY26-Q4,0.00559\r
-Feb-26,Energy,Germany,FY27-Q1,0.00589\r
-Feb-26,Energy,Germany,FY27-Q2,0.00448\r
-Feb-26,Energy,Germany,FY27-Q3,0.00653\r
-Feb-26,Energy,Germany,FY27-Q4,0.00494\r
-Feb-26,Energy,Mexico,FY25-Q1,0.00759\r
-Feb-26,Energy,Mexico,FY25-Q2,0.01035\r
-Feb-26,Energy,Mexico,FY25-Q3,0.00879\r
-Feb-26,Energy,Mexico,FY25-Q4,0.00828\r
-Feb-26,Energy,Mexico,FY26-Q1,0.0092\r
-Feb-26,Energy,Mexico,FY26-Q2,0.01279\r
-Feb-26,Energy,Mexico,FY26-Q3,0.00765\r
-Feb-26,Energy,Mexico,FY26-Q4,0.00924\r
-Feb-26,Energy,Mexico,FY27-Q1,0.0088\r
-Feb-26,Energy,Mexico,FY27-Q2,0.01007\r
-Feb-26,Energy,Mexico,FY27-Q3,0.01021\r
-Feb-26,Energy,Mexico,FY27-Q4,0.01562\r
-Feb-26,Energy,Netherlands,FY25-Q1,0.00625\r
-Feb-26,Energy,Netherlands,FY25-Q2,0.00679\r
-Feb-26,Energy,Netherlands,FY25-Q3,0.00323\r
-Feb-26,Energy,Netherlands,FY25-Q4,0.00398\r
-Feb-26,Energy,Netherlands,FY26-Q1,0.00471\r
-Feb-26,Energy,Netherlands,FY26-Q2,0.00515\r
-Feb-26,Energy,Netherlands,FY26-Q3,0.00366\r
-Feb-26,Energy,Netherlands,FY26-Q4,0.00377\r
-Feb-26,Energy,Netherlands,FY27-Q1,0.00663\r
-Feb-26,Energy,Netherlands,FY27-Q2,0.00498\r
-Feb-26,Energy,Netherlands,FY27-Q3,0.00367\r
-Feb-26,Energy,Netherlands,FY27-Q4,0.00418\r
-Feb-26,Energy,Poland,FY25-Q1,0.00754\r
-Feb-26,Energy,Poland,FY25-Q2,0.01005\r
-Feb-26,Energy,Poland,FY25-Q3,0.00715\r
-Feb-26,Energy,Poland,FY25-Q4,0.00603\r
-Feb-26,Energy,Poland,FY26-Q1,0.00664\r
-Feb-26,Energy,Poland,FY26-Q2,0.0071\r
-Feb-26,Energy,Poland,FY26-Q3,0.01115\r
-Feb-26,Energy,Poland,FY26-Q4,0.00737\r
-Feb-26,Energy,Poland,FY27-Q1,0.0123\r
-Feb-26,Energy,Poland,FY27-Q2,0.00694\r
-Feb-26,Energy,Poland,FY27-Q3,0.00646\r
-Feb-26,Energy,Poland,FY27-Q4,0.00969\r
-Feb-26,Energy,Türkiye,FY25-Q1,0.04339\r
-Feb-26,Energy,Türkiye,FY25-Q2,0.076\r
-Feb-26,Energy,Türkiye,FY25-Q3,0.07279\r
-Feb-26,Energy,Türkiye,FY25-Q4,0.06278\r
-Feb-26,Energy,Türkiye,FY26-Q1,0.04081\r
-Feb-26,Energy,Türkiye,FY26-Q2,0.0699\r
-Feb-26,Energy,Türkiye,FY26-Q3,0.07193\r
-Feb-26,Energy,Türkiye,FY26-Q4,0.04962\r
-Feb-26,Energy,Türkiye,FY27-Q1,0.05237\r
-Feb-26,Energy,Türkiye,FY27-Q2,0.06353\r
-Feb-26,Energy,Türkiye,FY27-Q3,0.07228\r
-Feb-26,Energy,Türkiye,FY27-Q4,0.07901\r
-Feb-26,Energy,United Kingdom,FY25-Q1,0.00352\r
-Feb-26,Energy,United Kingdom,FY25-Q2,0.00437\r
-Feb-26,Energy,United Kingdom,FY25-Q3,0.00341\r
-Feb-26,Energy,United Kingdom,FY25-Q4,0.00304\r
-Feb-26,Energy,United Kingdom,FY26-Q1,0.00337\r
-Feb-26,Energy,United Kingdom,FY26-Q2,0.00396\r
-Feb-26,Energy,United Kingdom,FY26-Q3,0.00361\r
-Feb-26,Energy,United Kingdom,FY26-Q4,0.00556\r
-Feb-26,Energy,United Kingdom,FY27-Q1,0.0063\r
-Feb-26,Energy,United Kingdom,FY27-Q2,0.00574\r
-Feb-26,Energy,United Kingdom,FY27-Q3,0.00319\r
-Feb-26,Energy,United Kingdom,FY27-Q4,0.00468\r
-Feb-26,Labour,Germany,FY25-Q1,0.0041\r
-Feb-26,Labour,Germany,FY25-Q2,0.0067\r
-Feb-26,Labour,Germany,FY25-Q3,0.00359\r
-Feb-26,Labour,Germany,FY25-Q4,0.00366\r
-Feb-26,Labour,Germany,FY26-Q1,0.00461\r
-Feb-26,Labour,Germany,FY26-Q2,0.00313\r
-Feb-26,Labour,Germany,FY26-Q3,0.00686\r
-Feb-26,Labour,Germany,FY26-Q4,0.00367\r
-Feb-26,Labour,Germany,FY27-Q1,0.00561\r
-Feb-26,Labour,Germany,FY27-Q2,0.00622\r
-Feb-26,Labour,Germany,FY27-Q3,0.00483\r
-Feb-26,Labour,Germany,FY27-Q4,0.0055\r
-Feb-26,Labour,Mexico,FY25-Q1,0.01409\r
-Feb-26,Labour,Mexico,FY25-Q2,0.01559\r
-Feb-26,Labour,Mexico,FY25-Q3,0.01164\r
-Feb-26,Labour,Mexico,FY25-Q4,0.00859\r
-Feb-26,Labour,Mexico,FY26-Q1,0.01076\r
-Feb-26,Labour,Mexico,FY26-Q2,0.01221\r
-Feb-26,Labour,Mexico,FY26-Q3,0.00981\r
-Feb-26,Labour,Mexico,FY26-Q4,0.01358\r
-Feb-26,Labour,Mexico,FY27-Q1,0.01193\r
-Feb-26,Labour,Mexico,FY27-Q2,0.01609\r
-Feb-26,Labour,Mexico,FY27-Q3,0.01011\r
-Feb-26,Labour,Mexico,FY27-Q4,0.00978\r
-Feb-26,Labour,Netherlands,FY25-Q1,0.00443\r
-Feb-26,Labour,Netherlands,FY25-Q2,0.00534\r
-Feb-26,Labour,Netherlands,FY25-Q3,0.00501\r
-Feb-26,Labour,Netherlands,FY25-Q4,0.00505\r
-Feb-26,Labour,Netherlands,FY26-Q1,0.00462\r
-Feb-26,Labour,Netherlands,FY26-Q2,0.00359\r
-Feb-26,Labour,Netherlands,FY26-Q3,0.00367\r
-Feb-26,Labour,Netherlands,FY26-Q4,0.00344\r
-Feb-26,Labour,Netherlands,FY27-Q1,0.00582\r
-Feb-26,Labour,Netherlands,FY27-Q2,0.00618\r
-Feb-26,Labour,Netherlands,FY27-Q3,0.00592\r
-Feb-26,Labour,Netherlands,FY27-Q4,0.0059\r
-Feb-26,Labour,Poland,FY25-Q1,0.01088\r
-Feb-26,Labour,Poland,FY25-Q2,0.00799\r
-Feb-26,Labour,Poland,FY25-Q3,0.00629\r
-Feb-26,Labour,Poland,FY25-Q4,0.00992\r
-Feb-26,Labour,Poland,FY26-Q1,0.01186\r
-Feb-26,Labour,Poland,FY26-Q2,0.00553\r
-Feb-26,Labour,Poland,FY26-Q3,0.00624\r
-Feb-26,Labour,Poland,FY26-Q4,0.00869\r
-Feb-26,Labour,Poland,FY27-Q1,0.01223\r
-Feb-26,Labour,Poland,FY27-Q2,0.00862\r
-Feb-26,Labour,Poland,FY27-Q3,0.00802\r
-Feb-26,Labour,Poland,FY27-Q4,0.00616\r
-Feb-26,Labour,Türkiye,FY25-Q1,0.06766\r
-Feb-26,Labour,Türkiye,FY25-Q2,0.0367\r
-Feb-26,Labour,Türkiye,FY25-Q3,0.05854\r
-Feb-26,Labour,Türkiye,FY25-Q4,0.05451\r
-Feb-26,Labour,Türkiye,FY26-Q1,0.05253\r
-Feb-26,Labour,Türkiye,FY26-Q2,0.06122\r
-Feb-26,Labour,Türkiye,FY26-Q3,0.07612\r
-Feb-26,Labour,Türkiye,FY26-Q4,0.06156\r
-Feb-26,Labour,Türkiye,FY27-Q1,0.05413\r
-Feb-26,Labour,Türkiye,FY27-Q2,0.04525\r
-Feb-26,Labour,Türkiye,FY27-Q3,0.05563\r
-Feb-26,Labour,Türkiye,FY27-Q4,0.06991\r
-Feb-26,Labour,United Kingdom,FY25-Q1,0.00533\r
-Feb-26,Labour,United Kingdom,FY25-Q2,0.00639\r
-Feb-26,Labour,United Kingdom,FY25-Q3,0.00347\r
-Feb-26,Labour,United Kingdom,FY25-Q4,0.00416\r
-Feb-26,Labour,United Kingdom,FY26-Q1,0.00318\r
-Feb-26,Labour,United Kingdom,FY26-Q2,0.00664\r
-Feb-26,Labour,United Kingdom,FY26-Q3,0.00305\r
-Feb-26,Labour,United Kingdom,FY26-Q4,0.00543\r
-Feb-26,Labour,United Kingdom,FY27-Q1,0.00459\r
-Feb-26,Labour,United Kingdom,FY27-Q2,0.00303\r
-Feb-26,Labour,United Kingdom,FY27-Q3,0.00486\r
-Feb-26,Labour,United Kingdom,FY27-Q4,0.00578\r
-Aug-26,Energy,Germany,FY25-Q1,0.00332\r
-Aug-26,Energy,Germany,FY25-Q2,0.00349\r
-Aug-26,Energy,Germany,FY25-Q3,0.00556\r
-Aug-26,Energy,Germany,FY25-Q4,0.004\r
-Aug-26,Energy,Germany,FY26-Q1,0.00396\r
-Aug-26,Energy,Germany,FY26-Q2,0.00681\r
-Aug-26,Energy,Germany,FY26-Q3,0.00576\r
-Aug-26,Energy,Germany,FY26-Q4,0.00499\r
-Aug-26,Energy,Germany,FY27-Q1,0.00511\r
-Aug-26,Energy,Germany,FY27-Q2,0.0031\r
-Aug-26,Energy,Germany,FY27-Q3,0.00672\r
-Aug-26,Energy,Germany,FY27-Q4,0.00464\r
-Aug-26,Energy,Mexico,FY25-Q1,0.00987\r
-Aug-26,Energy,Mexico,FY25-Q2,0.00889\r
-Aug-26,Energy,Mexico,FY25-Q3,0.01446\r
-Aug-26,Energy,Mexico,FY25-Q4,0.01237\r
-Aug-26,Energy,Mexico,FY26-Q1,0.0122\r
-Aug-26,Energy,Mexico,FY26-Q2,0.01161\r
-Aug-26,Energy,Mexico,FY26-Q3,0.01652\r
-Aug-26,Energy,Mexico,FY26-Q4,0.01664\r
-Aug-26,Energy,Mexico,FY27-Q1,0.01139\r
-Aug-26,Energy,Mexico,FY27-Q2,0.00795\r
-Aug-26,Energy,Mexico,FY27-Q3,0.01665\r
-Aug-26,Energy,Mexico,FY27-Q4,0.00967\r
-Aug-26,Energy,Netherlands,FY25-Q1,0.00633\r
-Aug-26,Energy,Netherlands,FY25-Q2,0.00301\r
-Aug-26,Energy,Netherlands,FY25-Q3,0.00617\r
-Aug-26,Energy,Netherlands,FY25-Q4,0.00488\r
-Aug-26,Energy,Netherlands,FY26-Q1,0.00653\r
-Aug-26,Energy,Netherlands,FY26-Q2,0.00392\r
-Aug-26,Energy,Netherlands,FY26-Q3,0.00538\r
-Aug-26,Energy,Netherlands,FY26-Q4,0.00694\r
-Aug-26,Energy,Netherlands,FY27-Q1,0.00438\r
-Aug-26,Energy,Netherlands,FY27-Q2,0.00326\r
-Aug-26,Energy,Netherlands,FY27-Q3,0.0065\r
-Aug-26,Energy,Netherlands,FY27-Q4,0.00599\r
-Aug-26,Energy,Poland,FY25-Q1,0.00545\r
-Aug-26,Energy,Poland,FY25-Q2,0.00792\r
-Aug-26,Energy,Poland,FY25-Q3,0.00645\r
-Aug-26,Energy,Poland,FY25-Q4,0.00836\r
-Aug-26,Energy,Poland,FY26-Q1,0.01108\r
-Aug-26,Energy,Poland,FY26-Q2,0.00946\r
-Aug-26,Energy,Poland,FY26-Q3,0.00841\r
-Aug-26,Energy,Poland,FY26-Q4,0.00889\r
-Aug-26,Energy,Poland,FY27-Q1,0.01081\r
-Aug-26,Energy,Poland,FY27-Q2,0.00591\r
-Aug-26,Energy,Poland,FY27-Q3,0.00881\r
-Aug-26,Energy,Poland,FY27-Q4,0.01016\r
-Aug-26,Energy,Türkiye,FY25-Q1,0.06792\r
-Aug-26,Energy,Türkiye,FY25-Q2,0.05966\r
-Aug-26,Energy,Türkiye,FY25-Q3,0.08164\r
-Aug-26,Energy,Türkiye,FY25-Q4,0.05234\r
-Aug-26,Energy,Türkiye,FY26-Q1,0.03991\r
-Aug-26,Energy,Türkiye,FY26-Q2,0.07831\r
-Aug-26,Energy,Türkiye,FY26-Q3,0.07889\r
-Aug-26,Energy,Türkiye,FY26-Q4,0.06668\r
-Aug-26,Energy,Türkiye,FY27-Q1,0.08105\r
-Aug-26,Energy,Türkiye,FY27-Q2,0.06036\r
-Aug-26,Energy,Türkiye,FY27-Q3,0.0588\r
-Aug-26,Energy,Türkiye,FY27-Q4,0.05441\r
-Aug-26,Energy,United Kingdom,FY25-Q1,0.00466\r
-Aug-26,Energy,United Kingdom,FY25-Q2,0.00464\r
-Aug-26,Energy,United Kingdom,FY25-Q3,0.00464\r
-Aug-26,Energy,United Kingdom,FY25-Q4,0.00402\r
-Aug-26,Energy,United Kingdom,FY26-Q1,0.00462\r
-Aug-26,Energy,United Kingdom,FY26-Q2,0.00329\r
-Aug-26,Energy,United Kingdom,FY26-Q3,0.00333\r
-Aug-26,Energy,United Kingdom,FY26-Q4,0.00569\r
-Aug-26,Energy,United Kingdom,FY27-Q1,0.00496\r
-Aug-26,Energy,United Kingdom,FY27-Q2,0.00642\r
-Aug-26,Energy,United Kingdom,FY27-Q3,0.00522\r
-Aug-26,Energy,United Kingdom,FY27-Q4,0.00343\r
-Aug-26,Labour,Germany,FY25-Q1,0.00534\r
-Aug-26,Labour,Germany,FY25-Q2,0.00576\r
-Aug-26,Labour,Germany,FY25-Q3,0.00611\r
-Aug-26,Labour,Germany,FY25-Q4,0.00592\r
-Aug-26,Labour,Germany,FY26-Q1,0.00685\r
-Aug-26,Labour,Germany,FY26-Q2,0.00401\r
-Aug-26,Labour,Germany,FY26-Q3,0.00521\r
-Aug-26,Labour,Germany,FY26-Q4,0.0041\r
-Aug-26,Labour,Germany,FY27-Q1,0.00351\r
-Aug-26,Labour,Germany,FY27-Q2,0.00619\r
-Aug-26,Labour,Germany,FY27-Q3,0.00355\r
-Aug-26,Labour,Germany,FY27-Q4,0.00362\r
-Aug-26,Labour,Mexico,FY25-Q1,0.01099\r
-Aug-26,Labour,Mexico,FY25-Q2,0.00909\r
-Aug-26,Labour,Mexico,FY25-Q3,0.00801\r
-Aug-26,Labour,Mexico,FY25-Q4,0.0087\r
-Aug-26,Labour,Mexico,FY26-Q1,0.01413\r
-Aug-26,Labour,Mexico,FY26-Q2,0.01189\r
-Aug-26,Labour,Mexico,FY26-Q3,0.01631\r
-Aug-26,Labour,Mexico,FY26-Q4,0.00978\r
-Aug-26,Labour,Mexico,FY27-Q1,0.01056\r
-Aug-26,Labour,Mexico,FY27-Q2,0.01176\r
-Aug-26,Labour,Mexico,FY27-Q3,0.01167\r
-Aug-26,Labour,Mexico,FY27-Q4,0.01488\r
-Aug-26,Labour,Netherlands,FY25-Q1,0.00623\r
-Aug-26,Labour,Netherlands,FY25-Q2,0.00518\r
-Aug-26,Labour,Netherlands,FY25-Q3,0.00427\r
-Aug-26,Labour,Netherlands,FY25-Q4,0.00541\r
-Aug-26,Labour,Netherlands,FY26-Q1,0.00366\r
-Aug-26,Labour,Netherlands,FY26-Q2,0.00661\r
-Aug-26,Labour,Netherlands,FY26-Q3,0.00339\r
-Aug-26,Labour,Netherlands,FY26-Q4,0.00525\r
-Aug-26,Labour,Netherlands,FY27-Q1,0.00629\r
-Aug-26,Labour,Netherlands,FY27-Q2,0.00374\r
-Aug-26,Labour,Netherlands,FY27-Q3,0.00437\r
-Aug-26,Labour,Netherlands,FY27-Q4,0.00535\r
-Aug-26,Labour,Poland,FY25-Q1,0.01119\r
-Aug-26,Labour,Poland,FY25-Q2,0.01251\r
-Aug-26,Labour,Poland,FY25-Q3,0.01216\r
-Aug-26,Labour,Poland,FY25-Q4,0.01219\r
-Aug-26,Labour,Poland,FY26-Q1,0.01108\r
-Aug-26,Labour,Poland,FY26-Q2,0.00993\r
-Aug-26,Labour,Poland,FY26-Q3,0.0062\r
-Aug-26,Labour,Poland,FY26-Q4,0.01224\r
-Aug-26,Labour,Poland,FY27-Q1,0.00872\r
-Aug-26,Labour,Poland,FY27-Q2,0.01019\r
-Aug-26,Labour,Poland,FY27-Q3,0.00822\r
-Aug-26,Labour,Poland,FY27-Q4,0.01175\r
-Aug-26,Labour,Türkiye,FY25-Q1,0.06862\r
-Aug-26,Labour,Türkiye,FY25-Q2,0.0705\r
-Aug-26,Labour,Türkiye,FY25-Q3,0.07773\r
-Aug-26,Labour,Türkiye,FY25-Q4,0.05212\r
-Aug-26,Labour,Türkiye,FY26-Q1,0.05485\r
-Aug-26,Labour,Türkiye,FY26-Q2,0.05493\r
-Aug-26,Labour,Türkiye,FY26-Q3,0.05241\r
-Aug-26,Labour,Türkiye,FY26-Q4,0.036\r
-Aug-26,Labour,Türkiye,FY27-Q1,0.05361\r
-Aug-26,Labour,Türkiye,FY27-Q2,0.08179\r
-Aug-26,Labour,Türkiye,FY27-Q3,0.06455\r
-Aug-26,Labour,Türkiye,FY27-Q4,0.05909\r
-Aug-26,Labour,United Kingdom,FY25-Q1,0.00667\r
-Aug-26,Labour,United Kingdom,FY25-Q2,0.00503\r
-Aug-26,Labour,United Kingdom,FY25-Q3,0.00579\r
-Aug-26,Labour,United Kingdom,FY25-Q4,0.00578\r
-Aug-26,Labour,United Kingdom,FY26-Q1,0.0061\r
-Aug-26,Labour,United Kingdom,FY26-Q2,0.00324\r
-Aug-26,Labour,United Kingdom,FY26-Q3,0.00624\r
-Aug-26,Labour,United Kingdom,FY26-Q4,0.00448\r
-Aug-26,Labour,United Kingdom,FY27-Q1,0.00542\r
-Aug-26,Labour,United Kingdom,FY27-Q2,0.00323\r
-Aug-26,Labour,United Kingdom,FY27-Q3,0.00554\r
-Aug-26,Labour,United Kingdom,FY27-Q4,0.00392\r
-Oct-26,Energy,Germany,FY25-Q1,0.00313\r
-Oct-26,Energy,Germany,FY25-Q2,0.00357\r
-Oct-26,Energy,Germany,FY25-Q3,0.00554\r
-Oct-26,Energy,Germany,FY25-Q4,0.00436\r
-Oct-26,Energy,Germany,FY26-Q1,0.00562\r
-Oct-26,Energy,Germany,FY26-Q2,0.00486\r
-Oct-26,Energy,Germany,FY26-Q3,0.00484\r
-Oct-26,Energy,Germany,FY26-Q4,0.00484\r
-Oct-26,Energy,Germany,FY27-Q1,0.00437\r
-Oct-26,Energy,Germany,FY27-Q2,0.00444\r
-Oct-26,Energy,Germany,FY27-Q3,0.00358\r
-Oct-26,Energy,Germany,FY27-Q4,0.00417\r
-Oct-26,Energy,Mexico,FY25-Q1,0.01509\r
-Oct-26,Energy,Mexico,FY25-Q2,0.00892\r
-Oct-26,Energy,Mexico,FY25-Q3,0.0091\r
-Oct-26,Energy,Mexico,FY25-Q4,0.01336\r
-Oct-26,Energy,Mexico,FY26-Q1,0.0139\r
-Oct-26,Energy,Mexico,FY26-Q2,0.00789\r
-Oct-26,Energy,Mexico,FY26-Q3,0.01403\r
-Oct-26,Energy,Mexico,FY26-Q4,0.01222\r
-Oct-26,Energy,Mexico,FY27-Q1,0.01618\r
-Oct-26,Energy,Mexico,FY27-Q2,0.00735\r
-Oct-26,Energy,Mexico,FY27-Q3,0.00913\r
-Oct-26,Energy,Mexico,FY27-Q4,0.0152\r
-Oct-26,Energy,Netherlands,FY25-Q1,0.00559\r
-Oct-26,Energy,Netherlands,FY25-Q2,0.00653\r
-Oct-26,Energy,Netherlands,FY25-Q3,0.00429\r
-Oct-26,Energy,Netherlands,FY25-Q4,0.0069\r
-Oct-26,Energy,Netherlands,FY26-Q1,0.00462\r
-Oct-26,Energy,Netherlands,FY26-Q2,0.00652\r
-Oct-26,Energy,Netherlands,FY26-Q3,0.00315\r
-Oct-26,Energy,Netherlands,FY26-Q4,0.00515\r
-Oct-26,Energy,Netherlands,FY27-Q1,0.00448\r
-Oct-26,Energy,Netherlands,FY27-Q2,0.00503\r
-Oct-26,Energy,Netherlands,FY27-Q3,0.00663\r
-Oct-26,Energy,Netherlands,FY27-Q4,0.00324\r
-Oct-26,Energy,Poland,FY25-Q1,0.00983\r
-Oct-26,Energy,Poland,FY25-Q2,0.01002\r
-Oct-26,Energy,Poland,FY25-Q3,0.01077\r
-Oct-26,Energy,Poland,FY25-Q4,0.01172\r
-Oct-26,Energy,Poland,FY26-Q1,0.00772\r
-Oct-26,Energy,Poland,FY26-Q2,0.00688\r
-Oct-26,Energy,Poland,FY26-Q3,0.00722\r
-Oct-26,Energy,Poland,FY26-Q4,0.01012\r
-Oct-26,Energy,Poland,FY27-Q1,0.00787\r
-Oct-26,Energy,Poland,FY27-Q2,0.00733\r
-Oct-26,Energy,Poland,FY27-Q3,0.00605\r
-Oct-26,Energy,Poland,FY27-Q4,0.00651\r
-Oct-26,Energy,Türkiye,FY25-Q1,0.0707\r
-Oct-26,Energy,Türkiye,FY25-Q2,0.06442\r
-Oct-26,Energy,Türkiye,FY25-Q3,0.05947\r
-Oct-26,Energy,Türkiye,FY25-Q4,0.05918\r
-Oct-26,Energy,Türkiye,FY26-Q1,0.03692\r
-Oct-26,Energy,Türkiye,FY26-Q2,0.08377\r
-Oct-26,Energy,Türkiye,FY26-Q3,0.03677\r
-Oct-26,Energy,Türkiye,FY26-Q4,0.04466\r
-Oct-26,Energy,Türkiye,FY27-Q1,0.04839\r
-Oct-26,Energy,Türkiye,FY27-Q2,0.06018\r
-Oct-26,Energy,Türkiye,FY27-Q3,0.07732\r
-Oct-26,Energy,Türkiye,FY27-Q4,0.0413\r
-Oct-26,Energy,United Kingdom,FY25-Q1,0.00445\r
-Oct-26,Energy,United Kingdom,FY25-Q2,0.00484\r
-Oct-26,Energy,United Kingdom,FY25-Q3,0.003\r
-Oct-26,Energy,United Kingdom,FY25-Q4,0.00603\r
-Oct-26,Energy,United Kingdom,FY26-Q1,0.00408\r
-Oct-26,Energy,United Kingdom,FY26-Q2,0.00675\r
-Oct-26,Energy,United Kingdom,FY26-Q3,0.00683\r
-Oct-26,Energy,United Kingdom,FY26-Q4,0.00658\r
-Oct-26,Energy,United Kingdom,FY27-Q1,0.00506\r
-Oct-26,Energy,United Kingdom,FY27-Q2,0.0038\r
-Oct-26,Energy,United Kingdom,FY27-Q3,0.00337\r
-Oct-26,Energy,United Kingdom,FY27-Q4,0.00336\r
-Oct-26,Labour,Germany,FY25-Q1,0.00655\r
-Oct-26,Labour,Germany,FY25-Q2,0.00601\r
-Oct-26,Labour,Germany,FY25-Q3,0.00587\r
-Oct-26,Labour,Germany,FY25-Q4,0.00393\r
-Oct-26,Labour,Germany,FY26-Q1,0.00361\r
-Oct-26,Labour,Germany,FY26-Q2,0.00682\r
-Oct-26,Labour,Germany,FY26-Q3,0.006\r
-Oct-26,Labour,Germany,FY26-Q4,0.00585\r
-Oct-26,Labour,Germany,FY27-Q1,0.00677\r
-Oct-26,Labour,Germany,FY27-Q2,0.00458\r
-Oct-26,Labour,Germany,FY27-Q3,0.00569\r
-Oct-26,Labour,Germany,FY27-Q4,0.00487\r
-Oct-26,Labour,Mexico,FY25-Q1,0.0143\r
-Oct-26,Labour,Mexico,FY25-Q2,0.01222\r
-Oct-26,Labour,Mexico,FY25-Q3,0.01312\r
-Oct-26,Labour,Mexico,FY25-Q4,0.01623\r
-Oct-26,Labour,Mexico,FY26-Q1,0.01084\r
-Oct-26,Labour,Mexico,FY26-Q2,0.00941\r
-Oct-26,Labour,Mexico,FY26-Q3,0.01619\r
-Oct-26,Labour,Mexico,FY26-Q4,0.0142\r
-Oct-26,Labour,Mexico,FY27-Q1,0.012\r
-Oct-26,Labour,Mexico,FY27-Q2,0.00924\r
-Oct-26,Labour,Mexico,FY27-Q3,0.01343\r
-Oct-26,Labour,Mexico,FY27-Q4,0.00771\r
-Oct-26,Labour,Netherlands,FY25-Q1,0.00512\r
-Oct-26,Labour,Netherlands,FY25-Q2,0.0035\r
-Oct-26,Labour,Netherlands,FY25-Q3,0.00607\r
-Oct-26,Labour,Netherlands,FY25-Q4,0.00376\r
-Oct-26,Labour,Netherlands,FY26-Q1,0.0046\r
-Oct-26,Labour,Netherlands,FY26-Q2,0.00516\r
-Oct-26,Labour,Netherlands,FY26-Q3,0.0062\r
-Oct-26,Labour,Netherlands,FY26-Q4,0.0061\r
-Oct-26,Labour,Netherlands,FY27-Q1,0.00538\r
-Oct-26,Labour,Netherlands,FY27-Q2,0.00353\r
-Oct-26,Labour,Netherlands,FY27-Q3,0.0057\r
-Oct-26,Labour,Netherlands,FY27-Q4,0.00572\r
-Oct-26,Labour,Poland,FY25-Q1,0.01036\r
-Oct-26,Labour,Poland,FY25-Q2,0.00542\r
-Oct-26,Labour,Poland,FY25-Q3,0.00929\r
-Oct-26,Labour,Poland,FY25-Q4,0.00692\r
-Oct-26,Labour,Poland,FY26-Q1,0.00563\r
-Oct-26,Labour,Poland,FY26-Q2,0.01259\r
-Oct-26,Labour,Poland,FY26-Q3,0.01183\r
-Oct-26,Labour,Poland,FY26-Q4,0.00828\r
-Oct-26,Labour,Poland,FY27-Q1,0.01238\r
-Oct-26,Labour,Poland,FY27-Q2,0.00964\r
-Oct-26,Labour,Poland,FY27-Q3,0.00572\r
-Oct-26,Labour,Poland,FY27-Q4,0.01239\r
-Oct-26,Labour,Türkiye,FY25-Q1,0.07076\r
-Oct-26,Labour,Türkiye,FY25-Q2,0.08032\r
-Oct-26,Labour,Türkiye,FY25-Q3,0.03618\r
-Oct-26,Labour,Türkiye,FY25-Q4,0.05041\r
-Oct-26,Labour,Türkiye,FY26-Q1,0.04359\r
-Oct-26,Labour,Türkiye,FY26-Q2,0.05802\r
-Oct-26,Labour,Türkiye,FY26-Q3,0.06847\r
-Oct-26,Labour,Türkiye,FY26-Q4,0.04462\r
-Oct-26,Labour,Türkiye,FY27-Q1,0.04965\r
-Oct-26,Labour,Türkiye,FY27-Q2,0.04212\r
-Oct-26,Labour,Türkiye,FY27-Q3,0.07902\r
-Oct-26,Labour,Türkiye,FY27-Q4,0.06891\r
-Oct-26,Labour,United Kingdom,FY25-Q1,0.00383\r
-Oct-26,Labour,United Kingdom,FY25-Q2,0.00564\r
-Oct-26,Labour,United Kingdom,FY25-Q3,0.00401\r
-Oct-26,Labour,United Kingdom,FY25-Q4,0.00379\r
-Oct-26,Labour,United Kingdom,FY26-Q1,0.00388\r
-Oct-26,Labour,United Kingdom,FY26-Q2,0.00646\r
-Oct-26,Labour,United Kingdom,FY26-Q3,0.00594\r
-Oct-26,Labour,United Kingdom,FY26-Q4,0.00674\r
-Oct-26,Labour,United Kingdom,FY27-Q1,0.00408\r
-Oct-26,Labour,United Kingdom,FY27-Q2,0.00356\r
-Oct-26,Labour,United Kingdom,FY27-Q3,0.00519\r
-Oct-26,Labour,United Kingdom,FY27-Q4,0.00632\r
-`,b=`cycle,key,quarter,cpe_price_oc\r
+`,h=`cycle,key,quarter,index,feedstock,conversion,forex\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,0.031292,0.031555,0.000678,-0.000941\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,0.023373,0.012449,0.00064,0.010284\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q3,0.004222,-0.007062,0.000679,0.010604\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q4,0.029788,0.028141,0.000735,0.000912\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY27-Q1,0.023677,0.01582,0.00054,0.007317\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY27-Q2,0.002655,0.013376,0.000605,-0.011326\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY27-Q3,0.003461,0.001839,0.000448,0.001174\r
+Nov-25,PKG-1001-GB03-TH-N90-GBP,FY27-Q4,0.019357,0.017053,0.000572,0.001733\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017703,0.000823,0.000669,-0.019195\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.035144,-0.026213,0.000446,-0.009376\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.01166,0.013706,0.000451,-0.002497\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,0.031883,0.029221,0.000429,0.002233\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,0.01066,0.010141,0.000649,-0.00013\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q3,0.00336,-0.01045,0.000441,0.013368\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q4,0.02139,0.026225,0.000716,-0.005551\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q1,0.016679,0.015825,0.000733,0.000121\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q2,0.004524,0.006514,0.000611,-0.002601\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q3,0.013717,0.004684,0.000498,0.008535\r
+Feb-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q4,0.013079,0.009212,0.000663,0.003203\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017749,0.000823,0.000623,-0.019195\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.034929,-0.026213,0.000661,-0.009376\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.011819,0.013706,0.000611,-0.002497\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,0.031066,0.029221,0.000675,0.00117\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,0.010834,0.009406,0.000425,0.001003\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q3,-0.002699,-0.011559,0.000578,0.008283\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q4,0.030234,0.022345,0.000679,0.00721\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q1,0.015511,0.014916,0.000668,-7.3e-05\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q2,0.007482,0.007404,0.000675,-0.000597\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q3,-0.000284,-0.002817,0.000695,0.001839\r
+Aug-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q4,0.011286,0.006575,0.00047,0.00424\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017703,0.000823,0.000669,-0.019195\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.035149,-0.026213,0.000441,-0.009376\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.01188,0.013706,0.000672,-0.002497\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,0.030912,0.029221,0.00052,0.00117\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,0.011272,0.009406,0.000863,0.001003\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q3,-0.00106,-0.011559,0.000843,0.009656\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY26-Q4,0.029856,0.023615,0.000863,0.005377\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q1,0.004521,0.008663,0.000609,-0.00475\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q2,0.00789,0.002234,0.000482,0.005175\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q3,-0.002603,-0.004216,0.000529,0.001083\r
+Oct-26,PKG-1001-GB03-TH-N90-GBP,FY27-Q4,-0.003506,0.00085,0.000585,-0.004941\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY25-Q2,0.073219,0.000823,0.00984,0.062555\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY25-Q3,0.011207,-0.026213,0.008552,0.028868\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY25-Q4,0.047288,0.013706,0.008443,0.02514\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY26-Q1,0.061044,0.031555,0.006686,0.022802\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY26-Q2,0.043503,0.012449,0.009497,0.021557\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY26-Q3,0.032397,-0.007062,0.009739,0.029719\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY26-Q4,0.066038,0.028141,0.006085,0.031812\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY27-Q1,0.039973,0.01582,0.008751,0.015402\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY27-Q2,0.050037,0.013376,0.009484,0.027176\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY27-Q3,0.020928,0.001839,0.007239,0.011849\r
+Nov-25,PKG-1001-TR05-TH-N60-TRY,FY27-Q4,0.048735,0.017053,0.007644,0.024038\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q2,0.071293,0.000823,0.007915,0.062555\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q3,0.011405,-0.026213,0.00875,0.028868\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q4,0.049889,0.013706,0.007748,0.028436\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q1,0.046135,0.029221,0.005891,0.011022\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q2,0.042794,0.010141,0.008653,0.024\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q3,0.023989,-0.01045,0.00956,0.024878\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q4,0.06532,0.026225,0.007048,0.032047\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q1,0.045051,0.015825,0.006896,0.02233\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q2,0.027479,0.006514,0.007345,0.01362\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q3,0.042771,0.004684,0.008564,0.029524\r
+Feb-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q4,0.043179,0.009212,0.009816,0.024151\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q2,0.071676,0.000823,0.008298,0.062555\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q3,0.013072,-0.026213,0.010418,0.028868\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q4,0.048935,0.013706,0.006793,0.028436\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q1,0.051078,0.029221,0.005935,0.015922\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q2,0.045986,0.009406,0.009011,0.027568\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q3,0.016232,-0.011559,0.008932,0.01886\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q4,0.063994,0.022345,0.007134,0.034515\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q1,0.053082,0.014916,0.009165,0.029001\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q2,0.042105,0.007404,0.008918,0.025782\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q3,0.018157,-0.002817,0.007931,0.013043\r
+Aug-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q4,0.033576,0.006575,0.007307,0.019693\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q2,0.072548,0.000823,0.00917,0.062555\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q3,0.009221,-0.026213,0.006567,0.028868\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY25-Q4,0.049396,0.013706,0.007255,0.028436\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q1,0.050276,0.029221,0.005133,0.015922\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q2,0.046577,0.009406,0.009603,0.027568\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q3,0.018192,-0.011559,0.006365,0.023387\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY26-Q4,0.054981,0.023615,0.005804,0.025562\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q1,0.047296,0.008663,0.006354,0.032279\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q2,0.026243,0.002234,0.00692,0.017089\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q3,0.035432,-0.004216,0.010137,0.029511\r
+Oct-26,PKG-1001-TR05-TH-N60-TRY,FY27-Q4,0.014706,0.00085,0.00675,0.007106\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY25-Q2,-0.022326,0.000823,0.000507,-0.023656\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY25-Q3,-0.043906,-0.026213,0.000847,-0.018539\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY25-Q4,0.018689,0.013706,0.000694,0.004289\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY26-Q1,0.021934,0.031555,0.00084,-0.010462\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY26-Q2,0.020106,0.012449,0.000646,0.007011\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY26-Q3,-0.004995,-0.007062,0.000688,0.001379\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY26-Q4,0.034958,0.028141,0.000598,0.006219\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,0.019043,0.01582,0.000578,0.002645\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY27-Q2,0.013697,0.013376,0.00068,-0.00036\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY27-Q3,-0.000337,0.001839,0.000562,-0.002738\r
+Nov-25,PKG-1002-DE01-TH-N30-EUR,FY27-Q4,0.016486,0.017053,0.00064,-0.001207\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q2,-0.022032,0.000823,0.000801,-0.023656\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q3,-0.044219,-0.026213,0.000534,-0.018539\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q4,0.01562,0.013706,0.000635,0.001279\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q1,0.025076,0.029221,0.000575,-0.004721\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q2,0.006581,0.010141,0.000422,-0.003982\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q3,-0.002667,-0.01045,0.000772,0.007011\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q4,0.03101,0.026225,0.000631,0.004154\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,0.012955,0.015825,0.000752,-0.003621\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q2,0.008272,0.006514,0.000669,0.001088\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q3,0.010555,0.004684,0.000764,0.005107\r
+Feb-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q4,0.01065,0.009212,0.00067,0.000768\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q2,-0.022266,0.000823,0.000567,-0.023656\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q3,-0.044002,-0.026213,0.00075,-0.018539\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q4,0.015601,0.013706,0.000616,0.001279\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q1,0.0235,0.029221,0.000659,-0.00638\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q2,0.014024,0.009406,0.000745,0.003873\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q3,-0.011296,-0.011559,0.000721,-0.000457\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q4,0.032915,0.022345,0.000604,0.009966\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,0.015388,0.014916,0.000584,-0.000112\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q2,0.014124,0.007404,0.000558,0.006163\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q3,-0.002936,-0.002817,0.000715,-0.000834\r
+Aug-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q4,0.008002,0.006575,0.000552,0.000875\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q2,-0.022247,0.000823,0.000586,-0.023656\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q3,-0.044016,-0.026213,0.000737,-0.018539\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY25-Q4,0.01553,0.013706,0.000545,0.001279\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q1,0.023471,0.029221,0.00063,-0.00638\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q2,0.014009,0.009406,0.00073,0.003873\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q3,-0.008949,-0.011559,0.000687,0.001923\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY26-Q4,0.028368,0.023615,0.00068,0.004073\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q1,0.011146,0.008663,0.000688,0.001795\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q2,0.001019,0.002234,0.000584,-0.001799\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q3,0.005613,-0.004216,0.000571,0.009258\r
+Oct-26,PKG-1002-DE01-TH-N30-EUR,FY27-Q4,-0.004493,0.00085,0.000577,-0.00592\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY25-Q2,-0.02821,0.000823,0.001342,-0.030375\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY25-Q3,-0.041369,-0.026213,0.001112,-0.016268\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY25-Q4,0.018196,0.013706,0.001142,0.003348\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY26-Q1,0.016952,0.031555,0.001375,-0.015979\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY26-Q2,0.02949,0.012449,0.001064,0.015977\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY26-Q3,-0.005006,-0.007062,0.001251,0.000804\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY26-Q4,0.023098,0.028141,0.001256,-0.006299\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY27-Q1,0.02354,0.01582,0.00135,0.00637\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY27-Q2,0.011597,0.013376,0.000839,-0.002618\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY27-Q3,-0.002351,0.001839,0.001399,-0.005589\r
+Nov-25,PKG-1002-PL04-TH-N90-USD,FY27-Q4,0.011316,0.017053,0.001268,-0.007004\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY25-Q2,-0.028349,0.000823,0.001204,-0.030375\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY25-Q3,-0.041595,-0.026213,0.000887,-0.016268\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY25-Q4,0.013617,0.013706,0.000978,-0.001067\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY26-Q1,0.01841,0.029221,0.001124,-0.011936\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY26-Q2,0.012582,0.010141,0.000844,0.001597\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY26-Q3,-0.002926,-0.01045,0.001204,0.00632\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY26-Q4,0.02949,0.026225,0.001024,0.002241\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY27-Q1,0.010266,0.015825,0.001596,-0.007154\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY27-Q2,0.00596,0.006514,0.000986,-0.001541\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY27-Q3,0.01794,0.004684,0.000918,0.012338\r
+Feb-26,PKG-1002-PL04-TH-N90-USD,FY27-Q4,0.007779,0.009212,0.001083,-0.002516\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY25-Q2,-0.028293,0.000823,0.001259,-0.030375\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY25-Q3,-0.041358,-0.026213,0.001124,-0.016268\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY25-Q4,0.013917,0.013706,0.001278,-0.001067\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY26-Q1,0.021978,0.029221,0.00144,-0.008684\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY26-Q2,0.016889,0.009406,0.001253,0.00623\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY26-Q3,-0.011681,-0.011559,0.000983,-0.001104\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY26-Q4,0.025985,0.022345,0.001323,0.002317\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY27-Q1,0.018082,0.014916,0.001301,0.001865\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY27-Q2,0.018319,0.007404,0.000982,0.009932\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY27-Q3,-0.013259,-0.002817,0.001116,-0.011557\r
+Aug-26,PKG-1002-PL04-TH-N90-USD,FY27-Q4,0.01579,0.006575,0.0014,0.007814\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY25-Q2,-0.02848,0.000823,0.001073,-0.030375\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY25-Q3,-0.041155,-0.026213,0.001326,-0.016268\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY25-Q4,0.013922,0.013706,0.001284,-0.001067\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY26-Q1,0.021436,0.029221,0.000899,-0.008684\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY26-Q2,0.016816,0.009406,0.00118,0.00623\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY26-Q3,-0.010806,-0.011559,0.001169,-0.000416\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY26-Q4,0.03114,0.023615,0.001224,0.006301\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY27-Q1,0.011797,0.008663,0.001249,0.001885\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY27-Q2,-0.001883,0.002234,0.001068,-0.005185\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY27-Q3,-0.001436,-0.004216,0.00077,0.00201\r
+Oct-26,PKG-1002-PL04-TH-N90-USD,FY27-Q4,-0.003107,0.00085,0.00114,-0.005098\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,0.031292,0.031555,0.000678,-0.000941\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q2,0.023373,0.012449,0.00064,0.010284\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q3,0.004222,-0.007062,0.000679,0.010604\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q4,0.029788,0.028141,0.000735,0.000912\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY27-Q1,0.023677,0.01582,0.00054,0.007317\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY27-Q2,0.002655,0.013376,0.000605,-0.011326\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY27-Q3,0.003461,0.001839,0.000448,0.001174\r
+Nov-25,PKG-1002-GB03-TH-N90-USD,FY27-Q4,0.019357,0.017053,0.000572,0.001733\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY25-Q2,-0.017703,0.000823,0.000669,-0.019195\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY25-Q3,-0.035144,-0.026213,0.000446,-0.009376\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY25-Q4,0.01166,0.013706,0.000451,-0.002497\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY26-Q1,0.031883,0.029221,0.000429,0.002233\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY26-Q2,0.01066,0.010141,0.000649,-0.00013\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY26-Q3,0.00336,-0.01045,0.000441,0.013368\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY26-Q4,0.02139,0.026225,0.000716,-0.005551\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY27-Q1,0.016679,0.015825,0.000733,0.000121\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY27-Q2,0.004524,0.006514,0.000611,-0.002601\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY27-Q3,0.013717,0.004684,0.000498,0.008535\r
+Feb-26,PKG-1002-GB03-TH-N90-USD,FY27-Q4,0.013079,0.009212,0.000663,0.003203\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY25-Q2,-0.017749,0.000823,0.000623,-0.019195\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY25-Q3,-0.034929,-0.026213,0.000661,-0.009376\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY25-Q4,0.011819,0.013706,0.000611,-0.002497\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY26-Q1,0.031066,0.029221,0.000675,0.00117\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY26-Q2,0.010834,0.009406,0.000425,0.001003\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY26-Q3,-0.002699,-0.011559,0.000578,0.008283\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY26-Q4,0.030234,0.022345,0.000679,0.00721\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY27-Q1,0.015511,0.014916,0.000668,-7.3e-05\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY27-Q2,0.007482,0.007404,0.000675,-0.000597\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY27-Q3,-0.000284,-0.002817,0.000695,0.001839\r
+Aug-26,PKG-1002-GB03-TH-N90-USD,FY27-Q4,0.011286,0.006575,0.00047,0.00424\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY25-Q2,-0.017703,0.000823,0.000669,-0.019195\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY25-Q3,-0.035149,-0.026213,0.000441,-0.009376\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY25-Q4,0.01188,0.013706,0.000672,-0.002497\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY26-Q1,0.030912,0.029221,0.00052,0.00117\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY26-Q2,0.011272,0.009406,0.000863,0.001003\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY26-Q3,-0.00106,-0.011559,0.000843,0.009656\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY26-Q4,0.029856,0.023615,0.000863,0.005377\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY27-Q1,0.004521,0.008663,0.000609,-0.00475\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY27-Q2,0.00789,0.002234,0.000482,0.005175\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY27-Q3,-0.002603,-0.004216,0.000529,0.001083\r
+Oct-26,PKG-1002-GB03-TH-N90-USD,FY27-Q4,-0.003506,0.00085,0.000585,-0.004941\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY25-Q2,-0.025714,0.006081,0.001342,-0.033137\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY25-Q3,-0.028588,-0.011953,0.001112,-0.017747\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY25-Q4,-0.020131,-0.024926,0.001142,0.003653\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY26-Q1,-0.038347,-0.022291,0.001375,-0.017432\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY26-Q2,0.011248,-0.007246,0.001064,0.01743\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY26-Q3,0.009595,0.007467,0.001251,0.000877\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY26-Q4,-0.001354,0.004262,0.001256,-0.006871\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY27-Q1,0.007556,-0.000743,0.00135,0.006949\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY27-Q2,-3e-05,0.001987,0.000839,-0.002856\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY27-Q3,-0.009319,-0.004621,0.001399,-0.006097\r
+Nov-25,PKG-1003-PL04-TH-N90-PLN,FY27-Q4,-0.009522,-0.003149,0.001268,-0.007641\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q2,-0.025852,0.006081,0.001204,-0.033137\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q3,-0.028813,-0.011953,0.000887,-0.017747\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q4,-0.025111,-0.024926,0.000978,-0.001164\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q1,-0.034188,-0.022291,0.001124,-0.013021\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q2,-0.000307,-0.002894,0.000844,0.001742\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q3,0.017613,0.009515,0.001204,0.006894\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q4,0.022518,0.019049,0.001024,0.002445\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q1,0.008314,0.014523,0.001596,-0.007804\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q2,0.005372,0.006066,0.000986,-0.001681\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q3,0.023978,0.0096,0.000918,0.01346\r
+Feb-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q4,0.002285,0.003947,0.001083,-0.002745\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q2,-0.025797,0.006081,0.001259,-0.033137\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q3,-0.028576,-0.011953,0.001124,-0.017747\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q4,-0.024811,-0.024926,0.001278,-0.001164\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q1,-0.030324,-0.022291,0.00144,-0.009473\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q2,0.005156,-0.002894,0.001253,0.006797\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q3,0.01141,0.011632,0.000983,-0.001204\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q4,0.018114,0.014263,0.001323,0.002528\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q1,0.012647,0.009311,0.001301,0.002035\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q2,0.007874,-0.003943,0.000982,0.010835\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q3,-0.007398,0.004094,0.001116,-0.012608\r
+Aug-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q4,0.00846,-0.001465,0.0014,0.008525\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q2,-0.025983,0.006081,0.001073,-0.033137\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q3,-0.028374,-0.011953,0.001326,-0.017747\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY25-Q4,-0.024806,-0.024926,0.001284,-0.001164\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q1,-0.030865,-0.022291,0.000899,-0.009473\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q2,0.005083,-0.002894,0.00118,0.006797\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q3,0.012347,0.011632,0.001169,-0.000453\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY26-Q4,0.02236,0.014263,0.001224,0.006874\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q1,0.015107,0.011801,0.001249,0.002057\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q2,0.01003,0.014618,0.001068,-0.005657\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q3,0.017163,0.014199,0.00077,0.002193\r
+Oct-26,PKG-1003-PL04-TH-N90-PLN,FY27-Q4,0.01156,0.015981,0.00114,-0.005561\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q2,0.084163,0.006081,0.00984,0.068242\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q3,0.028092,-0.011953,0.008552,0.031492\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,0.010943,-0.024926,0.008443,0.027425\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY26-Q1,0.00927,-0.022291,0.006686,0.024875\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY26-Q2,0.025768,-0.007246,0.009497,0.023516\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY26-Q3,0.049627,0.007467,0.009739,0.032421\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY26-Q4,0.045051,0.004262,0.006085,0.034704\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY27-Q1,0.02481,-0.000743,0.008751,0.016802\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY27-Q2,0.041118,0.001987,0.009484,0.029646\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY27-Q3,0.015544,-0.004621,0.007239,0.012926\r
+Nov-25,PKG-1003-TR05-TH-N30-TRY,FY27-Q4,0.030718,-0.003149,0.007644,0.026224\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q2,0.082238,0.006081,0.007915,0.068242\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q3,0.02829,-0.011953,0.00875,0.031492\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,0.013843,-0.024926,0.007748,0.031021\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q1,-0.004375,-0.022291,0.005891,0.012024\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q2,0.031941,-0.002894,0.008653,0.026182\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q3,0.046215,0.009515,0.00956,0.02714\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q4,0.061057,0.019049,0.007048,0.03496\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q1,0.045779,0.014523,0.006896,0.02436\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q2,0.028269,0.006066,0.007345,0.014858\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q3,0.050372,0.0096,0.008564,0.032208\r
+Feb-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q4,0.040109,0.003947,0.009816,0.026346\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q2,0.082621,0.006081,0.008298,0.068242\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q3,0.029957,-0.011953,0.010418,0.031492\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,0.012888,-0.024926,0.006793,0.031021\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q1,0.001014,-0.022291,0.005935,0.017369\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q2,0.036192,-0.002894,0.009011,0.030075\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q3,0.041138,0.011632,0.008932,0.020575\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q4,0.05905,0.014263,0.007134,0.037652\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q1,0.050113,0.009311,0.009165,0.031638\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q2,0.033101,-0.003943,0.008918,0.028126\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q3,0.026254,0.004094,0.007931,0.014228\r
+Aug-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q4,0.027325,-0.001465,0.007307,0.021483\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q2,0.083493,0.006081,0.00917,0.068242\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q3,0.026106,-0.011953,0.006567,0.031492\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,0.01335,-0.024926,0.007255,0.031021\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q1,0.000211,-0.022291,0.005133,0.017369\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q2,0.036783,-0.002894,0.009603,0.030075\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q3,0.04351,0.011632,0.006365,0.025513\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY26-Q4,0.047953,0.014263,0.005804,0.027886\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q1,0.053369,0.011801,0.006354,0.035214\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q2,0.040181,0.014618,0.00692,0.018643\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q3,0.05653,0.014199,0.010137,0.032194\r
+Oct-26,PKG-1003-TR05-TH-N30-TRY,FY27-Q4,0.030483,0.015981,0.00675,0.007752\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY25-Q2,-0.025714,0.006081,0.001342,-0.033137\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY25-Q3,-0.028588,-0.011953,0.001112,-0.017747\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY25-Q4,-0.020131,-0.024926,0.001142,0.003653\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY26-Q1,-0.038347,-0.022291,0.001375,-0.017432\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY26-Q2,0.011248,-0.007246,0.001064,0.01743\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY26-Q3,0.009595,0.007467,0.001251,0.000877\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY26-Q4,-0.001354,0.004262,0.001256,-0.006871\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY27-Q1,0.007556,-0.000743,0.00135,0.006949\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY27-Q2,-3e-05,0.001987,0.000839,-0.002856\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY27-Q3,-0.009319,-0.004621,0.001399,-0.006097\r
+Nov-25,PKG-1004-PL04-TH-N30-PLN,FY27-Q4,-0.009522,-0.003149,0.001268,-0.007641\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q2,-0.025852,0.006081,0.001204,-0.033137\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q3,-0.028813,-0.011953,0.000887,-0.017747\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q4,-0.025111,-0.024926,0.000978,-0.001164\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q1,-0.034188,-0.022291,0.001124,-0.013021\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q2,-0.000307,-0.002894,0.000844,0.001742\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q3,0.017613,0.009515,0.001204,0.006894\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q4,0.022518,0.019049,0.001024,0.002445\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q1,0.008314,0.014523,0.001596,-0.007804\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q2,0.005372,0.006066,0.000986,-0.001681\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q3,0.023978,0.0096,0.000918,0.01346\r
+Feb-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q4,0.002285,0.003947,0.001083,-0.002745\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q2,-0.025797,0.006081,0.001259,-0.033137\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q3,-0.028576,-0.011953,0.001124,-0.017747\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q4,-0.024811,-0.024926,0.001278,-0.001164\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q1,-0.030324,-0.022291,0.00144,-0.009473\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q2,0.005156,-0.002894,0.001253,0.006797\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q3,0.01141,0.011632,0.000983,-0.001204\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q4,0.018114,0.014263,0.001323,0.002528\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q1,0.012647,0.009311,0.001301,0.002035\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q2,0.007874,-0.003943,0.000982,0.010835\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q3,-0.007398,0.004094,0.001116,-0.012608\r
+Aug-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q4,0.00846,-0.001465,0.0014,0.008525\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q2,-0.025983,0.006081,0.001073,-0.033137\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q3,-0.028374,-0.011953,0.001326,-0.017747\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY25-Q4,-0.024806,-0.024926,0.001284,-0.001164\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q1,-0.030865,-0.022291,0.000899,-0.009473\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q2,0.005083,-0.002894,0.00118,0.006797\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q3,0.012347,0.011632,0.001169,-0.000453\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY26-Q4,0.02236,0.014263,0.001224,0.006874\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q1,0.015107,0.011801,0.001249,0.002057\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q2,0.01003,0.014618,0.001068,-0.005657\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q3,0.017163,0.014199,0.00077,0.002193\r
+Oct-26,PKG-1004-PL04-TH-N30-PLN,FY27-Q4,0.01156,0.015981,0.00114,-0.005561\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY25-Q2,-0.018955,0.006081,0.000771,-0.025807\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY25-Q3,-0.03134,-0.011953,0.000837,-0.020225\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY25-Q4,-0.019554,-0.024926,0.000692,0.004679\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY26-Q1,-0.032885,-0.022291,0.000819,-0.011413\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY26-Q2,0.001007,-0.007246,0.000605,0.007648\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY26-Q3,0.009444,0.007467,0.000473,0.001504\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY26-Q4,0.011684,0.004262,0.000637,0.006785\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY27-Q1,0.002811,-0.000743,0.000669,0.002885\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY27-Q2,0.002187,0.001987,0.000592,-0.000392\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY27-Q3,-0.006777,-0.004621,0.00083,-0.002987\r
+Nov-25,PKG-1004-NL02-TH-N90-EUR,FY27-Q4,-0.003855,-0.003149,0.000611,-0.001316\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q2,-0.018915,0.006081,0.00081,-0.025807\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q3,-0.031669,-0.011953,0.000509,-0.020225\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q4,-0.02296,-0.024926,0.000571,0.001395\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q1,-0.026833,-0.022291,0.000608,-0.00515\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q2,-0.006646,-0.002894,0.000592,-0.004344\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q3,0.01764,0.009515,0.000476,0.007649\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q4,0.024055,0.019049,0.000474,0.004532\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q1,0.011394,0.014523,0.000821,-0.00395\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q2,0.007961,0.006066,0.000707,0.001187\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q3,0.015762,0.0096,0.00059,0.005572\r
+Feb-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q4,0.005414,0.003947,0.000629,0.000838\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q2,-0.019226,0.006081,0.0005,-0.025807\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q3,-0.03147,-0.011953,0.000707,-0.020225\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q4,-0.02287,-0.024926,0.000661,0.001395\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q1,-0.028546,-0.022291,0.000705,-0.00696\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q2,0.001976,-0.002894,0.000644,0.004225\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q3,0.011733,0.011632,0.0006,-0.000499\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q4,0.025953,0.014263,0.000818,0.010872\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q1,0.009854,0.009311,0.000665,-0.000123\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q2,0.003227,-0.003943,0.000448,0.006723\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q3,0.003923,0.004094,0.000739,-0.00091\r
+Aug-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q4,0.000235,-0.001465,0.000747,0.000954\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q2,-0.019028,0.006081,0.000697,-0.025807\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q3,-0.031531,-0.011953,0.000647,-0.020225\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY25-Q4,-0.02279,-0.024926,0.00074,0.001395\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q1,-0.028652,-0.022291,0.0006,-0.00696\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q2,0.002111,-0.002894,0.00078,0.004225\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q3,0.014292,0.011632,0.000562,0.002098\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY26-Q4,0.019423,0.014263,0.000717,0.004443\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q1,0.014387,0.011801,0.000627,0.001958\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q2,0.013235,0.014618,0.000579,-0.001962\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q3,0.025114,0.014199,0.000815,0.010099\r
+Oct-26,PKG-1004-NL02-TH-N90-EUR,FY27-Q4,0.010068,0.015981,0.000545,-0.006458\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY25-Q2,-0.020334,0.006081,0.001877,-0.028292\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY25-Q3,-0.025902,-0.011953,0.001212,-0.015161\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY25-Q4,-0.03091,-0.024926,0.001343,-0.007327\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY26-Q1,-0.027959,-0.022291,0.001483,-0.00715\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY26-Q2,0.025046,-0.007246,0.001109,0.031183\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY26-Q3,0.001213,0.007467,0.001541,-0.007795\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY26-Q4,0.008632,0.004262,0.00202,0.002351\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY27-Q1,-0.000446,-0.000743,0.001438,-0.001141\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY27-Q2,0.004452,0.001987,0.001154,0.001311\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY27-Q3,0.004223,-0.004621,0.001944,0.0069\r
+Nov-25,PKG-1004-MX06-TH-N60-MXN,FY27-Q4,0.004333,-0.003149,0.001659,0.005823\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q2,-0.020604,0.006081,0.001607,-0.028292\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q3,-0.025829,-0.011953,0.001285,-0.015161\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q4,-0.032763,-0.024926,0.001092,-0.008929\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q1,-0.026648,-0.022291,0.001274,-0.005631\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q2,0.008437,-0.002894,0.001634,0.009698\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q3,0.01637,0.009515,0.001102,0.005753\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q4,0.026398,0.019049,0.001418,0.00593\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q1,0.006443,0.014523,0.001301,-0.00938\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q2,0.010625,0.006066,0.00161,0.002949\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q3,0.020295,0.0096,0.001322,0.009373\r
+Feb-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q4,0.015786,0.003947,0.001739,0.0101\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q2,-0.021045,0.006081,0.001166,-0.028292\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q3,-0.025557,-0.011953,0.001557,-0.015161\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q4,-0.03243,-0.024926,0.001425,-0.008929\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q1,-0.021137,-0.022291,0.001683,-0.000528\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q2,0.014886,-0.002894,0.001523,0.016257\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q3,0.008178,0.011632,0.002137,-0.005591\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q4,0.024017,0.014263,0.00182,0.007934\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q1,0.018163,0.009311,0.001439,0.007413\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q2,0.000903,-0.003943,0.001224,0.003622\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q3,0.005923,0.004094,0.001916,-8.6e-05\r
+Aug-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q4,-0.000341,-0.001465,0.001518,-0.000393\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q2,-0.020887,0.006081,0.001325,-0.028292\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q3,-0.02573,-0.011953,0.001384,-0.015161\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY25-Q4,-0.031975,-0.024926,0.00188,-0.008929\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q1,-0.021165,-0.022291,0.001654,-0.000528\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q2,0.014464,-0.002894,0.001102,0.016257\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q3,0.009074,0.011632,0.001932,-0.00449\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY26-Q4,0.020883,0.014263,0.001688,0.004933\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q1,0.012113,0.011801,0.001894,-0.001583\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q2,0.019741,0.014618,0.00105,0.004072\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q3,0.026601,0.014199,0.001402,0.011\r
+Oct-26,PKG-1004-MX06-TH-N60-MXN,FY27-Q4,0.012443,0.015981,0.001602,-0.005139\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY25-Q2,0.070076,0.003367,0.00984,0.056869\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY25-Q3,0.026435,-0.008361,0.008552,0.026244\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY25-Q4,0.021547,-0.009751,0.008443,0.022854\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY26-Q1,0.019938,-0.007478,0.006686,0.020729\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY26-Q2,0.031538,0.002444,0.009497,0.019597\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY26-Q3,0.03907,0.002313,0.009739,0.027018\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY26-Q4,0.03741,0.002405,0.006085,0.02892\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY27-Q1,0.022267,-0.000485,0.008751,0.014002\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY27-Q2,0.034868,0.000678,0.009484,0.024705\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY27-Q3,0.01894,0.000929,0.007239,0.010772\r
+Nov-25,PKG-1005-TR05-TH-N30-TRY,FY27-Q4,0.03161,0.002112,0.007644,0.021853\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q2,0.068151,0.003367,0.007915,0.056869\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q3,0.026633,-0.008361,0.00875,0.026244\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q4,0.023848,-0.009751,0.007748,0.025851\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q1,0.01013,-0.005782,0.005891,0.01002\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q2,0.032631,0.00216,0.008653,0.021818\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q3,0.035539,0.003362,0.00956,0.022617\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q4,0.041376,0.005195,0.007048,0.029134\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q1,0.026103,-0.001093,0.006896,0.0203\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q2,0.020419,0.000692,0.007345,0.012382\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q3,0.040595,0.005192,0.008564,0.02684\r
+Feb-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q4,0.030737,-0.001034,0.009816,0.021955\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q2,0.068533,0.003367,0.008298,0.056869\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q3,0.0283,-0.008361,0.010418,0.026244\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q4,0.022893,-0.009751,0.006793,0.025851\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q1,0.014628,-0.005782,0.005935,0.014474\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q2,0.035711,0.001638,0.009011,0.025062\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q3,0.031674,0.005597,0.008932,0.017146\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q4,0.040812,0.002301,0.007134,0.031377\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q1,0.039983,0.004454,0.009165,0.026365\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q2,0.028629,-0.003728,0.008918,0.023439\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q3,0.016597,-0.003191,0.007931,0.011857\r
+Aug-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q4,0.02375,-0.00146,0.007307,0.017903\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q2,0.069405,0.003367,0.00917,0.056869\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q3,0.024449,-0.008361,0.006567,0.026244\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY25-Q4,0.023355,-0.009751,0.007255,0.025851\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q1,0.013826,-0.005782,0.005133,0.014474\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q2,0.036303,0.001638,0.009603,0.025062\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q3,0.033223,0.005597,0.006365,0.021261\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY26-Q4,0.033424,0.004382,0.005804,0.023239\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q1,0.038266,0.002567,0.006354,0.029345\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q2,0.020441,-0.002015,0.00692,0.015536\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q3,0.038759,0.001794,0.010137,0.026829\r
+Oct-26,PKG-1005-TR05-TH-N30-TRY,FY27-Q4,0.01172,-0.001489,0.00675,0.00646\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY25-Q2,-0.022905,0.003367,0.001342,-0.027614\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY25-Q3,-0.022038,-0.008361,0.001112,-0.014789\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY25-Q4,-0.005564,-0.009751,0.001142,0.003044\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY26-Q1,-0.020629,-0.007478,0.001375,-0.014526\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY26-Q2,0.018033,0.002444,0.001064,0.014525\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY26-Q3,0.004295,0.002313,0.001251,0.000731\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY26-Q4,-0.002066,0.002405,0.001256,-0.005726\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY27-Q1,0.006655,-0.000485,0.00135,0.005791\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY27-Q2,-0.000863,0.000678,0.000839,-0.00238\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY27-Q3,-0.002753,0.000929,0.001399,-0.00508\r
+Nov-25,PKG-1005-PL04-TH-N90-PLN,FY27-Q4,-0.002987,0.002112,0.001268,-0.006367\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q2,-0.023043,0.003367,0.001204,-0.027614\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q3,-0.022264,-0.008361,0.000887,-0.014789\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q4,-0.009742,-0.009751,0.000978,-0.00097\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q1,-0.015508,-0.005782,0.001124,-0.010851\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q2,0.004456,0.00216,0.000844,0.001452\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q3,0.010312,0.003362,0.001204,0.005745\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q4,0.008256,0.005195,0.001024,0.002037\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q1,-0.006001,-0.001093,0.001596,-0.006503\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q2,0.000278,0.000692,0.000986,-0.0014\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q3,0.017326,0.005192,0.000918,0.011217\r
+Feb-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q4,-0.002238,-0.001034,0.001083,-0.002288\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q2,-0.022988,0.003367,0.001259,-0.027614\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q3,-0.022026,-0.008361,0.001124,-0.014789\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q4,-0.009442,-0.009751,0.001278,-0.00097\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q1,-0.012236,-0.005782,0.00144,-0.007894\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q2,0.008555,0.001638,0.001253,0.005664\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q3,0.005576,0.005597,0.000983,-0.001003\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q4,0.00573,0.002301,0.001323,0.002106\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q1,0.007451,0.004454,0.001301,0.001696\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q2,0.006283,-0.003728,0.000982,0.009029\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q3,-0.012582,-0.003191,0.001116,-0.010506\r
+Aug-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q4,0.007044,-0.00146,0.0014,0.007104\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q2,-0.023174,0.003367,0.001073,-0.027614\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q3,-0.021824,-0.008361,0.001326,-0.014789\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY25-Q4,-0.009437,-0.009751,0.001284,-0.00097\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q1,-0.012777,-0.005782,0.000899,-0.007894\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q2,0.008482,0.001638,0.00118,0.005664\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q3,0.006388,0.005597,0.001169,-0.000378\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY26-Q4,0.011333,0.004382,0.001224,0.005728\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q1,0.00553,0.002567,0.001249,0.001714\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q2,-0.00566,-0.002015,0.001068,-0.004714\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q3,0.004391,0.001794,0.00077,0.001828\r
+Oct-26,PKG-1005-PL04-TH-N90-PLN,FY27-Q4,-0.004983,-0.001489,0.00114,-0.004634\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY25-Q2,-0.0136,0.003367,0.000483,-0.01745\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY25-Q3,-0.016386,-0.008361,0.0005,-0.008524\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY25-Q4,-0.01347,-0.009751,0.00084,-0.004559\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY26-Q1,-0.007656,-0.007478,0.000678,-0.000856\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY26-Q2,0.012433,0.002444,0.00064,0.009349\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY26-Q3,0.012632,0.002313,0.000679,0.00964\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY26-Q4,0.003969,0.002405,0.000735,0.000829\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY27-Q1,0.006706,-0.000485,0.00054,0.006652\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY27-Q2,-0.009014,0.000678,0.000605,-0.010297\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY27-Q3,0.002444,0.000929,0.000448,0.001067\r
+Nov-25,PKG-1005-GB03-TH-N90-GBP,FY27-Q4,0.00426,0.002112,0.000572,0.001575\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q2,-0.013414,0.003367,0.000669,-0.01745\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q3,-0.016439,-0.008361,0.000446,-0.008524\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q4,-0.011569,-0.009751,0.000451,-0.00227\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q1,-0.003323,-0.005782,0.000429,0.00203\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q2,0.00269,0.00216,0.000649,-0.000119\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q3,0.015957,0.003362,0.000441,0.012153\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q4,0.000865,0.005195,0.000716,-0.005047\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q1,-0.00025,-0.001093,0.000733,0.00011\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q2,-0.001062,0.000692,0.000611,-0.002365\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q3,0.013449,0.005192,0.000498,0.007759\r
+Feb-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q4,0.002542,-0.001034,0.000663,0.002912\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q2,-0.01346,0.003367,0.000623,-0.01745\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q3,-0.016224,-0.008361,0.000661,-0.008524\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q4,-0.01141,-0.009751,0.000611,-0.00227\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q1,-0.004043,-0.005782,0.000675,0.001064\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q2,0.002975,0.001638,0.000425,0.000912\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q3,0.013705,0.005597,0.000578,0.00753\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q4,0.009534,0.002301,0.000679,0.006554\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q1,0.005056,0.004454,0.000668,-6.6e-05\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q2,-0.003596,-0.003728,0.000675,-0.000543\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q3,-0.000825,-0.003191,0.000695,0.001671\r
+Aug-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q4,0.002864,-0.00146,0.00047,0.003854\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q2,-0.013414,0.003367,0.000669,-0.01745\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q3,-0.016445,-0.008361,0.000441,-0.008524\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY25-Q4,-0.011349,-0.009751,0.000672,-0.00227\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q1,-0.004197,-0.005782,0.00052,0.001064\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q2,0.003413,0.001638,0.000863,0.000912\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q3,0.015218,0.005597,0.000843,0.008778\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY26-Q4,0.010134,0.004382,0.000863,0.004888\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q1,-0.001142,0.002567,0.000609,-0.004319\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q2,0.003171,-0.002015,0.000482,0.004704\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q3,0.003308,0.001794,0.000529,0.000985\r
+Oct-26,PKG-1005-GB03-TH-N90-GBP,FY27-Q4,-0.005396,-0.001489,0.000585,-0.004492\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY25-Q2,0.012,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY25-Q4,-0.002963,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY26-Q1,0.005984,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY26-Q2,0.008802,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY26-Q3,0.005702,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY26-Q4,-0.002798,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY27-Q1,-0.002824,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY27-Q2,-0.002851,0.0,0.0,0.0\r
+Nov-25,PKG-1006-GB03-TH-N90-GBP,FY27-Q4,0.002878,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q2,0.012,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q1,0.006046,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q2,0.008893,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q3,0.005761,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q4,-0.002827,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q1,-0.002854,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q2,-0.002881,0.0,0.0,0.0\r
+Feb-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q4,0.002908,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q2,0.012,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q3,0.005599,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q4,-0.002748,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q1,-0.002773,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q2,-0.002799,0.0,0.0,0.0\r
+Aug-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q4,0.002826,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q2,0.012,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q3,0.00566,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY26-Q4,-0.002731,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q1,-0.002756,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q2,-0.002782,0.0,0.0,0.0\r
+Oct-26,PKG-1006-GB03-TH-N90-GBP,FY27-Q4,0.002809,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY25-Q4,-0.002963,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY26-Q1,0.005984,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY26-Q2,0.008802,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY26-Q3,0.005702,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY26-Q4,-0.002798,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY27-Q1,-0.002824,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY27-Q2,-0.002851,0.0,0.0,0.0\r
+Nov-25,PKG-1006-DE01-TH-N90-EUR,FY27-Q4,0.002878,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q1,0.006046,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q2,0.008893,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q3,0.005761,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q4,-0.002827,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q1,-0.002854,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q2,-0.002881,0.0,0.0,0.0\r
+Feb-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q4,0.002908,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q3,0.005599,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q4,-0.002748,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q1,-0.002773,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q2,-0.002799,0.0,0.0,0.0\r
+Aug-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q4,0.002826,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q3,0.00566,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY26-Q4,-0.002731,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q1,-0.002756,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q2,-0.002782,0.0,0.0,0.0\r
+Oct-26,PKG-1006-DE01-TH-N90-EUR,FY27-Q4,0.002809,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY25-Q4,-0.002963,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY26-Q1,0.005984,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY26-Q2,0.008802,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY26-Q3,0.005702,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY26-Q4,-0.002798,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY27-Q1,-0.002824,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY27-Q2,-0.002851,0.0,0.0,0.0\r
+Nov-25,PKG-1006-NL02-TH-N60-EUR,FY27-Q4,0.002878,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q1,0.006046,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q2,0.008893,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q3,0.005761,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q4,-0.002827,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q1,-0.002854,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q2,-0.002881,0.0,0.0,0.0\r
+Feb-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q4,0.002908,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q3,0.005599,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q4,-0.002748,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q1,-0.002773,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q2,-0.002799,0.0,0.0,0.0\r
+Aug-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q4,0.002826,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q2,0.012,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q3,-0.005769,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY25-Q4,-0.002941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q1,0.005941,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q2,0.008738,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q3,0.00566,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY26-Q4,-0.002731,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q1,-0.002756,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q2,-0.002782,0.0,0.0,0.0\r
+Oct-26,PKG-1006-NL02-TH-N60-EUR,FY27-Q4,0.002809,0.0,0.0,0.0\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY25-Q2,-0.018332,0.003367,0.001877,-0.023577\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY25-Q3,-0.019784,-0.008361,0.001212,-0.012634\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY25-Q4,-0.014514,-0.009751,0.001343,-0.006106\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY26-Q1,-0.011954,-0.007478,0.001483,-0.005959\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY26-Q2,0.029539,0.002444,0.001109,0.025986\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY26-Q3,-0.002642,0.002313,0.001541,-0.006496\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY26-Q4,0.006384,0.002405,0.00202,0.001959\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY27-Q1,1e-06,-0.000485,0.001438,-0.000951\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY27-Q2,0.002924,0.000678,0.001154,0.001092\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY27-Q3,0.008623,0.000929,0.001944,0.00575\r
+Nov-25,PKG-1007-MX06-KG-N60-MXN,FY27-Q4,0.008624,0.002112,0.001659,0.004852\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q2,-0.018602,0.003367,0.001607,-0.023577\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q3,-0.01971,-0.008361,0.001285,-0.012634\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q4,-0.016099,-0.009751,0.001092,-0.007441\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q1,-0.0092,-0.005782,0.001274,-0.004692\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q2,0.011875,0.00216,0.001634,0.008081\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q3,0.009259,0.003362,0.001102,0.004794\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q4,0.011555,0.005195,0.001418,0.004942\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q1,-0.007609,-0.001093,0.001301,-0.007817\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q2,0.00476,0.000692,0.00161,0.002457\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q3,0.014324,0.005192,0.001322,0.00781\r
+Feb-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q4,0.009122,-0.001034,0.001739,0.008417\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q2,-0.019044,0.003367,0.001166,-0.023577\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q3,-0.019438,-0.008361,0.001557,-0.012634\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q4,-0.015767,-0.009751,0.001425,-0.007441\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q1,-0.004539,-0.005782,0.001683,-0.00044\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q2,0.016708,0.001638,0.001523,0.013547\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q3,0.003075,0.005597,0.002137,-0.004659\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q4,0.010732,0.002301,0.00182,0.006611\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q1,0.012071,0.004454,0.001439,0.006177\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q2,0.000514,-0.003728,0.001224,0.003019\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q3,-0.001348,-0.003191,0.001916,-7.2e-05\r
+Aug-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q4,-0.00027,-0.00146,0.001518,-0.000328\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q2,-0.018885,0.003367,0.001325,-0.023577\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q3,-0.019611,-0.008361,0.001384,-0.012634\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY25-Q4,-0.015311,-0.009751,0.00188,-0.007441\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q1,-0.004568,-0.005782,0.001654,-0.00044\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q2,0.016287,0.001638,0.001102,0.013547\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q3,0.003788,0.005597,0.001932,-0.003741\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY26-Q4,0.01018,0.004382,0.001688,0.004111\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q1,0.003143,0.002567,0.001894,-0.001319\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q2,0.002429,-0.002015,0.00105,0.003394\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q3,0.012362,0.001794,0.001402,0.009166\r
+Oct-26,PKG-1007-MX06-KG-N60-MXN,FY27-Q4,-0.004171,-0.001489,0.001602,-0.004283\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY25-Q2,-0.017368,0.003367,0.000771,-0.021506\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY25-Q3,-0.024378,-0.008361,0.000837,-0.016854\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY25-Q4,-0.005159,-0.009751,0.000692,0.003899\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY26-Q1,-0.01617,-0.007478,0.000819,-0.009511\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY26-Q2,0.009422,0.002444,0.000605,0.006374\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY26-Q3,0.004039,0.002313,0.000473,0.001253\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY26-Q4,0.008696,0.002405,0.000637,0.005654\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY27-Q1,0.002587,-0.000485,0.000669,0.002404\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY27-Q2,0.000943,0.000678,0.000592,-0.000327\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY27-Q3,-0.000729,0.000929,0.00083,-0.002489\r
+Nov-25,PKG-1007-NL02-KG-N90-EUR,FY27-Q4,0.001627,0.002112,0.000611,-0.001097\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q2,-0.017328,0.003367,0.00081,-0.021506\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q3,-0.024706,-0.008361,0.000509,-0.016854\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q4,-0.008017,-0.009751,0.000571,0.001163\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q1,-0.009465,-0.005782,0.000608,-0.004291\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q2,-0.000868,0.00216,0.000592,-0.00362\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q3,0.010212,0.003362,0.000476,0.006374\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q4,0.009445,0.005195,0.000474,0.003777\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q1,-0.003563,-0.001093,0.000821,-0.003292\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q2,0.002389,0.000692,0.000707,0.000989\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q3,0.010424,0.005192,0.00059,0.004643\r
+Feb-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q4,0.000293,-0.001034,0.000629,0.000698\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q2,-0.017639,0.003367,0.0005,-0.021506\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q3,-0.024508,-0.008361,0.000707,-0.016854\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q4,-0.007927,-0.009751,0.000661,0.001163\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q1,-0.010877,-0.005782,0.000705,-0.0058\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q2,0.005803,0.001638,0.000644,0.003521\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q3,0.005781,0.005597,0.0006,-0.000416\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q4,0.012178,0.002301,0.000818,0.00906\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q1,0.005017,0.004454,0.000665,-0.000102\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q2,0.002322,-0.003728,0.000448,0.005602\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q3,-0.003211,-0.003191,0.000739,-0.000758\r
+Aug-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q4,8.1e-05,-0.00146,0.000747,0.000795\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q2,-0.017441,0.003367,0.000697,-0.021506\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q3,-0.024568,-0.008361,0.000647,-0.016854\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY25-Q4,-0.007848,-0.009751,0.00074,0.001163\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q1,-0.010982,-0.005782,0.0006,-0.0058\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q2,0.005939,0.001638,0.00078,0.003521\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q3,0.007907,0.005597,0.000562,0.001748\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY26-Q4,0.008802,0.004382,0.000717,0.003703\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q1,0.004827,0.002567,0.000627,0.001632\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q2,-0.003071,-0.002015,0.000579,-0.001635\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q3,0.011025,0.001794,0.000815,0.008416\r
+Oct-26,PKG-1007-NL02-KG-N90-EUR,FY27-Q4,-0.006326,-0.001489,0.000545,-0.005382\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY25-Q2,0.070076,0.003367,0.00984,0.056869\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY25-Q3,0.026435,-0.008361,0.008552,0.026244\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY25-Q4,0.021547,-0.009751,0.008443,0.022854\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY26-Q1,0.019938,-0.007478,0.006686,0.020729\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY26-Q2,0.031538,0.002444,0.009497,0.019597\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY26-Q3,0.03907,0.002313,0.009739,0.027018\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY26-Q4,0.03741,0.002405,0.006085,0.02892\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY27-Q1,0.022267,-0.000485,0.008751,0.014002\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY27-Q2,0.034868,0.000678,0.009484,0.024705\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY27-Q3,0.01894,0.000929,0.007239,0.010772\r
+Nov-25,PKG-1007-TR05-KG-N30-TRY,FY27-Q4,0.03161,0.002112,0.007644,0.021853\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q2,0.068151,0.003367,0.007915,0.056869\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q3,0.026633,-0.008361,0.00875,0.026244\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q4,0.023848,-0.009751,0.007748,0.025851\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q1,0.01013,-0.005782,0.005891,0.01002\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q2,0.032631,0.00216,0.008653,0.021818\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q3,0.035539,0.003362,0.00956,0.022617\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q4,0.041376,0.005195,0.007048,0.029134\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q1,0.026103,-0.001093,0.006896,0.0203\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q2,0.020419,0.000692,0.007345,0.012382\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q3,0.040595,0.005192,0.008564,0.02684\r
+Feb-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q4,0.030737,-0.001034,0.009816,0.021955\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q2,0.068533,0.003367,0.008298,0.056869\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q3,0.0283,-0.008361,0.010418,0.026244\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q4,0.022893,-0.009751,0.006793,0.025851\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q1,0.014628,-0.005782,0.005935,0.014474\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q2,0.035711,0.001638,0.009011,0.025062\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q3,0.031674,0.005597,0.008932,0.017146\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q4,0.040812,0.002301,0.007134,0.031377\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q1,0.039983,0.004454,0.009165,0.026365\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q2,0.028629,-0.003728,0.008918,0.023439\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q3,0.016597,-0.003191,0.007931,0.011857\r
+Aug-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q4,0.02375,-0.00146,0.007307,0.017903\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q2,0.069405,0.003367,0.00917,0.056869\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q3,0.024449,-0.008361,0.006567,0.026244\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY25-Q4,0.023355,-0.009751,0.007255,0.025851\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q1,0.013826,-0.005782,0.005133,0.014474\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q2,0.036303,0.001638,0.009603,0.025062\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q3,0.033223,0.005597,0.006365,0.021261\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY26-Q4,0.033424,0.004382,0.005804,0.023239\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q1,0.038266,0.002567,0.006354,0.029345\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q2,0.020441,-0.002015,0.00692,0.015536\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q3,0.038759,0.001794,0.010137,0.026829\r
+Oct-26,PKG-1007-TR05-KG-N30-TRY,FY27-Q4,0.01172,-0.001489,0.00675,0.00646\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1008-DE01-TH-N60-EUR,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1008-DE01-TH-N60-EUR,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1008-TR05-TH-N90-TRY,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1009-NL02-TH-N30-EUR,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1009-NL02-TH-N30-EUR,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1009-DE01-TH-N90-EUR,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1009-DE01-TH-N90-EUR,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1009-PL04-TH-N30-PLN,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1009-PL04-TH-N30-PLN,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-1009-TR05-TH-N90-TRY,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-1009-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY25-Q2,0.044757,-0.044699,0.00984,0.079616\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY25-Q3,-0.008884,-0.054177,0.008552,0.036741\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY25-Q4,0.006975,-0.033464,0.008443,0.031996\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY26-Q1,0.005637,-0.03007,0.006686,0.029021\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY26-Q2,0.059173,0.02224,0.009497,0.027436\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY26-Q3,0.073396,0.025832,0.009739,0.037825\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY26-Q4,0.070056,0.023483,0.006085,0.040488\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY27-Q1,0.036296,0.007942,0.008751,0.019602\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY27-Q2,0.059712,0.01564,0.009484,0.034587\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY27-Q3,0.026032,0.003712,0.007239,0.015081\r
+Nov-25,ING-2001-TR05-KG-N90-TRY,FY27-Q4,0.041702,0.003464,0.007644,0.030594\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY25-Q2,0.042832,-0.044699,0.007915,0.079616\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY25-Q3,-0.008685,-0.054177,0.00875,0.036741\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY25-Q4,0.010382,-0.033557,0.007748,0.036191\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY26-Q1,-0.007476,-0.027395,0.005891,0.014028\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY26-Q2,0.042632,0.003434,0.008653,0.030545\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY26-Q3,0.062949,0.021726,0.00956,0.031663\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY26-Q4,0.064289,0.016455,0.007048,0.040787\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY27-Q1,0.030635,-0.004681,0.006896,0.02842\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY27-Q2,0.02477,9e-05,0.007345,0.017335\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY27-Q3,0.042446,-0.003694,0.008564,0.037576\r
+Feb-26,ING-2001-TR05-KG-N90-TRY,FY27-Q4,0.041027,0.000474,0.009816,0.030737\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY25-Q2,0.043215,-0.044699,0.008298,0.079616\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY25-Q3,-0.007018,-0.054177,0.010418,0.036741\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY25-Q4,0.009427,-0.033557,0.006793,0.036191\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY26-Q1,-0.00219,-0.02839,0.005935,0.020264\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY26-Q2,0.061443,0.017345,0.009011,0.035087\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY26-Q3,0.060483,0.027548,0.008932,0.024004\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY26-Q4,0.071332,0.02027,0.007134,0.043928\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY27-Q1,0.043469,-0.002606,0.009165,0.03691\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY27-Q2,0.03988,-0.001852,0.008918,0.032814\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY27-Q3,0.018101,-0.00643,0.007931,0.0166\r
+Aug-26,ING-2001-TR05-KG-N90-TRY,FY27-Q4,0.028387,-0.003985,0.007307,0.025064\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY25-Q2,0.044087,-0.044699,0.00917,0.079616\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY25-Q3,-0.010869,-0.054177,0.006567,0.036741\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY25-Q4,0.009889,-0.033557,0.007255,0.036191\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY26-Q1,-0.002992,-0.02839,0.005133,0.020264\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY26-Q2,0.062035,0.017345,0.009603,0.035087\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY26-Q3,0.066004,0.029874,0.006365,0.029765\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY26-Q4,0.06262,0.024282,0.005804,0.032534\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY27-Q1,0.049371,0.001934,0.006354,0.041083\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY27-Q2,0.031749,0.003079,0.00692,0.02175\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY27-Q3,0.052143,0.004447,0.010137,0.03756\r
+Oct-26,ING-2001-TR05-KG-N90-TRY,FY27-Q4,0.014534,-0.001259,0.00675,0.009044\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY25-Q2,-0.074036,-0.044699,0.000771,-0.030108\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY25-Q3,-0.076935,-0.054177,0.000837,-0.023595\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY25-Q4,-0.027313,-0.033464,0.000692,0.005459\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY26-Q1,-0.042566,-0.03007,0.000819,-0.013315\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY26-Q2,0.031768,0.02224,0.000605,0.008923\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY26-Q3,0.02806,0.025832,0.000473,0.001755\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY26-Q4,0.032036,0.023483,0.000637,0.007915\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY27-Q1,0.011977,0.007942,0.000669,0.003366\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY27-Q2,0.015775,0.01564,0.000592,-0.000458\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY27-Q3,0.001058,0.003712,0.00083,-0.003485\r
+Nov-25,ING-2001-NL02-KG-N60-EUR,FY27-Q4,0.002539,0.003464,0.000611,-0.001536\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY25-Q2,-0.073996,-0.044699,0.00081,-0.030108\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY25-Q3,-0.077263,-0.054177,0.000509,-0.023595\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY25-Q4,-0.031358,-0.033557,0.000571,0.001628\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY26-Q1,-0.032796,-0.027395,0.000608,-0.006008\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY26-Q2,-0.001042,0.003434,0.000592,-0.005068\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY26-Q3,0.031125,0.021726,0.000476,0.008923\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY26-Q4,0.022216,0.016455,0.000474,0.005287\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY27-Q1,-0.008468,-0.004681,0.000821,-0.004608\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY27-Q2,0.002182,9e-05,0.000707,0.001385\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY27-Q3,0.003396,-0.003694,0.00059,0.0065\r
+Feb-26,ING-2001-NL02-KG-N60-EUR,FY27-Q4,0.002081,0.000474,0.000629,0.000977\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY25-Q2,-0.074307,-0.044699,0.0005,-0.030108\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY25-Q3,-0.077065,-0.054177,0.000707,-0.023595\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY25-Q4,-0.031268,-0.033557,0.000661,0.001628\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY26-Q1,-0.035805,-0.02839,0.000705,-0.008121\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY26-Q2,0.022919,0.017345,0.000644,0.00493\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY26-Q3,0.027566,0.027548,0.0006,-0.000582\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY26-Q4,0.033771,0.02027,0.000818,0.012684\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY27-Q1,-0.002084,-0.002606,0.000665,-0.000143\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY27-Q2,0.006439,-0.001852,0.000448,0.007843\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY27-Q3,-0.006753,-0.00643,0.000739,-0.001061\r
+Aug-26,ING-2001-NL02-KG-N60-EUR,FY27-Q4,-0.002125,-0.003985,0.000747,0.001113\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY25-Q2,-0.074109,-0.044699,0.000697,-0.030108\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY25-Q3,-0.077126,-0.054177,0.000647,-0.023595\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY25-Q4,-0.031189,-0.033557,0.00074,0.001628\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY26-Q1,-0.035911,-0.02839,0.0006,-0.008121\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY26-Q2,0.023054,0.017345,0.00078,0.00493\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY26-Q3,0.032883,0.029874,0.000562,0.002448\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY26-Q4,0.030183,0.024282,0.000717,0.005184\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q1,0.004846,0.001934,0.000627,0.002285\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q2,0.001368,0.003079,0.000579,-0.00229\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q3,0.017045,0.004447,0.000815,0.011783\r
+Oct-26,ING-2001-NL02-KG-N60-EUR,FY27-Q4,-0.008249,-0.001259,0.000545,-0.007535\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY25-Q2,-0.074036,-0.044699,0.000771,-0.030108\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY25-Q3,-0.076935,-0.054177,0.000837,-0.023595\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY25-Q4,-0.027313,-0.033464,0.000692,0.005459\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY26-Q1,-0.042566,-0.03007,0.000819,-0.013315\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY26-Q2,0.031768,0.02224,0.000605,0.008923\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY26-Q3,0.02806,0.025832,0.000473,0.001755\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY26-Q4,0.032036,0.023483,0.000637,0.007915\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY27-Q1,0.011977,0.007942,0.000669,0.003366\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY27-Q2,0.015775,0.01564,0.000592,-0.000458\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY27-Q3,0.001058,0.003712,0.00083,-0.003485\r
+Nov-25,ING-2001-NL02-KG-N90-EUR,FY27-Q4,0.002539,0.003464,0.000611,-0.001536\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY25-Q2,-0.073996,-0.044699,0.00081,-0.030108\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY25-Q3,-0.077263,-0.054177,0.000509,-0.023595\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY25-Q4,-0.031358,-0.033557,0.000571,0.001628\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY26-Q1,-0.032796,-0.027395,0.000608,-0.006008\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY26-Q2,-0.001042,0.003434,0.000592,-0.005068\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY26-Q3,0.031125,0.021726,0.000476,0.008923\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY26-Q4,0.022216,0.016455,0.000474,0.005287\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY27-Q1,-0.008468,-0.004681,0.000821,-0.004608\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY27-Q2,0.002182,9e-05,0.000707,0.001385\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY27-Q3,0.003396,-0.003694,0.00059,0.0065\r
+Feb-26,ING-2001-NL02-KG-N90-EUR,FY27-Q4,0.002081,0.000474,0.000629,0.000977\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY25-Q2,-0.074307,-0.044699,0.0005,-0.030108\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY25-Q3,-0.077065,-0.054177,0.000707,-0.023595\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY25-Q4,-0.031268,-0.033557,0.000661,0.001628\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY26-Q1,-0.035805,-0.02839,0.000705,-0.008121\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY26-Q2,0.022919,0.017345,0.000644,0.00493\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY26-Q3,0.027566,0.027548,0.0006,-0.000582\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY26-Q4,0.033771,0.02027,0.000818,0.012684\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY27-Q1,-0.002084,-0.002606,0.000665,-0.000143\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY27-Q2,0.006439,-0.001852,0.000448,0.007843\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY27-Q3,-0.006753,-0.00643,0.000739,-0.001061\r
+Aug-26,ING-2001-NL02-KG-N90-EUR,FY27-Q4,-0.002125,-0.003985,0.000747,0.001113\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY25-Q2,-0.074109,-0.044699,0.000697,-0.030108\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY25-Q3,-0.077126,-0.054177,0.000647,-0.023595\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY25-Q4,-0.031189,-0.033557,0.00074,0.001628\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY26-Q1,-0.035911,-0.02839,0.0006,-0.008121\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY26-Q2,0.023054,0.017345,0.00078,0.00493\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY26-Q3,0.032883,0.029874,0.000562,0.002448\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY26-Q4,0.030183,0.024282,0.000717,0.005184\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY27-Q1,0.004846,0.001934,0.000627,0.002285\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY27-Q2,0.001368,0.003079,0.000579,-0.00229\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY27-Q3,0.017045,0.004447,0.000815,0.011783\r
+Oct-26,ING-2001-NL02-KG-N90-EUR,FY27-Q4,-0.008249,-0.001259,0.000545,-0.007535\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY25-Q2,-0.074299,-0.044699,0.000507,-0.030108\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY25-Q3,-0.076926,-0.054177,0.000847,-0.023595\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY25-Q4,-0.027311,-0.033464,0.000694,0.005459\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY26-Q1,-0.042545,-0.03007,0.00084,-0.013315\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY26-Q2,0.031809,0.02224,0.000646,0.008923\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY26-Q3,0.028274,0.025832,0.000688,0.001755\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY26-Q4,0.031996,0.023483,0.000598,0.007915\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY27-Q1,0.011886,0.007942,0.000578,0.003366\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY27-Q2,0.015862,0.01564,0.00068,-0.000458\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY27-Q3,0.000789,0.003712,0.000562,-0.003485\r
+Nov-25,ING-2001-DE01-KG-N60-EUR,FY27-Q4,0.002569,0.003464,0.00064,-0.001536\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY25-Q2,-0.074006,-0.044699,0.000801,-0.030108\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY25-Q3,-0.077238,-0.054177,0.000534,-0.023595\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY25-Q4,-0.031294,-0.033557,0.000635,0.001628\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY26-Q1,-0.032828,-0.027395,0.000575,-0.006008\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY26-Q2,-0.001211,0.003434,0.000422,-0.005068\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY26-Q3,0.031421,0.021726,0.000772,0.008923\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY26-Q4,0.022373,0.016455,0.000631,0.005287\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY27-Q1,-0.008538,-0.004681,0.000752,-0.004608\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY27-Q2,0.002144,9e-05,0.000669,0.001385\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY27-Q3,0.003571,-0.003694,0.000764,0.0065\r
+Feb-26,ING-2001-DE01-KG-N60-EUR,FY27-Q4,0.002121,0.000474,0.00067,0.000977\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY25-Q2,-0.074239,-0.044699,0.000567,-0.030108\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY25-Q3,-0.077022,-0.054177,0.00075,-0.023595\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY25-Q4,-0.031313,-0.033557,0.000616,0.001628\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY26-Q1,-0.035851,-0.02839,0.000659,-0.008121\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY26-Q2,0.02302,0.017345,0.000745,0.00493\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY26-Q3,0.027687,0.027548,0.000721,-0.000582\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY26-Q4,0.033558,0.02027,0.000604,0.012684\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY27-Q1,-0.002165,-0.002606,0.000584,-0.000143\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY27-Q2,0.006549,-0.001852,0.000558,0.007843\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY27-Q3,-0.006777,-0.00643,0.000715,-0.001061\r
+Aug-26,ING-2001-DE01-KG-N60-EUR,FY27-Q4,-0.002319,-0.003985,0.000552,0.001113\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY25-Q2,-0.074221,-0.044699,0.000586,-0.030108\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY25-Q3,-0.077036,-0.054177,0.000737,-0.023595\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY25-Q4,-0.031383,-0.033557,0.000545,0.001628\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY26-Q1,-0.03588,-0.02839,0.00063,-0.008121\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY26-Q2,0.023004,0.017345,0.00073,0.00493\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY26-Q3,0.033008,0.029874,0.000687,0.002448\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY26-Q4,0.030145,0.024282,0.00068,0.005184\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY27-Q1,0.004907,0.001934,0.000688,0.002285\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY27-Q2,0.001373,0.003079,0.000584,-0.00229\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY27-Q3,0.0168,0.004447,0.000571,0.011783\r
+Oct-26,ING-2001-DE01-KG-N60-EUR,FY27-Q4,-0.008217,-0.001259,0.000577,-0.007535\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY25-Q2,-0.074299,-0.044699,0.000507,-0.030108\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY25-Q3,-0.076926,-0.054177,0.000847,-0.023595\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY25-Q4,-0.027311,-0.033464,0.000694,0.005459\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY26-Q1,-0.042545,-0.03007,0.00084,-0.013315\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY26-Q2,0.031809,0.02224,0.000646,0.008923\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY26-Q3,0.028274,0.025832,0.000688,0.001755\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY26-Q4,0.031996,0.023483,0.000598,0.007915\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY27-Q1,0.011886,0.007942,0.000578,0.003366\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY27-Q2,0.015862,0.01564,0.00068,-0.000458\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY27-Q3,0.000789,0.003712,0.000562,-0.003485\r
+Nov-25,ING-2001-DE01-KG-N90-EUR,FY27-Q4,0.002569,0.003464,0.00064,-0.001536\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY25-Q2,-0.074006,-0.044699,0.000801,-0.030108\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY25-Q3,-0.077238,-0.054177,0.000534,-0.023595\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY25-Q4,-0.031294,-0.033557,0.000635,0.001628\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY26-Q1,-0.032828,-0.027395,0.000575,-0.006008\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY26-Q2,-0.001211,0.003434,0.000422,-0.005068\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY26-Q3,0.031421,0.021726,0.000772,0.008923\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY26-Q4,0.022373,0.016455,0.000631,0.005287\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY27-Q1,-0.008538,-0.004681,0.000752,-0.004608\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY27-Q2,0.002144,9e-05,0.000669,0.001385\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY27-Q3,0.003571,-0.003694,0.000764,0.0065\r
+Feb-26,ING-2001-DE01-KG-N90-EUR,FY27-Q4,0.002121,0.000474,0.00067,0.000977\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY25-Q2,-0.074239,-0.044699,0.000567,-0.030108\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY25-Q3,-0.077022,-0.054177,0.00075,-0.023595\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY25-Q4,-0.031313,-0.033557,0.000616,0.001628\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY26-Q1,-0.035851,-0.02839,0.000659,-0.008121\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY26-Q2,0.02302,0.017345,0.000745,0.00493\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY26-Q3,0.027687,0.027548,0.000721,-0.000582\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY26-Q4,0.033558,0.02027,0.000604,0.012684\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY27-Q1,-0.002165,-0.002606,0.000584,-0.000143\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY27-Q2,0.006549,-0.001852,0.000558,0.007843\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY27-Q3,-0.006777,-0.00643,0.000715,-0.001061\r
+Aug-26,ING-2001-DE01-KG-N90-EUR,FY27-Q4,-0.002319,-0.003985,0.000552,0.001113\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY25-Q2,-0.074221,-0.044699,0.000586,-0.030108\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY25-Q3,-0.077036,-0.054177,0.000737,-0.023595\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY25-Q4,-0.031383,-0.033557,0.000545,0.001628\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY26-Q1,-0.03588,-0.02839,0.00063,-0.008121\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY26-Q2,0.023004,0.017345,0.00073,0.00493\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY26-Q3,0.033008,0.029874,0.000687,0.002448\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY26-Q4,0.030145,0.024282,0.00068,0.005184\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY27-Q1,0.004907,0.001934,0.000688,0.002285\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY27-Q2,0.001373,0.003079,0.000584,-0.00229\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY27-Q3,0.0168,0.004447,0.000571,0.011783\r
+Oct-26,ING-2001-DE01-KG-N90-EUR,FY27-Q4,-0.008217,-0.001259,0.000577,-0.007535\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY25-Q2,-0.068646,-0.044699,0.000483,-0.02443\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY25-Q3,-0.065611,-0.054177,0.0005,-0.011934\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY25-Q4,-0.039008,-0.033464,0.00084,-0.006383\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY26-Q1,-0.03059,-0.03007,0.000678,-0.001198\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY26-Q2,0.035969,0.02224,0.00064,0.013088\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY26-Q3,0.040008,0.025832,0.000679,0.013496\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY26-Q4,0.025379,0.023483,0.000735,0.001161\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY27-Q1,0.017795,0.007942,0.00054,0.009313\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY27-Q2,0.00183,0.01564,0.000605,-0.014415\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY27-Q3,0.005653,0.003712,0.000448,0.001494\r
+Nov-25,ING-2001-GB03-KG-N90-GBP,FY27-Q4,0.006241,0.003464,0.000572,0.002205\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY25-Q2,-0.06846,-0.044699,0.000669,-0.02443\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY25-Q3,-0.065664,-0.054177,0.000446,-0.011934\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY25-Q4,-0.036283,-0.033557,0.000451,-0.003178\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY26-Q1,-0.024125,-0.027395,0.000429,0.002842\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY26-Q2,0.003917,0.003434,0.000649,-0.000166\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY26-Q3,0.039182,0.021726,0.000441,0.017014\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY26-Q4,0.010106,0.016455,0.000716,-0.007065\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY27-Q1,-0.003794,-0.004681,0.000733,0.000154\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY27-Q2,-0.00261,9e-05,0.000611,-0.003311\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY27-Q3,0.007667,-0.003694,0.000498,0.010862\r
+Feb-26,ING-2001-GB03-KG-N90-GBP,FY27-Q4,0.005214,0.000474,0.000663,0.004077\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY25-Q2,-0.068506,-0.044699,0.000623,-0.02443\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY25-Q3,-0.06545,-0.054177,0.000661,-0.011934\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY25-Q4,-0.036124,-0.033557,0.000611,-0.003178\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY26-Q1,-0.026226,-0.02839,0.000675,0.00149\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY26-Q2,0.019047,0.017345,0.000425,0.001277\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY26-Q3,0.038668,0.027548,0.000578,0.010541\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY26-Q4,0.030125,0.02027,0.000679,0.009176\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY27-Q1,-0.002031,-0.002606,0.000668,-9.2e-05\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY27-Q2,-0.001936,-0.001852,0.000675,-0.00076\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY27-Q3,-0.003396,-0.00643,0.000695,0.00234\r
+Aug-26,ING-2001-GB03-KG-N90-GBP,FY27-Q4,0.001882,-0.003985,0.00047,0.005396\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY25-Q2,-0.06846,-0.044699,0.000669,-0.02443\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY25-Q3,-0.06567,-0.054177,0.000441,-0.011934\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY25-Q4,-0.036063,-0.033557,0.000672,-0.003178\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY26-Q1,-0.02638,-0.02839,0.00052,0.00149\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY26-Q2,0.019485,0.017345,0.000863,0.001277\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY26-Q3,0.043006,0.029874,0.000843,0.012289\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY26-Q4,0.031989,0.024282,0.000863,0.006844\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY27-Q1,-0.003503,0.001934,0.000609,-0.006046\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY27-Q2,0.010147,0.003079,0.000482,0.006586\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY27-Q3,0.006355,0.004447,0.000529,0.001379\r
+Oct-26,ING-2001-GB03-KG-N90-GBP,FY27-Q4,-0.006963,-0.001259,0.000585,-0.006289\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY25-Q2,-0.011882,0.005085,0.000483,-0.01745\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY25-Q3,-0.014664,-0.00664,0.0005,-0.008524\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY25-Q4,-0.031578,-0.027858,0.00084,-0.004559\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY26-Q1,-0.012439,-0.012261,0.000678,-0.000856\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY26-Q2,0.026915,0.016926,0.00064,0.009349\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY26-Q3,0.027212,0.016893,0.000679,0.00964\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY26-Q4,0.016289,0.014725,0.000735,0.000829\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY27-Q1,0.023091,0.0159,0.00054,0.006652\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY27-Q2,0.005559,0.015251,0.000605,-0.010297\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY27-Q3,0.010189,0.008675,0.000448,0.001067\r
+Nov-25,ING-2002-GB03-KG-N90-GBP,FY27-Q4,0.015638,0.01349,0.000572,0.001575\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY25-Q2,-0.011696,0.005085,0.000669,-0.01745\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY25-Q3,-0.014718,-0.00664,0.000446,-0.008524\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY25-Q4,-0.029677,-0.027858,0.000451,-0.00227\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY26-Q1,-0.009802,-0.012261,0.000429,0.00203\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY26-Q2,0.014277,0.013747,0.000649,-0.000119\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY26-Q3,0.028561,0.015967,0.000441,0.012153\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY26-Q4,0.003011,0.007342,0.000716,-0.005047\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY27-Q1,0.019687,0.018843,0.000733,0.00011\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY27-Q2,0.012069,0.013823,0.000611,-0.002365\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY27-Q3,0.015734,0.007477,0.000498,0.007759\r
+Feb-26,ING-2002-GB03-KG-N90-GBP,FY27-Q4,0.013095,0.00952,0.000663,0.002912\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY25-Q2,-0.011743,0.005085,0.000623,-0.01745\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY25-Q3,-0.014503,-0.00664,0.000661,-0.008524\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY25-Q4,-0.029518,-0.027858,0.000611,-0.00227\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY26-Q1,-0.010522,-0.012261,0.000675,0.001064\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY26-Q2,0.015084,0.013747,0.000425,0.000912\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY26-Q3,0.021869,0.013761,0.000578,0.00753\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY26-Q4,0.015046,0.007812,0.000679,0.006554\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY27-Q1,0.008042,0.00744,0.000668,-6.6e-05\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY27-Q2,0.004865,0.004733,0.000675,-0.000543\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY27-Q3,-2.4e-05,-0.00239,0.000695,0.001671\r
+Aug-26,ING-2002-GB03-KG-N90-GBP,FY27-Q4,0.010743,0.006418,0.00047,0.003854\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY25-Q2,-0.011696,0.005085,0.000669,-0.01745\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY25-Q3,-0.014723,-0.00664,0.000441,-0.008524\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY25-Q4,-0.029456,-0.027858,0.000672,-0.00227\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY26-Q1,-0.010676,-0.012261,0.00052,0.001064\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY26-Q2,0.015522,0.013747,0.000863,0.000912\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY26-Q3,0.023383,0.013761,0.000843,0.008778\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY26-Q4,0.013564,0.007812,0.000863,0.004888\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY27-Q1,0.006547,0.010256,0.000609,-0.004319\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY27-Q2,0.016981,0.011795,0.000482,0.004704\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY27-Q3,0.009132,0.007618,0.000529,0.000985\r
+Oct-26,ING-2002-GB03-KG-N90-GBP,FY27-Q4,0.003881,0.007788,0.000585,-0.004492\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY25-Q2,0.071793,0.005085,0.00984,0.056869\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY25-Q3,0.028156,-0.00664,0.008552,0.026244\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY25-Q4,0.003439,-0.027858,0.008443,0.022854\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY26-Q1,0.015155,-0.012261,0.006686,0.020729\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY26-Q2,0.04602,0.016926,0.009497,0.019597\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY26-Q3,0.05365,0.016893,0.009739,0.027018\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY26-Q4,0.04973,0.014725,0.006085,0.02892\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY27-Q1,0.038652,0.0159,0.008751,0.014002\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY27-Q2,0.049441,0.015251,0.009484,0.024705\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY27-Q3,0.026686,0.008675,0.007239,0.010772\r
+Nov-25,ING-2002-TR05-KG-N60-TRY,FY27-Q4,0.042988,0.01349,0.007644,0.021853\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY25-Q2,0.069868,0.005085,0.007915,0.056869\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY25-Q3,0.028354,-0.00664,0.00875,0.026244\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY25-Q4,0.00574,-0.027858,0.007748,0.025851\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY26-Q1,0.003651,-0.012261,0.005891,0.01002\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY26-Q2,0.044218,0.013747,0.008653,0.021818\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY26-Q3,0.048144,0.015967,0.00956,0.022617\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY26-Q4,0.043523,0.007342,0.007048,0.029134\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY27-Q1,0.046039,0.018843,0.006896,0.0203\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY27-Q2,0.03355,0.013823,0.007345,0.012382\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY27-Q3,0.042881,0.007477,0.008564,0.02684\r
+Feb-26,ING-2002-TR05-KG-N60-TRY,FY27-Q4,0.041291,0.00952,0.009816,0.021955\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY25-Q2,0.070251,0.005085,0.008298,0.056869\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY25-Q3,0.030021,-0.00664,0.010418,0.026244\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY25-Q4,0.004786,-0.027858,0.006793,0.025851\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY26-Q1,0.008149,-0.012261,0.005935,0.014474\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY26-Q2,0.047821,0.013747,0.009011,0.025062\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY26-Q3,0.039839,0.013761,0.008932,0.017146\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY26-Q4,0.046324,0.007812,0.007134,0.031377\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY27-Q1,0.042969,0.00744,0.009165,0.026365\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY27-Q2,0.037089,0.004733,0.008918,0.023439\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY27-Q3,0.017398,-0.00239,0.007931,0.011857\r
+Aug-26,ING-2002-TR05-KG-N60-TRY,FY27-Q4,0.031628,0.006418,0.007307,0.017903\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY25-Q2,0.071123,0.005085,0.00917,0.056869\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY25-Q3,0.02617,-0.00664,0.006567,0.026244\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY25-Q4,0.005247,-0.027858,0.007255,0.025851\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY26-Q1,0.007347,-0.012261,0.005133,0.014474\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY26-Q2,0.048412,0.013747,0.009603,0.025062\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY26-Q3,0.041387,0.013761,0.006365,0.021261\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY26-Q4,0.036855,0.007812,0.005804,0.023239\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q1,0.045955,0.010256,0.006354,0.029345\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q2,0.034251,0.011795,0.00692,0.015536\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q3,0.044584,0.007618,0.010137,0.026829\r
+Oct-26,ING-2002-TR05-KG-N60-TRY,FY27-Q4,0.020998,0.007788,0.00675,0.00646\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY25-Q2,0.071793,0.005085,0.00984,0.056869\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY25-Q3,0.028156,-0.00664,0.008552,0.026244\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY25-Q4,0.003439,-0.027858,0.008443,0.022854\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY26-Q1,0.015155,-0.012261,0.006686,0.020729\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY26-Q2,0.04602,0.016926,0.009497,0.019597\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY26-Q3,0.05365,0.016893,0.009739,0.027018\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY26-Q4,0.04973,0.014725,0.006085,0.02892\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY27-Q1,0.038652,0.0159,0.008751,0.014002\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY27-Q2,0.049441,0.015251,0.009484,0.024705\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY27-Q3,0.026686,0.008675,0.007239,0.010772\r
+Nov-25,ING-2002-TR05-KG-N90-TRY,FY27-Q4,0.042988,0.01349,0.007644,0.021853\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY25-Q2,0.069868,0.005085,0.007915,0.056869\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY25-Q3,0.028354,-0.00664,0.00875,0.026244\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY25-Q4,0.00574,-0.027858,0.007748,0.025851\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY26-Q1,0.003651,-0.012261,0.005891,0.01002\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY26-Q2,0.044218,0.013747,0.008653,0.021818\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY26-Q3,0.048144,0.015967,0.00956,0.022617\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY26-Q4,0.043523,0.007342,0.007048,0.029134\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY27-Q1,0.046039,0.018843,0.006896,0.0203\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,0.03355,0.013823,0.007345,0.012382\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY27-Q3,0.042881,0.007477,0.008564,0.02684\r
+Feb-26,ING-2002-TR05-KG-N90-TRY,FY27-Q4,0.041291,0.00952,0.009816,0.021955\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY25-Q2,0.070251,0.005085,0.008298,0.056869\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY25-Q3,0.030021,-0.00664,0.010418,0.026244\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY25-Q4,0.004786,-0.027858,0.006793,0.025851\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY26-Q1,0.008149,-0.012261,0.005935,0.014474\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY26-Q2,0.047821,0.013747,0.009011,0.025062\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY26-Q3,0.039839,0.013761,0.008932,0.017146\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY26-Q4,0.046324,0.007812,0.007134,0.031377\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY27-Q1,0.042969,0.00744,0.009165,0.026365\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,0.037089,0.004733,0.008918,0.023439\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY27-Q3,0.017398,-0.00239,0.007931,0.011857\r
+Aug-26,ING-2002-TR05-KG-N90-TRY,FY27-Q4,0.031628,0.006418,0.007307,0.017903\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY25-Q2,0.071123,0.005085,0.00917,0.056869\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY25-Q3,0.02617,-0.00664,0.006567,0.026244\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY25-Q4,0.005247,-0.027858,0.007255,0.025851\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY26-Q1,0.007347,-0.012261,0.005133,0.014474\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY26-Q2,0.048412,0.013747,0.009603,0.025062\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY26-Q3,0.041387,0.013761,0.006365,0.021261\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY26-Q4,0.036855,0.007812,0.005804,0.023239\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q1,0.045955,0.010256,0.006354,0.029345\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,0.034251,0.011795,0.00692,0.015536\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q3,0.044584,0.007618,0.010137,0.026829\r
+Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q4,0.020998,0.007788,0.00675,0.00646\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY25-Q2,-0.01565,0.005085,0.000771,-0.021506\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY25-Q3,-0.022657,-0.00664,0.000837,-0.016854\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY25-Q4,-0.023266,-0.027858,0.000692,0.003899\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY26-Q1,-0.020953,-0.012261,0.000819,-0.009511\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY26-Q2,0.023904,0.016926,0.000605,0.006374\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY26-Q3,0.018619,0.016893,0.000473,0.001253\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY26-Q4,0.021016,0.014725,0.000637,0.005654\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY27-Q1,0.018973,0.0159,0.000669,0.002404\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY27-Q2,0.015516,0.015251,0.000592,-0.000327\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.007016,0.008675,0.00083,-0.002489\r
+Nov-25,ING-2002-NL02-KG-N90-EUR,FY27-Q4,0.013005,0.01349,0.000611,-0.001097\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY25-Q2,-0.015611,0.005085,0.00081,-0.021506\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY25-Q3,-0.022985,-0.00664,0.000509,-0.016854\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY25-Q4,-0.026124,-0.027858,0.000571,0.001163\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY26-Q1,-0.015944,-0.012261,0.000608,-0.004291\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY26-Q2,0.010719,0.013747,0.000592,-0.00362\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY26-Q3,0.022817,0.015967,0.000476,0.006374\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY26-Q4,0.011592,0.007342,0.000474,0.003777\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY27-Q1,0.016373,0.018843,0.000821,-0.003292\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY27-Q2,0.01552,0.013823,0.000707,0.000989\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.01271,0.007477,0.00059,0.004643\r
+Feb-26,ING-2002-NL02-KG-N90-EUR,FY27-Q4,0.010847,0.00952,0.000629,0.000698\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY25-Q2,-0.015921,0.005085,0.0005,-0.021506\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY25-Q3,-0.022787,-0.00664,0.000707,-0.016854\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY25-Q4,-0.026034,-0.027858,0.000661,0.001163\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY26-Q1,-0.017356,-0.012261,0.000705,-0.0058\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY26-Q2,0.017912,0.013747,0.000644,0.003521\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY26-Q3,0.013946,0.013761,0.0006,-0.000416\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY26-Q4,0.01769,0.007812,0.000818,0.00906\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY27-Q1,0.008003,0.00744,0.000665,-0.000102\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY27-Q2,0.010783,0.004733,0.000448,0.005602\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,-0.00241,-0.00239,0.000739,-0.000758\r
+Aug-26,ING-2002-NL02-KG-N90-EUR,FY27-Q4,0.00796,0.006418,0.000747,0.000795\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY25-Q2,-0.015723,0.005085,0.000697,-0.021506\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY25-Q3,-0.022847,-0.00664,0.000647,-0.016854\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY25-Q4,-0.025955,-0.027858,0.00074,0.001163\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY26-Q1,-0.017461,-0.012261,0.0006,-0.0058\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY26-Q2,0.018048,0.013747,0.00078,0.003521\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY26-Q3,0.016072,0.013761,0.000562,0.001748\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY26-Q4,0.012232,0.007812,0.000717,0.003703\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q1,0.012516,0.010256,0.000627,0.001632\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q2,0.010738,0.011795,0.000579,-0.001635\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.01685,0.007618,0.000815,0.008416\r
+Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q4,0.002952,0.007788,0.000545,-0.005382\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY25-Q2,-0.051826,-0.018188,0.000771,-0.034409\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY25-Q3,-0.218954,-0.192825,0.000837,-0.026966\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY25-Q4,-0.14438,-0.151311,0.000692,0.006239\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY26-Q1,-0.091101,-0.076702,0.000819,-0.015217\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY26-Q2,0.012461,0.001658,0.000605,0.010198\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY26-Q3,-0.052199,-0.054678,0.000473,0.002005\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY26-Q4,-0.012625,-0.022308,0.000637,0.009046\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY27-Q1,0.03615,0.031634,0.000669,0.003847\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY27-Q2,0.030215,0.030145,0.000592,-0.000523\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY27-Q3,0.03735,0.040502,0.00083,-0.003982\r
+Nov-25,ING-2003-NL02-KG-N60-EUR,FY27-Q4,0.013734,0.014878,0.000611,-0.001755\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY25-Q2,-0.051786,-0.018188,0.00081,-0.034409\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY25-Q3,-0.219282,-0.192825,0.000509,-0.026966\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY25-Q4,-0.14888,-0.151311,0.000571,0.001861\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY26-Q1,-0.080906,-0.074648,0.000608,-0.006866\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY26-Q2,-0.011514,-0.006314,0.000592,-0.005792\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY26-Q3,-0.039158,-0.049832,0.000476,0.010198\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY26-Q4,-0.026634,-0.033151,0.000474,0.006043\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY27-Q1,0.021372,0.025817,0.000821,-0.005267\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY27-Q2,0.041415,0.039125,0.000707,0.001583\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY27-Q3,0.030906,0.022888,0.00059,0.007429\r
+Feb-26,ING-2003-NL02-KG-N60-EUR,FY27-Q4,0.024851,0.023105,0.000629,0.001117\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY25-Q2,-0.052097,-0.018188,0.0005,-0.034409\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY25-Q3,-0.219084,-0.192825,0.000707,-0.026966\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY25-Q4,-0.14879,-0.151311,0.000661,0.001861\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY26-Q1,-0.083223,-0.074648,0.000705,-0.009281\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY26-Q2,0.002691,-0.003587,0.000644,0.005634\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY26-Q3,-0.052186,-0.052121,0.0006,-0.000665\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY26-Q4,-0.013302,-0.028615,0.000818,0.014496\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY27-Q1,0.025619,0.025117,0.000665,-0.000163\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY27-Q2,0.053314,0.043902,0.000448,0.008964\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY27-Q3,0.030068,0.030543,0.000739,-0.001213\r
+Aug-26,ING-2003-NL02-KG-N60-EUR,FY27-Q4,0.028165,0.026146,0.000747,0.001272\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY25-Q2,-0.051899,-0.018188,0.000697,-0.034409\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY25-Q3,-0.219144,-0.192825,0.000647,-0.026966\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY25-Q4,-0.14871,-0.151311,0.00074,0.001861\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY26-Q1,-0.083329,-0.074648,0.0006,-0.009281\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY26-Q2,0.002827,-0.003587,0.00078,0.005634\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY26-Q3,-0.048762,-0.052121,0.000562,0.002797\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY26-Q4,-0.024143,-0.030784,0.000717,0.005925\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY27-Q1,0.025571,0.022332,0.000627,0.002611\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY27-Q2,0.030627,0.032664,0.000579,-0.002617\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY27-Q3,0.03668,0.022399,0.000815,0.013466\r
+Oct-26,ING-2003-NL02-KG-N60-EUR,FY27-Q4,0.001154,0.00922,0.000545,-0.008611\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY25-Q2,0.082642,-0.018188,0.00984,0.09099\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY25-Q3,-0.142283,-0.192825,0.008552,0.04199\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY25-Q4,-0.106301,-0.151311,0.008443,0.036567\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY26-Q1,-0.036849,-0.076702,0.006686,0.033167\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY26-Q2,0.042511,0.001658,0.009497,0.031355\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY26-Q3,-0.001711,-0.054678,0.009739,0.043228\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY26-Q4,0.030048,-0.022308,0.006085,0.046272\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY27-Q1,0.062788,0.031634,0.008751,0.022403\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY27-Q2,0.079158,0.030145,0.009484,0.039528\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY27-Q3,0.064976,0.040502,0.007239,0.017235\r
+Nov-25,ING-2003-TR05-KG-N60-USD,FY27-Q4,0.057487,0.014878,0.007644,0.034965\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY25-Q2,0.080717,-0.018188,0.007915,0.09099\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY25-Q3,-0.142085,-0.192825,0.00875,0.04199\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY25-Q4,-0.102202,-0.151311,0.007748,0.041361\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY26-Q1,-0.052724,-0.074648,0.005891,0.016032\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY26-Q2,0.037248,-0.006314,0.008653,0.034909\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY26-Q3,-0.004085,-0.049832,0.00956,0.036186\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY26-Q4,0.020511,-0.033151,0.007048,0.046614\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,0.065193,0.025817,0.006896,0.03248\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY27-Q2,0.066281,0.039125,0.007345,0.019811\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY27-Q3,0.074395,0.022888,0.008564,0.042944\r
+Feb-26,ING-2003-TR05-KG-N60-USD,FY27-Q4,0.06805,0.023105,0.009816,0.035128\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY25-Q2,0.0811,-0.018188,0.008298,0.09099\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY25-Q3,-0.140417,-0.192825,0.010418,0.04199\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY25-Q4,-0.103157,-0.151311,0.006793,0.041361\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY26-Q1,-0.045554,-0.074648,0.005935,0.023159\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY26-Q2,0.045524,-0.003587,0.009011,0.0401\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY26-Q3,-0.015756,-0.052121,0.008932,0.027433\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY26-Q4,0.028723,-0.028615,0.007134,0.050203\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,0.076465,0.025117,0.009165,0.042183\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY27-Q2,0.090322,0.043902,0.008918,0.037502\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY27-Q3,0.057446,0.030543,0.007931,0.018971\r
+Aug-26,ING-2003-TR05-KG-N60-USD,FY27-Q4,0.062098,0.026146,0.007307,0.028645\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY25-Q2,0.081972,-0.018188,0.00917,0.09099\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY25-Q3,-0.144268,-0.192825,0.006567,0.04199\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY25-Q4,-0.102695,-0.151311,0.007255,0.041361\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY26-Q1,-0.046356,-0.074648,0.005133,0.023159\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY26-Q2,0.046116,-0.003587,0.009603,0.0401\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY26-Q3,-0.011739,-0.052121,0.006365,0.034017\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY26-Q4,0.012201,-0.030784,0.005804,0.037182\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,0.075638,0.022332,0.006354,0.046952\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q2,0.064442,0.032664,0.00692,0.024857\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q3,0.075461,0.022399,0.010137,0.042926\r
+Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q4,0.026305,0.00922,0.00675,0.010336\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY25-Q2,0.009026,0.006,0.000483,0.002543\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY25-Q3,0.008612,0.00294,0.0005,0.005172\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY25-Q4,0.001669,0.005865,0.00084,-0.005036\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY26-Q1,0.009631,0.00366,0.000678,0.005294\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY26-Q2,0.003834,0.001431,0.00064,0.001763\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY26-Q3,0.009002,0.003303,0.000679,0.00502\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY26-Q4,0.001377,0.003504,0.000735,-0.002862\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY27-Q1,0.007414,0.004338,0.00054,0.002536\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY27-Q2,-0.00053,0.004851,0.000605,-0.005986\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY27-Q3,0.002895,0.000303,0.000448,0.002144\r
+Nov-25,ING-2006-GB03-KG-N90-GBP,FY27-Q4,0.005836,0.003657,0.000572,0.001607\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY25-Q2,0.009212,0.006,0.000669,0.002543\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY25-Q3,0.008559,0.00294,0.000446,0.005172\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY25-Q4,0.001309,0.002913,0.000451,-0.002055\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY26-Q1,0.012597,0.008343,0.000429,0.003826\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY26-Q2,0.005456,0.002691,0.000649,0.002116\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY26-Q3,0.010672,0.006807,0.000441,0.003424\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY26-Q4,-0.00011,0.004428,0.000716,-0.005254\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY27-Q1,0.006286,0.003498,0.000733,0.002054\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY27-Q2,-9.9e-05,0.001299,0.000611,-0.002008\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY27-Q3,0.002137,-0.000213,0.000498,0.001852\r
+Feb-26,ING-2006-GB03-KG-N90-GBP,FY27-Q4,0.006277,0.004287,0.000663,0.001327\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY25-Q2,0.009165,0.006,0.000623,0.002543\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY25-Q3,0.008773,0.00294,0.000661,0.005172\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY25-Q4,0.001469,0.002913,0.000611,-0.002055\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY26-Q1,0.010611,0.005769,0.000675,0.004167\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY26-Q2,0.0017,0.002829,0.000425,-0.001555\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY26-Q3,0.013342,0.007992,0.000578,0.004771\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY26-Q4,0.003208,0.004005,0.000679,-0.001477\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY27-Q1,0.004616,0.003927,0.000668,2.2e-05\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY27-Q2,-0.000838,0.002133,0.000675,-0.003646\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY27-Q3,0.003349,0.001194,0.000695,0.00146\r
+Aug-26,ING-2006-GB03-KG-N90-GBP,FY27-Q4,0.004586,0.002283,0.00047,0.001833\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY25-Q2,0.009212,0.006,0.000669,0.002543\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY25-Q3,0.008553,0.00294,0.000441,0.005172\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY25-Q4,0.00153,0.002913,0.000672,-0.002055\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY26-Q1,0.010456,0.005769,0.00052,0.004167\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY26-Q2,0.002137,0.002829,0.000863,-0.001555\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY26-Q3,0.010654,0.005607,0.000843,0.004203\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY26-Q4,0.003723,0.002154,0.000863,0.000706\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY27-Q1,-0.00178,0.00117,0.000609,-0.003559\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY27-Q2,0.009674,0.005376,0.000482,0.003816\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY27-Q3,-0.000274,0.003582,0.000529,-0.004385\r
+Oct-26,ING-2006-GB03-KG-N90-GBP,FY27-Q4,0.002372,0.001248,0.000585,0.00054\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY25-Q2,0.006771,0.006,0.000771,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY25-Q3,0.003777,0.00294,0.000837,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY25-Q4,0.006557,0.005865,0.000692,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY26-Q1,0.004478,0.00366,0.000819,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY26-Q2,0.002035,0.001431,0.000605,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY26-Q3,0.003776,0.003303,0.000473,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY26-Q4,0.004141,0.003504,0.000637,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY27-Q1,0.005007,0.004338,0.000669,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY27-Q2,0.005443,0.004851,0.000592,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY27-Q3,0.001133,0.000303,0.00083,0.0\r
+Nov-25,ING-2006-NL02-KG-N90-EUR,FY27-Q4,0.004268,0.003657,0.000611,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY25-Q2,0.00681,0.006,0.00081,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY25-Q3,0.003449,0.00294,0.000509,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY25-Q4,0.003484,0.002913,0.000571,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY26-Q1,0.008951,0.008343,0.000608,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY26-Q2,0.003283,0.002691,0.000592,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY26-Q3,0.007283,0.006807,0.000476,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY26-Q4,0.004902,0.004428,0.000474,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY27-Q1,0.004319,0.003498,0.000821,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY27-Q2,0.002006,0.001299,0.000707,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY27-Q3,0.000377,-0.000213,0.00059,0.0\r
+Feb-26,ING-2006-NL02-KG-N90-EUR,FY27-Q4,0.004916,0.004287,0.000629,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY25-Q2,0.0065,0.006,0.0005,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY25-Q3,0.003647,0.00294,0.000707,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY25-Q4,0.003574,0.002913,0.000661,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY26-Q1,0.006474,0.005769,0.000705,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY26-Q2,0.003473,0.002829,0.000644,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY26-Q3,0.008592,0.007992,0.0006,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY26-Q4,0.004823,0.004005,0.000818,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY27-Q1,0.004592,0.003927,0.000665,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY27-Q2,0.002581,0.002133,0.000448,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY27-Q3,0.001932,0.001194,0.000739,0.0\r
+Aug-26,ING-2006-NL02-KG-N90-EUR,FY27-Q4,0.00303,0.002283,0.000747,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY25-Q2,0.006697,0.006,0.000697,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY25-Q3,0.003587,0.00294,0.000647,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY25-Q4,0.003653,0.002913,0.00074,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY26-Q1,0.006369,0.005769,0.0006,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY26-Q2,0.003609,0.002829,0.00078,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY26-Q3,0.006169,0.005607,0.000562,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY26-Q4,0.002871,0.002154,0.000717,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY27-Q1,0.001797,0.00117,0.000627,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY27-Q2,0.005955,0.005376,0.000579,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY27-Q3,0.004397,0.003582,0.000815,0.0\r
+Oct-26,ING-2006-NL02-KG-N90-EUR,FY27-Q4,0.001793,0.001248,0.000545,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY25-Q2,0.006507,0.006,0.000507,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY25-Q3,0.003787,0.00294,0.000847,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY25-Q4,0.006559,0.005865,0.000694,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY26-Q1,0.0045,0.00366,0.00084,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY26-Q2,0.002077,0.001431,0.000646,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY26-Q3,0.003991,0.003303,0.000688,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY26-Q4,0.004102,0.003504,0.000598,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY27-Q1,0.004916,0.004338,0.000578,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY27-Q2,0.005531,0.004851,0.00068,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY27-Q3,0.000865,0.000303,0.000562,0.0\r
+Nov-25,ING-2006-DE01-KG-N60-EUR,FY27-Q4,0.004297,0.003657,0.00064,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY25-Q2,0.006801,0.006,0.000801,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY25-Q3,0.003474,0.00294,0.000534,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY25-Q4,0.003548,0.002913,0.000635,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY26-Q1,0.008918,0.008343,0.000575,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY26-Q2,0.003113,0.002691,0.000422,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY26-Q3,0.007579,0.006807,0.000772,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY26-Q4,0.005059,0.004428,0.000631,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY27-Q1,0.00425,0.003498,0.000752,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY27-Q2,0.001968,0.001299,0.000669,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY27-Q3,0.000551,-0.000213,0.000764,0.0\r
+Feb-26,ING-2006-DE01-KG-N60-EUR,FY27-Q4,0.004957,0.004287,0.00067,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY25-Q2,0.006567,0.006,0.000567,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY25-Q3,0.00369,0.00294,0.00075,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY25-Q4,0.003529,0.002913,0.000616,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY26-Q1,0.006428,0.005769,0.000659,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY26-Q2,0.003574,0.002829,0.000745,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY26-Q3,0.008713,0.007992,0.000721,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY26-Q4,0.004609,0.004005,0.000604,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY27-Q1,0.004511,0.003927,0.000584,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY27-Q2,0.002691,0.002133,0.000558,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY27-Q3,0.001909,0.001194,0.000715,0.0\r
+Aug-26,ING-2006-DE01-KG-N60-EUR,FY27-Q4,0.002835,0.002283,0.000552,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY25-Q2,0.006586,0.006,0.000586,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY25-Q3,0.003677,0.00294,0.000737,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY25-Q4,0.003458,0.002913,0.000545,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY26-Q1,0.006399,0.005769,0.00063,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY26-Q2,0.003559,0.002829,0.00073,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY26-Q3,0.006294,0.005607,0.000687,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY26-Q4,0.002834,0.002154,0.00068,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY27-Q1,0.001858,0.00117,0.000688,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY27-Q2,0.00596,0.005376,0.000584,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY27-Q3,0.004153,0.003582,0.000571,0.0\r
+Oct-26,ING-2006-DE01-KG-N60-EUR,FY27-Q4,0.001825,0.001248,0.000577,0.0\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY25-Q2,0.003512,0.006,0.001342,-0.00383\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY25-Q3,0.005334,0.00294,0.001112,0.001282\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY25-Q4,0.006498,0.005865,0.001142,-0.000509\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY26-Q1,0.001968,0.00366,0.001375,-0.003068\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY26-Q2,0.007324,0.001431,0.001064,0.004829\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY26-Q3,0.004242,0.003303,0.001251,-0.000313\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY26-Q4,-0.001992,0.003504,0.001256,-0.006752\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY27-Q1,0.00771,0.004338,0.00135,0.002022\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY27-Q2,0.004457,0.004851,0.000839,-0.001233\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY27-Q3,0.000139,0.000303,0.001399,-0.001563\r
+Nov-25,ING-2006-PL04-KG-N30-PLN,FY27-Q4,0.001756,0.003657,0.001268,-0.003169\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY25-Q2,0.003374,0.006,0.001204,-0.00383\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY25-Q3,0.005109,0.00294,0.000887,0.001282\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY25-Q4,0.002615,0.002913,0.000978,-0.001277\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY26-Q1,0.005498,0.008343,0.001124,-0.00397\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY26-Q2,0.006601,0.002691,0.000844,0.003065\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY26-Q3,0.007639,0.006807,0.001204,-0.000372\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY26-Q4,0.004416,0.004428,0.001024,-0.001036\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY27-Q1,0.003154,0.003498,0.001596,-0.00194\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY27-Q2,0.000854,0.001299,0.000986,-0.001431\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY27-Q3,0.004613,-0.000213,0.000918,0.003908\r
+Feb-26,ING-2006-PL04-KG-N30-PLN,FY27-Q4,0.003581,0.004287,0.001083,-0.001789\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY25-Q2,0.003429,0.006,0.001259,-0.00383\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY25-Q3,0.005346,0.00294,0.001124,0.001282\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY25-Q4,0.002915,0.002913,0.001278,-0.001277\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY26-Q1,0.005938,0.005769,0.00144,-0.001271\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY26-Q2,0.005359,0.002829,0.001253,0.001277\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY26-Q3,0.008622,0.007992,0.000983,-0.000353\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY26-Q4,0.00123,0.004005,0.001323,-0.004098\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY27-Q1,0.006307,0.003927,0.001301,0.001079\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY27-Q2,0.005149,0.002133,0.000982,0.002033\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY27-Q3,-0.003548,0.001194,0.001116,-0.005858\r
+Aug-26,ING-2006-PL04-KG-N30-PLN,FY27-Q4,0.007463,0.002283,0.0014,0.003779\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY25-Q2,0.003243,0.006,0.001073,-0.00383\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY25-Q3,0.005548,0.00294,0.001326,0.001282\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY25-Q4,0.00292,0.002913,0.001284,-0.001277\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY26-Q1,0.005397,0.005769,0.000899,-0.001271\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY26-Q2,0.005285,0.002829,0.00118,0.001277\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY26-Q3,0.005505,0.005607,0.001169,-0.001271\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY26-Q4,0.004584,0.002154,0.001224,0.001206\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY27-Q1,0.002468,0.00117,0.001249,4.9e-05\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY27-Q2,0.004591,0.005376,0.001068,-0.001853\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY27-Q3,0.000464,0.003582,0.00077,-0.003888\r
+Oct-26,ING-2006-PL04-KG-N30-PLN,FY27-Q4,0.002842,0.001248,0.00114,0.000453\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY25-Q2,-0.023234,0.000823,0.001877,-0.025935\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY25-Q3,-0.038899,-0.026213,0.001212,-0.013898\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY25-Q4,0.008332,0.013706,0.001343,-0.006716\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY26-Q1,0.026484,0.031555,0.001483,-0.006554\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY26-Q2,0.042142,0.012449,0.001109,0.028584\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY26-Q3,-0.012666,-0.007062,0.001541,-0.007146\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY26-Q4,0.032316,0.028141,0.00202,0.002155\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY27-Q1,0.016212,0.01582,0.001438,-0.001046\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY27-Q2,0.015732,0.013376,0.001154,0.001202\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY27-Q3,0.010108,0.001839,0.001944,0.006325\r
+Nov-25,FP-4001-MX06-TH-N60-USD,FY27-Q4,0.024049,0.017053,0.001659,0.005338\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY25-Q2,-0.023504,0.000823,0.001607,-0.025935\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY25-Q3,-0.038826,-0.026213,0.001285,-0.013898\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY25-Q4,0.006613,0.013706,0.001092,-0.008185\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY26-Q1,0.025333,0.029221,0.001274,-0.005162\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY26-Q2,0.020664,0.010141,0.001634,0.008889\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY26-Q3,-0.004074,-0.01045,0.001102,0.005274\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY26-Q4,0.033079,0.026225,0.001418,0.005436\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY27-Q1,0.008527,0.015825,0.001301,-0.008598\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY27-Q2,0.010827,0.006514,0.00161,0.002703\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY27-Q3,0.014598,0.004684,0.001322,0.008591\r
+Feb-26,FP-4001-MX06-TH-N60-USD,FY27-Q4,0.020209,0.009212,0.001739,0.009259\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY25-Q2,-0.023946,0.000823,0.001166,-0.025935\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY25-Q3,-0.038554,-0.026213,0.001557,-0.013898\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY25-Q4,0.006945,0.013706,0.001425,-0.008185\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY26-Q1,0.030419,0.029221,0.001683,-0.000484\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY26-Q2,0.025831,0.009406,0.001523,0.014902\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY26-Q3,-0.014547,-0.011559,0.002137,-0.005125\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY26-Q4,0.031438,0.022345,0.00182,0.007273\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY27-Q1,0.02315,0.014916,0.001439,0.006795\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY27-Q2,0.011948,0.007404,0.001224,0.003321\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY27-Q3,-0.000981,-0.002817,0.001916,-7.9e-05\r
+Aug-26,FP-4001-MX06-TH-N60-USD,FY27-Q4,0.007733,0.006575,0.001518,-0.00036\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY25-Q2,-0.023787,0.000823,0.001325,-0.025935\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY25-Q3,-0.038727,-0.026213,0.001384,-0.013898\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY25-Q4,0.007401,0.013706,0.00188,-0.008185\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY26-Q1,0.030391,0.029221,0.001654,-0.000484\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY26-Q2,0.025409,0.009406,0.001102,0.014902\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY26-Q3,-0.013743,-0.011559,0.001932,-0.004115\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY26-Q4,0.029825,0.023615,0.001688,0.004522\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY27-Q1,0.009106,0.008663,0.001894,-0.001451\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY27-Q2,0.007017,0.002234,0.00105,0.003733\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY27-Q3,0.007269,-0.004216,0.001402,0.010083\r
+Oct-26,FP-4001-MX06-TH-N60-USD,FY27-Q4,-0.00226,0.00085,0.001602,-0.004711\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY25-Q2,0.073219,0.000823,0.00984,0.062555\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY25-Q3,0.011207,-0.026213,0.008552,0.028868\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY25-Q4,0.047288,0.013706,0.008443,0.02514\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY26-Q1,0.061044,0.031555,0.006686,0.022802\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY26-Q2,0.043503,0.012449,0.009497,0.021557\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY26-Q3,0.032397,-0.007062,0.009739,0.029719\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY26-Q4,0.066038,0.028141,0.006085,0.031812\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY27-Q1,0.039973,0.01582,0.008751,0.015402\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY27-Q2,0.050037,0.013376,0.009484,0.027176\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY27-Q3,0.020928,0.001839,0.007239,0.011849\r
+Nov-25,FP-4001-TR05-TH-N60-TRY,FY27-Q4,0.048735,0.017053,0.007644,0.024038\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY25-Q2,0.071293,0.000823,0.007915,0.062555\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY25-Q3,0.011405,-0.026213,0.00875,0.028868\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY25-Q4,0.049889,0.013706,0.007748,0.028436\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY26-Q1,0.046135,0.029221,0.005891,0.011022\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY26-Q2,0.042794,0.010141,0.008653,0.024\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY26-Q3,0.023989,-0.01045,0.00956,0.024878\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY26-Q4,0.06532,0.026225,0.007048,0.032047\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY27-Q1,0.045051,0.015825,0.006896,0.02233\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY27-Q2,0.027479,0.006514,0.007345,0.01362\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY27-Q3,0.042771,0.004684,0.008564,0.029524\r
+Feb-26,FP-4001-TR05-TH-N60-TRY,FY27-Q4,0.043179,0.009212,0.009816,0.024151\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY25-Q2,0.071676,0.000823,0.008298,0.062555\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY25-Q3,0.013072,-0.026213,0.010418,0.028868\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY25-Q4,0.048935,0.013706,0.006793,0.028436\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY26-Q1,0.051078,0.029221,0.005935,0.015922\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY26-Q2,0.045986,0.009406,0.009011,0.027568\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY26-Q3,0.016232,-0.011559,0.008932,0.01886\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY26-Q4,0.063994,0.022345,0.007134,0.034515\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY27-Q1,0.053082,0.014916,0.009165,0.029001\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY27-Q2,0.042105,0.007404,0.008918,0.025782\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY27-Q3,0.018157,-0.002817,0.007931,0.013043\r
+Aug-26,FP-4001-TR05-TH-N60-TRY,FY27-Q4,0.033576,0.006575,0.007307,0.019693\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY25-Q2,0.072548,0.000823,0.00917,0.062555\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY25-Q3,0.009221,-0.026213,0.006567,0.028868\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY25-Q4,0.049396,0.013706,0.007255,0.028436\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY26-Q1,0.050276,0.029221,0.005133,0.015922\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY26-Q2,0.046577,0.009406,0.009603,0.027568\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY26-Q3,0.018192,-0.011559,0.006365,0.023387\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY26-Q4,0.054981,0.023615,0.005804,0.025562\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY27-Q1,0.047296,0.008663,0.006354,0.032279\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY27-Q2,0.026243,0.002234,0.00692,0.017089\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY27-Q3,0.035432,-0.004216,0.010137,0.029511\r
+Oct-26,FP-4001-TR05-TH-N60-TRY,FY27-Q4,0.014706,0.00085,0.00675,0.007106\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY25-Q2,-0.022062,0.000823,0.000771,-0.023656\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY25-Q3,-0.043915,-0.026213,0.000837,-0.018539\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY25-Q4,0.018687,0.013706,0.000692,0.004289\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY26-Q1,0.021912,0.031555,0.000819,-0.010462\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY26-Q2,0.020064,0.012449,0.000605,0.007011\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY26-Q3,-0.00521,-0.007062,0.000473,0.001379\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY26-Q4,0.034998,0.028141,0.000637,0.006219\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY27-Q1,0.019134,0.01582,0.000669,0.002645\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY27-Q2,0.013609,0.013376,0.000592,-0.00036\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY27-Q3,-6.8e-05,0.001839,0.00083,-0.002738\r
+Nov-25,FP-4001-NL02-TH-N60-EUR,FY27-Q4,0.016457,0.017053,0.000611,-0.001207\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY25-Q2,-0.022023,0.000823,0.00081,-0.023656\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY25-Q3,-0.044244,-0.026213,0.000509,-0.018539\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY25-Q4,0.015556,0.013706,0.000571,0.001279\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY26-Q1,0.025108,0.029221,0.000608,-0.004721\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY26-Q2,0.006751,0.010141,0.000592,-0.003982\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY26-Q3,-0.002962,-0.01045,0.000476,0.007011\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY26-Q4,0.030853,0.026225,0.000474,0.004154\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY27-Q1,0.013025,0.015825,0.000821,-0.003621\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY27-Q2,0.00831,0.006514,0.000707,0.001088\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY27-Q3,0.010381,0.004684,0.00059,0.005107\r
+Feb-26,FP-4001-NL02-TH-N60-EUR,FY27-Q4,0.010609,0.009212,0.000629,0.000768\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY25-Q2,-0.022333,0.000823,0.0005,-0.023656\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY25-Q3,-0.044046,-0.026213,0.000707,-0.018539\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY25-Q4,0.015646,0.013706,0.000661,0.001279\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY26-Q1,0.023546,0.029221,0.000705,-0.00638\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY26-Q2,0.013923,0.009406,0.000644,0.003873\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY26-Q3,-0.011417,-0.011559,0.0006,-0.000457\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY26-Q4,0.033129,0.022345,0.000818,0.009966\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY27-Q1,0.015468,0.014916,0.000665,-0.000112\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY27-Q2,0.014014,0.007404,0.000448,0.006163\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY27-Q3,-0.002913,-0.002817,0.000739,-0.000834\r
+Aug-26,FP-4001-NL02-TH-N60-EUR,FY27-Q4,0.008197,0.006575,0.000747,0.000875\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY25-Q2,-0.022136,0.000823,0.000697,-0.023656\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY25-Q3,-0.044106,-0.026213,0.000647,-0.018539\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY25-Q4,0.015725,0.013706,0.00074,0.001279\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY26-Q1,0.02344,0.029221,0.0006,-0.00638\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY26-Q2,0.014059,0.009406,0.00078,0.003873\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY26-Q3,-0.009074,-0.011559,0.000562,0.001923\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY26-Q4,0.028405,0.023615,0.000717,0.004073\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY27-Q1,0.011086,0.008663,0.000627,0.001795\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY27-Q2,0.001014,0.002234,0.000579,-0.001799\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY27-Q3,0.005857,-0.004216,0.000815,0.009258\r
+Oct-26,FP-4001-NL02-TH-N60-EUR,FY27-Q4,-0.004525,0.00085,0.000545,-0.00592\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY25-Q2,-0.019218,0.006081,0.000507,-0.025807\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY25-Q3,-0.031331,-0.011953,0.000847,-0.020225\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY25-Q4,-0.019552,-0.024926,0.000694,0.004679\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY26-Q1,-0.032864,-0.022291,0.00084,-0.011413\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY26-Q2,0.001049,-0.007246,0.000646,0.007648\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY26-Q3,0.009658,0.007467,0.000688,0.001504\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY26-Q4,0.011645,0.004262,0.000598,0.006785\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY27-Q1,0.00272,-0.000743,0.000578,0.002885\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY27-Q2,0.002274,0.001987,0.00068,-0.000392\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY27-Q3,-0.007046,-0.004621,0.000562,-0.002987\r
+Nov-25,FP-4002-DE01-TH-N90-EUR,FY27-Q4,-0.003826,-0.003149,0.00064,-0.001316\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY25-Q2,-0.018925,0.006081,0.000801,-0.025807\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY25-Q3,-0.031644,-0.011953,0.000534,-0.020225\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY25-Q4,-0.022895,-0.024926,0.000635,0.001395\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY26-Q1,-0.026865,-0.022291,0.000575,-0.00515\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY26-Q2,-0.006816,-0.002894,0.000422,-0.004344\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY26-Q3,0.017935,0.009515,0.000772,0.007649\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,0.024212,0.019049,0.000631,0.004532\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY27-Q1,0.011324,0.014523,0.000752,-0.00395\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY27-Q2,0.007923,0.006066,0.000669,0.001187\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY27-Q3,0.015936,0.0096,0.000764,0.005572\r
+Feb-26,FP-4002-DE01-TH-N90-EUR,FY27-Q4,0.005454,0.003947,0.00067,0.000838\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY25-Q2,-0.019158,0.006081,0.000567,-0.025807\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY25-Q3,-0.031427,-0.011953,0.00075,-0.020225\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY25-Q4,-0.022914,-0.024926,0.000616,0.001395\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY26-Q1,-0.028592,-0.022291,0.000659,-0.00696\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY26-Q2,0.002077,-0.002894,0.000745,0.004225\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY26-Q3,0.011854,0.011632,0.000721,-0.000499\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,0.025739,0.014263,0.000604,0.010872\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY27-Q1,0.009773,0.009311,0.000584,-0.000123\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY27-Q2,0.003337,-0.003943,0.000558,0.006723\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY27-Q3,0.003899,0.004094,0.000715,-0.00091\r
+Aug-26,FP-4002-DE01-TH-N90-EUR,FY27-Q4,4.1e-05,-0.001465,0.000552,0.000954\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY25-Q2,-0.019139,0.006081,0.000586,-0.025807\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY25-Q3,-0.031441,-0.011953,0.000737,-0.020225\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY25-Q4,-0.022985,-0.024926,0.000545,0.001395\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q1,-0.028621,-0.022291,0.00063,-0.00696\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q2,0.002061,-0.002894,0.00073,0.004225\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q3,0.014417,0.011632,0.000687,0.002098\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,0.019386,0.014263,0.00068,0.004443\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY27-Q1,0.014448,0.011801,0.000688,0.001958\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY27-Q2,0.01324,0.014618,0.000584,-0.001962\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY27-Q3,0.02487,0.014199,0.000571,0.010099\r
+Oct-26,FP-4002-DE01-TH-N90-EUR,FY27-Q4,0.0101,0.015981,0.000577,-0.006458\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY25-Q2,-0.025714,0.006081,0.001342,-0.033137\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY25-Q3,-0.028588,-0.011953,0.001112,-0.017747\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY25-Q4,-0.020131,-0.024926,0.001142,0.003653\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY26-Q1,-0.038347,-0.022291,0.001375,-0.017432\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY26-Q2,0.011248,-0.007246,0.001064,0.01743\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY26-Q3,0.009595,0.007467,0.001251,0.000877\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY26-Q4,-0.001354,0.004262,0.001256,-0.006871\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY27-Q1,0.007556,-0.000743,0.00135,0.006949\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY27-Q2,-3e-05,0.001987,0.000839,-0.002856\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY27-Q3,-0.009319,-0.004621,0.001399,-0.006097\r
+Nov-25,FP-4002-PL04-TH-N60-PLN,FY27-Q4,-0.009522,-0.003149,0.001268,-0.007641\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY25-Q2,-0.025852,0.006081,0.001204,-0.033137\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY25-Q3,-0.028813,-0.011953,0.000887,-0.017747\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY25-Q4,-0.025111,-0.024926,0.000978,-0.001164\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY26-Q1,-0.034188,-0.022291,0.001124,-0.013021\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY26-Q2,-0.000307,-0.002894,0.000844,0.001742\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY26-Q3,0.017613,0.009515,0.001204,0.006894\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY26-Q4,0.022518,0.019049,0.001024,0.002445\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY27-Q1,0.008314,0.014523,0.001596,-0.007804\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY27-Q2,0.005372,0.006066,0.000986,-0.001681\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY27-Q3,0.023978,0.0096,0.000918,0.01346\r
+Feb-26,FP-4002-PL04-TH-N60-PLN,FY27-Q4,0.002285,0.003947,0.001083,-0.002745\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY25-Q2,-0.025797,0.006081,0.001259,-0.033137\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY25-Q3,-0.028576,-0.011953,0.001124,-0.017747\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY25-Q4,-0.024811,-0.024926,0.001278,-0.001164\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY26-Q1,-0.030324,-0.022291,0.00144,-0.009473\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY26-Q2,0.005156,-0.002894,0.001253,0.006797\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY26-Q3,0.01141,0.011632,0.000983,-0.001204\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY26-Q4,0.018114,0.014263,0.001323,0.002528\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY27-Q1,0.012647,0.009311,0.001301,0.002035\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY27-Q2,0.007874,-0.003943,0.000982,0.010835\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY27-Q3,-0.007398,0.004094,0.001116,-0.012608\r
+Aug-26,FP-4002-PL04-TH-N60-PLN,FY27-Q4,0.00846,-0.001465,0.0014,0.008525\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY25-Q2,-0.025983,0.006081,0.001073,-0.033137\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY25-Q3,-0.028374,-0.011953,0.001326,-0.017747\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY25-Q4,-0.024806,-0.024926,0.001284,-0.001164\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY26-Q1,-0.030865,-0.022291,0.000899,-0.009473\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY26-Q2,0.005083,-0.002894,0.00118,0.006797\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY26-Q3,0.012347,0.011632,0.001169,-0.000453\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY26-Q4,0.02236,0.014263,0.001224,0.006874\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY27-Q1,0.015107,0.011801,0.001249,0.002057\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY27-Q2,0.01003,0.014618,0.001068,-0.005657\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY27-Q3,0.017163,0.014199,0.00077,0.002193\r
+Oct-26,FP-4002-PL04-TH-N60-PLN,FY27-Q4,0.01156,0.015981,0.00114,-0.005561\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY25-Q2,-0.020334,0.006081,0.001877,-0.028292\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY25-Q3,-0.025902,-0.011953,0.001212,-0.015161\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY25-Q4,-0.03091,-0.024926,0.001343,-0.007327\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY26-Q1,-0.027959,-0.022291,0.001483,-0.00715\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY26-Q2,0.025046,-0.007246,0.001109,0.031183\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY26-Q3,0.001213,0.007467,0.001541,-0.007795\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY26-Q4,0.008632,0.004262,0.00202,0.002351\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY27-Q1,-0.000446,-0.000743,0.001438,-0.001141\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY27-Q2,0.004452,0.001987,0.001154,0.001311\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY27-Q3,0.004223,-0.004621,0.001944,0.0069\r
+Nov-25,FP-4002-MX06-TH-N60-MXN,FY27-Q4,0.004333,-0.003149,0.001659,0.005823\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY25-Q2,-0.020604,0.006081,0.001607,-0.028292\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY25-Q3,-0.025829,-0.011953,0.001285,-0.015161\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY25-Q4,-0.032763,-0.024926,0.001092,-0.008929\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY26-Q1,-0.026648,-0.022291,0.001274,-0.005631\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY26-Q2,0.008437,-0.002894,0.001634,0.009698\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY26-Q3,0.01637,0.009515,0.001102,0.005753\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY26-Q4,0.026398,0.019049,0.001418,0.00593\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY27-Q1,0.006443,0.014523,0.001301,-0.00938\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY27-Q2,0.010625,0.006066,0.00161,0.002949\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY27-Q3,0.020295,0.0096,0.001322,0.009373\r
+Feb-26,FP-4002-MX06-TH-N60-MXN,FY27-Q4,0.015786,0.003947,0.001739,0.0101\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY25-Q2,-0.021045,0.006081,0.001166,-0.028292\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY25-Q3,-0.025557,-0.011953,0.001557,-0.015161\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY25-Q4,-0.03243,-0.024926,0.001425,-0.008929\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY26-Q1,-0.021137,-0.022291,0.001683,-0.000528\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY26-Q2,0.014886,-0.002894,0.001523,0.016257\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY26-Q3,0.008178,0.011632,0.002137,-0.005591\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY26-Q4,0.024017,0.014263,0.00182,0.007934\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY27-Q1,0.018163,0.009311,0.001439,0.007413\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY27-Q2,0.000903,-0.003943,0.001224,0.003622\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY27-Q3,0.005923,0.004094,0.001916,-8.6e-05\r
+Aug-26,FP-4002-MX06-TH-N60-MXN,FY27-Q4,-0.000341,-0.001465,0.001518,-0.000393\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY25-Q2,-0.020887,0.006081,0.001325,-0.028292\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY25-Q3,-0.02573,-0.011953,0.001384,-0.015161\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY25-Q4,-0.031975,-0.024926,0.00188,-0.008929\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY26-Q1,-0.021165,-0.022291,0.001654,-0.000528\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY26-Q2,0.014464,-0.002894,0.001102,0.016257\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY26-Q3,0.009074,0.011632,0.001932,-0.00449\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY26-Q4,0.020883,0.014263,0.001688,0.004933\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY27-Q1,0.012113,0.011801,0.001894,-0.001583\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY27-Q2,0.019741,0.014618,0.00105,0.004072\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY27-Q3,0.026601,0.014199,0.001402,0.011\r
+Oct-26,FP-4002-MX06-TH-N60-MXN,FY27-Q4,0.012443,0.015981,0.001602,-0.005139\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY25-Q2,-0.014376,0.006081,0.000483,-0.02094\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY25-Q3,-0.021682,-0.011953,0.0005,-0.010229\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY25-Q4,-0.029557,-0.024926,0.00084,-0.005471\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY26-Q1,-0.02264,-0.022291,0.000678,-0.001027\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY26-Q2,0.004613,-0.007246,0.00064,0.011219\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY26-Q3,0.019714,0.007467,0.000679,0.011568\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY26-Q4,0.005992,0.004262,0.000735,0.000995\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY27-Q1,0.007779,-0.000743,0.00054,0.007982\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY27-Q2,-0.009765,0.001987,0.000605,-0.012356\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY27-Q3,-0.002893,-0.004621,0.000448,0.00128\r
+Nov-25,FP-4002-GB03-TH-N60-GBP,FY27-Q4,-0.000687,-0.003149,0.000572,0.00189\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY25-Q2,-0.01419,0.006081,0.000669,-0.02094\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY25-Q3,-0.021735,-0.011953,0.000446,-0.010229\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY25-Q4,-0.027199,-0.024926,0.000451,-0.002724\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY26-Q1,-0.019426,-0.022291,0.000429,0.002436\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY26-Q2,-0.002387,-0.002894,0.000649,-0.000142\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY26-Q3,0.02454,0.009515,0.000441,0.014584\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY26-Q4,0.01371,0.019049,0.000716,-0.006056\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY27-Q1,0.015388,0.014523,0.000733,0.000132\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY27-Q2,0.003839,0.006066,0.000611,-0.002838\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY27-Q3,0.019409,0.0096,0.000498,0.009311\r
+Feb-26,FP-4002-GB03-TH-N60-GBP,FY27-Q4,0.008104,0.003947,0.000663,0.003495\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY25-Q2,-0.014236,0.006081,0.000623,-0.02094\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY25-Q3,-0.021521,-0.011953,0.000661,-0.010229\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY25-Q4,-0.027039,-0.024926,0.000611,-0.002724\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY26-Q1,-0.02034,-0.022291,0.000675,0.001277\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY26-Q2,-0.001374,-0.002894,0.000425,0.001095\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY26-Q3,0.021246,0.011632,0.000578,0.009036\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY26-Q4,0.022807,0.014263,0.000679,0.007865\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY27-Q1,0.0099,0.009311,0.000668,-7.9e-05\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY27-Q2,-0.00392,-0.003943,0.000675,-0.000651\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY27-Q3,0.006794,0.004094,0.000695,0.002006\r
+Aug-26,FP-4002-GB03-TH-N60-GBP,FY27-Q4,0.00363,-0.001465,0.00047,0.004625\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY25-Q2,-0.01419,0.006081,0.000669,-0.02094\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY25-Q3,-0.021741,-0.011953,0.000441,-0.010229\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY25-Q4,-0.026978,-0.024926,0.000672,-0.002724\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY26-Q1,-0.020494,-0.022291,0.00052,0.001277\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY26-Q2,-0.000936,-0.002894,0.000863,0.001095\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY26-Q3,0.023009,0.011632,0.000843,0.010534\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY26-Q4,0.020993,0.014263,0.000863,0.005866\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY27-Q1,0.007228,0.011801,0.000609,-0.005182\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY27-Q2,0.020745,0.014618,0.000482,0.005645\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY27-Q3,0.015911,0.014199,0.000529,0.001182\r
+Oct-26,FP-4002-GB03-TH-N60-GBP,FY27-Q4,0.011176,0.015981,0.000585,-0.00539\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-5009-NL02-TH-N30-EUR,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q4,0.003846,0.0,0.0,0.0\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY25-Q2,0.070076,0.003367,0.00984,0.056869\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY25-Q3,0.026435,-0.008361,0.008552,0.026244\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY25-Q4,0.021547,-0.009751,0.008443,0.022854\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY26-Q1,0.019938,-0.007478,0.006686,0.020729\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY26-Q2,0.031538,0.002444,0.009497,0.019597\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY26-Q3,0.03907,0.002313,0.009739,0.027018\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY26-Q4,0.03741,0.002405,0.006085,0.02892\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY27-Q1,0.022267,-0.000485,0.008751,0.014002\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY27-Q2,0.034868,0.000678,0.009484,0.024705\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY27-Q3,0.01894,0.000929,0.007239,0.010772\r
+Nov-25,PKG-5005-TR05-TH-N30-TRY,FY27-Q4,0.03161,0.002112,0.007644,0.021853\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q2,0.068151,0.003367,0.007915,0.056869\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q3,0.026633,-0.008361,0.00875,0.026244\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q4,0.023848,-0.009751,0.007748,0.025851\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q1,0.01013,-0.005782,0.005891,0.01002\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q2,0.032631,0.00216,0.008653,0.021818\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q3,0.035539,0.003362,0.00956,0.022617\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q4,0.041376,0.005195,0.007048,0.029134\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q1,0.026103,-0.001093,0.006896,0.0203\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q2,0.020419,0.000692,0.007345,0.012382\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q3,0.040595,0.005192,0.008564,0.02684\r
+Feb-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q4,0.030737,-0.001034,0.009816,0.021955\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q2,0.068533,0.003367,0.008298,0.056869\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q3,0.0283,-0.008361,0.010418,0.026244\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q4,0.022893,-0.009751,0.006793,0.025851\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q1,0.014628,-0.005782,0.005935,0.014474\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q2,0.035711,0.001638,0.009011,0.025062\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q3,0.031674,0.005597,0.008932,0.017146\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q4,0.040812,0.002301,0.007134,0.031377\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q1,0.039983,0.004454,0.009165,0.026365\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q2,0.028629,-0.003728,0.008918,0.023439\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q3,0.016597,-0.003191,0.007931,0.011857\r
+Aug-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q4,0.02375,-0.00146,0.007307,0.017903\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q2,0.069405,0.003367,0.00917,0.056869\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q3,0.024449,-0.008361,0.006567,0.026244\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY25-Q4,0.023355,-0.009751,0.007255,0.025851\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q1,0.013826,-0.005782,0.005133,0.014474\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q2,0.036303,0.001638,0.009603,0.025062\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q3,0.033223,0.005597,0.006365,0.021261\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY26-Q4,0.033424,0.004382,0.005804,0.023239\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q1,0.038266,0.002567,0.006354,0.029345\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q2,0.020441,-0.002015,0.00692,0.015536\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q3,0.038759,0.001794,0.010137,0.026829\r
+Oct-26,PKG-5005-TR05-TH-N30-TRY,FY27-Q4,0.01172,-0.001489,0.00675,0.00646\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY25-Q2,-0.022905,0.003367,0.001342,-0.027614\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY25-Q3,-0.022038,-0.008361,0.001112,-0.014789\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY25-Q4,-0.005564,-0.009751,0.001142,0.003044\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY26-Q1,-0.020629,-0.007478,0.001375,-0.014526\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY26-Q2,0.018033,0.002444,0.001064,0.014525\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY26-Q3,0.004295,0.002313,0.001251,0.000731\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,-0.002066,0.002405,0.001256,-0.005726\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,0.006655,-0.000485,0.00135,0.005791\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY27-Q2,-0.000863,0.000678,0.000839,-0.00238\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY27-Q3,-0.002753,0.000929,0.001399,-0.00508\r
+Nov-25,PKG-5005-PL04-TH-N90-PLN,FY27-Q4,-0.002987,0.002112,0.001268,-0.006367\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q2,-0.023043,0.003367,0.001204,-0.027614\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q3,-0.022264,-0.008361,0.000887,-0.014789\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q4,-0.009742,-0.009751,0.000978,-0.00097\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q1,-0.015508,-0.005782,0.001124,-0.010851\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q2,0.004456,0.00216,0.000844,0.001452\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q3,0.010312,0.003362,0.001204,0.005745\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,0.008256,0.005195,0.001024,0.002037\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,-0.006001,-0.001093,0.001596,-0.006503\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q2,0.000278,0.000692,0.000986,-0.0014\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q3,0.017326,0.005192,0.000918,0.011217\r
+Feb-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q4,-0.002238,-0.001034,0.001083,-0.002288\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q2,-0.022988,0.003367,0.001259,-0.027614\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q3,-0.022026,-0.008361,0.001124,-0.014789\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q4,-0.009442,-0.009751,0.001278,-0.00097\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q1,-0.012236,-0.005782,0.00144,-0.007894\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q2,0.008555,0.001638,0.001253,0.005664\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q3,0.005576,0.005597,0.000983,-0.001003\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,0.00573,0.002301,0.001323,0.002106\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,0.007451,0.004454,0.001301,0.001696\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q2,0.006283,-0.003728,0.000982,0.009029\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q3,-0.012582,-0.003191,0.001116,-0.010506\r
+Aug-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q4,0.007044,-0.00146,0.0014,0.007104\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q2,-0.023174,0.003367,0.001073,-0.027614\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q3,-0.021824,-0.008361,0.001326,-0.014789\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY25-Q4,-0.009437,-0.009751,0.001284,-0.00097\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q1,-0.012777,-0.005782,0.000899,-0.007894\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q2,0.008482,0.001638,0.00118,0.005664\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q3,0.006388,0.005597,0.001169,-0.000378\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,0.011333,0.004382,0.001224,0.005728\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,0.00553,0.002567,0.001249,0.001714\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q2,-0.00566,-0.002015,0.001068,-0.004714\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q3,0.004391,0.001794,0.00077,0.001828\r
+Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q4,-0.004983,-0.001489,0.00114,-0.004634\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY25-Q4,-0.00396,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY26-Q1,0.002001,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY26-Q2,0.003981,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY26-Q3,0.00394,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY26-Q4,0.003901,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001931,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003843,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003805,0.0,0.0,0.0\r
+Nov-25,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003768,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q1,0.002122,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q2,0.004223,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q3,0.00418,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q4,0.004138,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.002049,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.004077,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.004037,0.0,0.0,0.0\r
+Feb-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003998,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q3,0.00415,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q4,0.004108,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.002034,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.004047,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.004008,0.0,0.0,0.0\r
+Aug-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003969,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q2,-0.004,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q3,-0.00404,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY25-Q4,-0.004082,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q1,0.002062,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q2,0.004103,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q3,0.004061,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY26-Q4,0.003981,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
+Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
+`,g=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -6399,21 +6233,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,x=`currency,eu_segment\r
+`,_=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,S=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,v=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,C=`category,min_dev,max_dev\r
+`,y=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,w=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,b=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -7566,7 +7400,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,T=`cycle,key,quarter,forecast_volume\r
+`,x=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -9751,7 +9585,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,E=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,S=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -10040,615 +9874,96 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,D=`category,percentage\r
+`,C=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,O=`cycle,model,quarter,item,value\r
-Oct-26,AL-DE,FY26-Q4,Energy,0.02\r
-Oct-26,AL-DE,FY27-Q1,Energy,0.02\r
-Oct-26,AL-GB,FY26-Q4,Energy,0.02\r
-Oct-26,AL-GB,FY27-Q1,Energy,0.02\r
-Oct-26,AL-MX,FY26-Q4,Energy,0.02\r
-Oct-26,AL-MX,FY27-Q1,Energy,0.02\r
-Oct-26,AL-NL,FY26-Q4,Energy,0.02\r
-Oct-26,AL-NL,FY27-Q1,Energy,0.02\r
-Oct-26,AL-PL,FY26-Q4,Energy,0.02\r
-Oct-26,AL-PL,FY27-Q1,Energy,0.02\r
-Oct-26,AL-TR,FY26-Q4,Energy,0.02\r
-Oct-26,AL-TR,FY27-Q1,Energy,0.02\r
-Oct-26,PET-DE,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-DE,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-DE,FY27-Q2,PET resin,0.015\r
-Oct-26,PET-GB,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-GB,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-GB,FY27-Q2,PET resin,0.015\r
-Oct-26,PET-MX,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-MX,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-MX,FY27-Q2,PET resin,0.015\r
-Oct-26,PET-NL,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-NL,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-NL,FY27-Q2,PET resin,0.015\r
-Oct-26,PET-PL,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-PL,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-PL,FY27-Q2,PET resin,0.015\r
-Oct-26,PET-TR,FY26-Q4,PET resin,0.015\r
-Oct-26,PET-TR,FY27-Q1,PET resin,0.015\r
-Oct-26,PET-TR,FY27-Q2,PET resin,0.015\r
-`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,model,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
-PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,AL-GB,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
-PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,AL-TR,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
-PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,AL-DE,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
-PKG-1002-PL04-TH-N90-USD,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,USD,PLN,Supplier 10,S010,,AL-PL,PAM-PKG-1002-PL04-TH,2022-03-15,CANS,MUC-CAN,False\r
-PKG-1002-GB03-TH-N90-USD,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,USD,GBP,Supplier 15,S015,,AL-GB,PAM-PKG-1002-GB03-TH,2021-02-15,CANS,MUC-CAN,False\r
-PKG-1003-PL04-TH-N90-PLN,PKG-1003,PKG-1003 PET preform 25g,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 13,S013,,PET-PL,PAM-PKG-1003-PL04-TH,2019-07-15,PET,MUC-PET,False\r
-PKG-1003-TR05-TH-N30-TRY,PKG-1003,PKG-1003 PET preform 25g,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 05,S005,,PET-TR,PAM-PKG-1003-TR05-TH,2015-12-15,PET,MUC-PET,False\r
-PKG-1004-PL04-TH-N30-PLN,PKG-1004,PKG-1004 PET preform 38g,Packaging,PL04 Poznań plant,Poland,PL,TH,N30,PLN,PLN,Supplier 04,S004,,PET-PL,PAM-PKG-1004-PL04-TH,2022-11-15,PET,MUC-PET,False\r
-PKG-1004-NL02-TH-N90-EUR,PKG-1004,PKG-1004 PET preform 38g,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N90,EUR,EUR,Supplier 13,S013,,PET-NL,PAM-PKG-1004-NL02-TH,2019-09-15,PET,MUC-PET,False\r
-PKG-1004-MX06-TH-N60-MXN,PKG-1004,PKG-1004 PET preform 38g,Packaging,MX06 Monterrey plant,Mexico,MX,TH,N60,MXN,MXN,Supplier 10,S010,,PET-MX,PAM-PKG-1004-MX06-TH,2019-01-15,PET,MUC-PET,False\r
-PKG-1005-TR05-TH-N30-TRY,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PE-TR,PAM-PKG-1005-TR05-TH,2022-09-15,CLOSURES,MUC-CLO,False\r
-PKG-1005-PL04-TH-N90-PLN,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PE-PL,PAM-PKG-1005-PL04-TH,2020-08-15,CLOSURES,MUC-CLO,False\r
-PKG-1005-GB03-TH-N90-GBP,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 06,S006,,PE-GB,PAM-PKG-1005-GB03-TH,2021-12-15,CLOSURES,MUC-CLO,False\r
-PKG-1006-GB03-TH-N90-GBP,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 14,S014,,GLASS-GB,PAM-PKG-1006-GB03-TH,2017-08-15,GLASS,MUC-GLA,False\r
-PKG-1006-DE01-TH-N90-EUR,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 03,S003,,GLASS-DE,PAM-PKG-1006-DE01-TH,2018-04-15,GLASS,MUC-GLA,False\r
-PKG-1006-NL02-TH-N60-EUR,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N60,EUR,EUR,Supplier 12,S012,,GLASS-NL,PAM-PKG-1006-NL02-TH,2017-01-15,GLASS,MUC-GLA,False\r
-PKG-1007-MX06-KG-N60-MXN,PKG-1007,PKG-1007 Shrink film,Packaging,MX06 Monterrey plant,Mexico,MX,KG,N60,MXN,MXN,Supplier 05,S005,,PE-MX,PAM-PKG-1007-MX06-KG,2019-02-15,SECONDAR,MUC-SEC,False\r
-PKG-1007-NL02-KG-N90-EUR,PKG-1007,PKG-1007 Shrink film,Packaging,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 10,S010,,PE-NL,PAM-PKG-1007-NL02-KG,2021-07-15,SECONDAR,MUC-SEC,False\r
-PKG-1007-TR05-KG-N30-TRY,PKG-1007,PKG-1007 Shrink film,Packaging,TR05 Izmir plant,Türkiye,TR,KG,N30,TRY,TRY,Supplier 04,S004,,PE-TR,PAM-PKG-1007-TR05-KG,2021-02-15,SECONDAR,MUC-SEC,False\r
-PKG-1008-DE01-TH-N60-EUR,PKG-1008,PKG-1008 Carton tray 24-pack,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N60,EUR,EUR,Supplier 11,S011,,PAPER-DE,PAM-PKG-1008-DE01-TH,2019-08-15,SECONDAR,MUC-SEC,False\r
-PKG-1008-TR05-TH-N90-TRY,PKG-1008,PKG-1008 Carton tray 24-pack,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAPER-TR,PAM-PKG-1008-TR05-TH,2017-10-15,SECONDAR,MUC-SEC,False\r
-PKG-1009-NL02-TH-N30-EUR,PKG-1009,PKG-1009 Wrap-around label,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N30,EUR,EUR,Supplier 06,S006,,PAPER-NL,PAM-PKG-1009-NL02-TH,2015-11-15,LABELS,MUC-LAB,False\r
-PKG-1009-DE01-TH-N90-EUR,PKG-1009,PKG-1009 Wrap-around label,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 07,S007,,PAPER-DE,PAM-PKG-1009-DE01-TH,2022-12-15,LABELS,MUC-LAB,False\r
-PKG-1009-PL04-TH-N30-PLN,PKG-1009,PKG-1009 Wrap-around label,Packaging,PL04 Poznań plant,Poland,PL,TH,N30,PLN,PLN,Supplier 17,S017,,PAPER-PL,PAM-PKG-1009-PL04-TH,2017-03-15,LABELS,MUC-LAB,False\r
-PKG-1009-TR05-TH-N90-TRY,PKG-1009,PKG-1009 Wrap-around label,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 14,S014,,PAPER-TR,PAM-PKG-1009-TR05-TH,2016-07-15,LABELS,MUC-LAB,False\r
-PKG-1010-PL04-EA-N30-PLN,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,PL04 Poznań plant,Poland,PL,EA,N30,PLN,PLN,Supplier 11,S011,,,PAM-PKG-1010-PL04-EA,2022-08-15,SECONDAR,MUC-SEC,False\r
-PKG-1010-GB03-EA-N30-GBP,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,GB03 Leeds plant,United Kingdom,GB,EA,N30,GBP,GBP,Supplier 07,S007,,,PAM-PKG-1010-GB03-EA,2018-01-15,SECONDAR,MUC-SEC,False\r
-PKG-1010-MX06-EA-N60-MXN,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,MX06 Monterrey plant,Mexico,MX,EA,N60,MXN,MXN,Supplier 18,S018,,,PAM-PKG-1010-MX06-EA,2017-01-15,SECONDAR,MUC-SEC,False\r
-ING-2001-TR05-KG-N90-TRY,ING-2001,ING-2001 Crystal sugar,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N90,TRY,TRY,Supplier 07,S007,,SUGAR-TR,PAM-ING-2001-TR05-KG,2019-10-15,SWEETENE,MUC-SWE,False\r
-ING-2001-NL02-KG-N60-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 06,S006,,SUGAR-NL,PAM-ING-2001-NL02-KG,2016-11-15,SWEETENE,MUC-SWE,False\r
-ING-2001-NL02-KG-N90-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 06,S006,,SUGAR-NL,PAM-ING-2001-NL02-KG,2016-09-15,SWEETENE,MUC-SWE,False\r
-ING-2001-DE01-KG-N60-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 03,S003,,SUGAR-DE,PAM-ING-2001-DE01-KG,2015-07-15,SWEETENE,MUC-SWE,False\r
-ING-2001-DE01-KG-N90-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N90,EUR,EUR,Supplier 03,S003,,SUGAR-DE,PAM-ING-2001-DE01-KG,2015-01-15,SWEETENE,MUC-SWE,False\r
-ING-2001-GB03-KG-N90-GBP,ING-2001,ING-2001 Crystal sugar,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 12,S012,,SUGAR-GB,PAM-ING-2001-GB03-KG,2020-08-15,SWEETENE,MUC-SWE,False\r
-ING-2002-GB03-KG-N90-GBP,ING-2002,ING-2002 HFCS 55,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 04,S004,,CORN-GB,PAM-ING-2002-GB03-KG,2020-09-15,SWEETENE,MUC-SWE,False\r
-ING-2002-TR05-KG-N60-TRY,ING-2002,ING-2002 HFCS 55,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N60,TRY,TRY,Supplier 01,S001,,CORN-TR,PAM-ING-2002-TR05-KG,2019-12-15,SWEETENE,MUC-SWE,False\r
-ING-2002-TR05-KG-N90-TRY,ING-2002,ING-2002 HFCS 55,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N90,TRY,TRY,Supplier 01,S001,,CORN-TR,PAM-ING-2002-TR05-KG,2016-05-15,SWEETENE,MUC-SWE,False\r
-ING-2002-NL02-KG-N90-EUR,ING-2002,ING-2002 HFCS 55,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 07,S007,,CORN-NL,PAM-ING-2002-NL02-KG,2015-12-15,SWEETENE,MUC-SWE,False\r
-ING-2003-NL02-KG-N60-EUR,ING-2003,ING-2003 Orange juice concentrate,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 10,S010,,OJ-NL,PAM-ING-2003-NL02-KG,2015-07-15,JUICES,MUC-JUI,False\r
-ING-2003-TR05-KG-N60-USD,ING-2003,ING-2003 Orange juice concentrate,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N60,USD,TRY,Supplier 05,S005,,OJ-TR,PAM-ING-2003-TR05-KG,2017-09-15,JUICES,MUC-JUI,False\r
-ING-2004-PL04-KG-N30-PLN,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,PL04 Poznań plant,Poland,PL,KG,N30,PLN,PLN,Supplier 01,S001,,,PAM-ING-2004-PL04-KG,2019-09-15,JUICES,MUC-JUI,False\r
-ING-2004-GB03-KG-N90-GBP,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 03,S003,,,PAM-ING-2004-GB03-KG,2017-09-15,JUICES,MUC-JUI,False\r
-ING-2004-NL02-KG-N60-EUR,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 11,S011,,,PAM-ING-2004-NL02-KG,2020-01-15,JUICES,MUC-JUI,False\r
-ING-2004-DE01-KG-N60-EUR,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 02,S002,,,PAM-ING-2004-DE01-KG,2018-11-15,JUICES,MUC-JUI,False\r
-ING-2005-MX06-KG-N90-MXN,ING-2005,ING-2005 Citric acid,Food Ingredients,MX06 Monterrey plant,Mexico,MX,KG,N90,MXN,MXN,Supplier 09,S009,,,PAM-ING-2005-MX06-KG,2020-04-15,ACIDS,MUC-ACI,False\r
-ING-2005-GB03-KG-N60-GBP,ING-2005,ING-2005 Citric acid,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N60,GBP,GBP,Supplier 10,S010,,,PAM-ING-2005-GB03-KG,2018-03-15,ACIDS,MUC-ACI,False\r
-ING-2005-NL02-KG-N60-EUR,ING-2005,ING-2005 Citric acid,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 17,S017,,,PAM-ING-2005-NL02-KG,2021-01-15,ACIDS,MUC-ACI,False\r
-ING-2006-GB03-KG-N90-GBP,ING-2006,ING-2006 CO2 liquid,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 07,S007,,CO2-GB,PAM-ING-2006-GB03-KG,2019-10-15,GASES,MUC-GAS,False\r
-ING-2006-NL02-KG-N90-EUR,ING-2006,ING-2006 CO2 liquid,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 06,S006,,CO2-NL,PAM-ING-2006-NL02-KG,2016-02-15,GASES,MUC-GAS,False\r
-ING-2006-DE01-KG-N60-EUR,ING-2006,ING-2006 CO2 liquid,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 02,S002,,CO2-DE,PAM-ING-2006-DE01-KG,2018-03-15,GASES,MUC-GAS,False\r
-ING-2006-PL04-KG-N30-PLN,ING-2006,ING-2006 CO2 liquid,Food Ingredients,PL04 Poznań plant,Poland,PL,KG,N30,PLN,PLN,Supplier 13,S013,,CO2-PL,PAM-ING-2006-PL04-KG,2018-12-15,GASES,MUC-GAS,False\r
-ING-2007-GB03-KG-N90-GBP,ING-2007,ING-2007 Sucralose,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 17,S017,,,PAM-ING-2007-GB03-KG,2015-03-15,SWEETENE,MUC-SWE,False\r
-ING-2007-TR05-KG-N30-TRY,ING-2007,ING-2007 Sucralose,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N30,TRY,TRY,Supplier 17,S017,,,PAM-ING-2007-TR05-KG,2015-06-15,SWEETENE,MUC-SWE,False\r
-ING-2007-NL02-KG-N90-EUR,ING-2007,ING-2007 Sucralose,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 08,S008,,,PAM-ING-2007-NL02-KG,2017-02-15,SWEETENE,MUC-SWE,False\r
-FF-3001-DE01-L-N60-EUR,FF-3001,FF-3001 Cola flavour concentrate,F&F,DE01 Mönchengladbach plant,Germany,DE,L,N60,EUR,EUR,Supplier 12,S012,,,PAM-FF-3001-DE01-L,2022-08-15,FLAVOURS,MUC-FLA,False\r
-FF-3001-PL04-L-N90-PLN,FF-3001,FF-3001 Cola flavour concentrate,F&F,PL04 Poznań plant,Poland,PL,L,N90,PLN,PLN,Supplier 12,S012,,,PAM-FF-3001-PL04-L,2016-02-15,FLAVOURS,MUC-FLA,False\r
-FF-3001-GB03-L-N60-GBP,FF-3001,FF-3001 Cola flavour concentrate,F&F,GB03 Leeds plant,United Kingdom,GB,L,N60,GBP,GBP,Supplier 08,S008,,,PAM-FF-3001-GB03-L,2017-06-15,FLAVOURS,MUC-FLA,False\r
-FF-3001-TR05-L-N90-TRY,FF-3001,FF-3001 Cola flavour concentrate,F&F,TR05 Izmir plant,Türkiye,TR,L,N90,TRY,TRY,Supplier 16,S016,,,PAM-FF-3001-TR05-L,2021-06-15,FLAVOURS,MUC-FLA,False\r
-FF-3002-GB03-L-N60-GBP,FF-3002,FF-3002 Lemon-lime flavour,F&F,GB03 Leeds plant,United Kingdom,GB,L,N60,GBP,GBP,Supplier 15,S015,,,PAM-FF-3002-GB03-L,2017-07-15,FLAVOURS,MUC-FLA,False\r
-FF-3002-MX06-L-N60-MXN,FF-3002,FF-3002 Lemon-lime flavour,F&F,MX06 Monterrey plant,Mexico,MX,L,N60,MXN,MXN,Supplier 18,S018,,,PAM-FF-3002-MX06-L,2019-04-15,FLAVOURS,MUC-FLA,False\r
-FF-3002-PL04-L-N60-PLN,FF-3002,FF-3002 Lemon-lime flavour,F&F,PL04 Poznań plant,Poland,PL,L,N60,PLN,PLN,Supplier 15,S015,,,PAM-FF-3002-PL04-L,2021-07-15,FLAVOURS,MUC-FLA,False\r
-FF-3002-TR05-L-N60-TRY,FF-3002,FF-3002 Lemon-lime flavour,F&F,TR05 Izmir plant,Türkiye,TR,L,N60,TRY,TRY,Supplier 18,S018,,,PAM-FF-3002-TR05-L,2018-07-15,FLAVOURS,MUC-FLA,False\r
-FF-3002-TR05-L-N90-TRY,FF-3002,FF-3002 Lemon-lime flavour,F&F,TR05 Izmir plant,Türkiye,TR,L,N90,TRY,TRY,Supplier 18,S018,,,PAM-FF-3002-TR05-L,2017-01-15,FLAVOURS,MUC-FLA,False\r
-FF-3003-MX06-KG-N60-MXN,FF-3003,FF-3003 Caramel colour,F&F,MX06 Monterrey plant,Mexico,MX,KG,N60,MXN,MXN,Supplier 11,S011,,,PAM-FF-3003-MX06-KG,2015-01-15,COLOURS,MUC-COL,False\r
-FF-3003-TR05-KG-N60-TRY,FF-3003,FF-3003 Caramel colour,F&F,TR05 Izmir plant,Türkiye,TR,KG,N60,TRY,TRY,Supplier 11,S011,,,PAM-FF-3003-TR05-KG,2015-04-15,COLOURS,MUC-COL,False\r
-FF-3003-PL04-KG-N60-PLN,FF-3003,FF-3003 Caramel colour,F&F,PL04 Poznań plant,Poland,PL,KG,N60,PLN,PLN,Supplier 03,S003,,,PAM-FF-3003-PL04-KG,2018-09-15,COLOURS,MUC-COL,False\r
-FF-3003-NL02-KG-N30-EUR,FF-3003,FF-3003 Caramel colour,F&F,NL02 Rotterdam plant,Netherlands,NL,KG,N30,EUR,EUR,Supplier 15,S015,,,PAM-FF-3003-NL02-KG,2018-10-15,COLOURS,MUC-COL,False\r
-FP-4001-MX06-TH-N60-USD,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,MX06 Monterrey plant,Mexico,MX,TH,N60,USD,MXN,Supplier 02,S002,Retail,AL-MX,PAM-FP-4001-MX06-TH,2018-08-15,CO-PACK,MUC-CO-,False\r
-FP-4001-TR05-TH-N60-TRY,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 11,S011,On-trade,AL-TR,PAM-FP-4001-TR05-TH,2015-11-15,CO-PACK,MUC-CO-,False\r
-FP-4001-NL02-TH-N60-EUR,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,NL02 Rotterdam plant,Netherlands,NL,TH,N60,EUR,EUR,Supplier 15,S015,Retail,AL-NL,PAM-FP-4001-NL02-TH,2020-05-15,CO-PACK,MUC-CO-,False\r
-FP-4002-DE01-TH-N90-EUR,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 17,S017,On-trade,PET-DE,PAM-FP-4002-DE01-TH,2022-10-15,CO-PACK,MUC-CO-,False\r
-FP-4002-PL04-TH-N60-PLN,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,PL04 Poznań plant,Poland,PL,TH,N60,PLN,PLN,Supplier 11,S011,On-trade,PET-PL,PAM-FP-4002-PL04-TH,2017-02-15,CO-PACK,MUC-CO-,False\r
-FP-4002-MX06-TH-N60-MXN,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,MX06 Monterrey plant,Mexico,MX,TH,N60,MXN,MXN,Supplier 17,S017,On-trade,PET-MX,PAM-FP-4002-MX06-TH,2016-10-15,CO-PACK,MUC-CO-,False\r
-FP-4002-GB03-TH-N60-GBP,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,GB03 Leeds plant,United Kingdom,GB,TH,N60,GBP,GBP,Supplier 17,S017,Retail,PET-GB,PAM-FP-4002-GB03-TH,2018-05-15,CO-PACK,MUC-CO-,False\r
-PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N30,EUR,EUR,Supplier 06,S006,,PAPER-NL,PAM-PKG-1009-NL02-TH,2026-05-20,LABELS,MUC-LAB,False\r
-PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PE-TR,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
-PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PE-PL,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
-PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAPER-TR,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,A=`model,component,weightage,currency,lag\r
-AL-DE,Energy,0.08,,No Lag\r
-AL-DE,Labour,0.05,,No Lag\r
-AL-GB,Energy,0.08,,No Lag\r
-AL-GB,Labour,0.05,,No Lag\r
-AL-MX,Energy,0.08,,No Lag\r
-AL-MX,Labour,0.05,,No Lag\r
-AL-NL,Energy,0.08,,No Lag\r
-AL-NL,Labour,0.05,,No Lag\r
-AL-PL,Energy,0.08,,No Lag\r
-AL-PL,Labour,0.05,,No Lag\r
-AL-TR,Energy,0.08,,No Lag\r
-AL-TR,Labour,0.05,,No Lag\r
-CO2-DE,Energy,0.08,,No Lag\r
-CO2-DE,Labour,0.05,,No Lag\r
-CO2-GB,Energy,0.08,,No Lag\r
-CO2-GB,Labour,0.05,,No Lag\r
-CO2-NL,Energy,0.08,,No Lag\r
-CO2-NL,Labour,0.05,,No Lag\r
-CO2-PL,Energy,0.08,,No Lag\r
-CO2-PL,Labour,0.05,,No Lag\r
-CORN-GB,Energy,0.08,,No Lag\r
-CORN-GB,Labour,0.05,,No Lag\r
-CORN-NL,Energy,0.08,,No Lag\r
-CORN-NL,Labour,0.05,,No Lag\r
-CORN-TR,Energy,0.08,,No Lag\r
-CORN-TR,Labour,0.05,,No Lag\r
-GLASS-DE,Energy,0.08,,No Lag\r
-GLASS-DE,Labour,0.05,,No Lag\r
-GLASS-GB,Energy,0.08,,No Lag\r
-GLASS-GB,Labour,0.05,,No Lag\r
-GLASS-NL,Energy,0.08,,No Lag\r
-GLASS-NL,Labour,0.05,,No Lag\r
-OJ-NL,Energy,0.08,,No Lag\r
-OJ-NL,Labour,0.05,,No Lag\r
-OJ-TR,Energy,0.08,,No Lag\r
-OJ-TR,Labour,0.05,,No Lag\r
-PAPER-DE,Energy,0.08,,No Lag\r
-PAPER-DE,Labour,0.05,,No Lag\r
-PAPER-NL,Energy,0.08,,No Lag\r
-PAPER-NL,Labour,0.05,,No Lag\r
-PAPER-PL,Energy,0.08,,No Lag\r
-PAPER-PL,Labour,0.05,,No Lag\r
-PAPER-TR,Energy,0.08,,No Lag\r
-PAPER-TR,Labour,0.05,,No Lag\r
-PE-GB,Energy,0.08,,No Lag\r
-PE-GB,Labour,0.05,,No Lag\r
-PE-MX,Energy,0.08,,No Lag\r
-PE-MX,Labour,0.05,,No Lag\r
-PE-NL,Energy,0.08,,No Lag\r
-PE-NL,Labour,0.05,,No Lag\r
-PE-PL,Energy,0.08,,No Lag\r
-PE-PL,Labour,0.05,,No Lag\r
-PE-TR,Energy,0.08,,No Lag\r
-PE-TR,Labour,0.05,,No Lag\r
-PET-DE,Energy,0.08,,No Lag\r
-PET-DE,Labour,0.05,,No Lag\r
-PET-GB,Energy,0.08,,No Lag\r
-PET-GB,Labour,0.05,,No Lag\r
-PET-MX,Energy,0.08,,No Lag\r
-PET-MX,Labour,0.05,,No Lag\r
-PET-NL,Energy,0.08,,No Lag\r
-PET-NL,Labour,0.05,,No Lag\r
-PET-PL,Energy,0.08,,No Lag\r
-PET-PL,Labour,0.05,,No Lag\r
-PET-TR,Energy,0.08,,No Lag\r
-PET-TR,Labour,0.05,,No Lag\r
-SUGAR-DE,Energy,0.08,,No Lag\r
-SUGAR-DE,Labour,0.05,,No Lag\r
-SUGAR-GB,Energy,0.08,,No Lag\r
-SUGAR-GB,Labour,0.05,,No Lag\r
-SUGAR-NL,Energy,0.08,,No Lag\r
-SUGAR-NL,Labour,0.05,,No Lag\r
-SUGAR-TR,Energy,0.08,,No Lag\r
-SUGAR-TR,Labour,0.05,,No Lag\r
-`,j=`model,feedstock,weightage,lag,currency\r
-AL-DE,Aluminium,0.55,One Quarter,USD\r
-AL-GB,Aluminium,0.55,One Quarter,USD\r
-AL-MX,Aluminium,0.55,One Quarter,USD\r
-AL-NL,Aluminium,0.55,One Quarter,USD\r
-AL-PL,Aluminium,0.55,One Quarter,USD\r
-AL-TR,Aluminium,0.55,One Quarter,USD\r
-CO2-DE,Industrial CO2,0.3,No Lag,EUR\r
-CO2-GB,Industrial CO2,0.3,No Lag,EUR\r
-CO2-NL,Industrial CO2,0.3,No Lag,EUR\r
-CO2-PL,Industrial CO2,0.3,No Lag,EUR\r
-CORN-GB,Corn,0.5,Quarter+2,USD\r
-CORN-NL,Corn,0.5,Quarter+2,USD\r
-CORN-TR,Corn,0.5,Quarter+2,USD\r
-GLASS-DE,Glass energy,0.3,One Quarter,EUR\r
-GLASS-GB,Glass energy,0.3,One Quarter,EUR\r
-GLASS-NL,Glass energy,0.3,One Quarter,EUR\r
-OJ-NL,Orange juice,0.8,One Quarter,USD\r
-OJ-TR,Orange juice,0.8,One Quarter,USD\r
-PAPER-DE,Containerboard,0.4,Two Quarters,EUR\r
-PAPER-NL,Containerboard,0.4,Two Quarters,EUR\r
-PAPER-PL,Containerboard,0.4,Two Quarters,EUR\r
-PAPER-TR,Containerboard,0.4,Two Quarters,EUR\r
-PE-GB,Polyethylene,0.5,One Quarter,USD\r
-PE-MX,Polyethylene,0.5,One Quarter,USD\r
-PE-NL,Polyethylene,0.5,One Quarter,USD\r
-PE-PL,Polyethylene,0.5,One Quarter,USD\r
-PE-TR,Polyethylene,0.5,One Quarter,USD\r
-PET-DE,PET resin,0.6,Quarter+1,USD\r
-PET-GB,PET resin,0.6,Quarter+1,USD\r
-PET-MX,PET resin,0.6,Quarter+1,USD\r
-PET-NL,PET resin,0.6,Quarter+1,USD\r
-PET-PL,PET resin,0.6,Quarter+1,USD\r
-PET-TR,PET resin,0.6,Quarter+1,USD\r
-SUGAR-DE,Raw sugar,0.7,No Lag,USD\r
-SUGAR-GB,Raw sugar,0.7,No Lag,USD\r
-SUGAR-NL,Raw sugar,0.7,No Lag,USD\r
-SUGAR-TR,Raw sugar,0.7,No Lag,USD\r
-`,M=`model,country,currency,feedstock,conversion_cost,feedstock_forex,conversion_forex,price_index\r
-AL-DE,Germany,EUR,True,True,True,False,False\r
-AL-GB,United Kingdom,GBP,True,True,True,False,False\r
-AL-MX,Mexico,MXN,True,True,True,False,False\r
-AL-NL,Netherlands,EUR,True,True,True,False,False\r
-AL-PL,Poland,PLN,True,True,True,False,False\r
-AL-TR,Türkiye,TRY,True,True,True,False,False\r
-CO2-DE,Germany,EUR,True,True,True,False,False\r
-CO2-GB,United Kingdom,GBP,True,True,True,False,False\r
-CO2-NL,Netherlands,EUR,True,True,True,False,False\r
-CO2-PL,Poland,PLN,True,True,True,False,False\r
-CORN-GB,United Kingdom,GBP,True,True,True,False,False\r
-CORN-NL,Netherlands,EUR,True,True,True,False,False\r
-CORN-TR,Türkiye,TRY,True,True,True,False,False\r
-GLASS-DE,Germany,EUR,True,True,True,False,True\r
-GLASS-GB,United Kingdom,GBP,True,True,True,False,True\r
-GLASS-NL,Netherlands,EUR,True,True,True,False,True\r
-OJ-NL,Netherlands,EUR,True,True,True,False,False\r
-OJ-TR,Türkiye,TRY,True,True,True,False,False\r
-PAPER-DE,Germany,EUR,True,True,True,False,True\r
-PAPER-NL,Netherlands,EUR,True,True,True,False,True\r
-PAPER-PL,Poland,PLN,True,True,True,False,True\r
-PAPER-TR,Türkiye,TRY,True,True,True,False,True\r
-PE-GB,United Kingdom,GBP,True,True,True,False,False\r
-PE-MX,Mexico,MXN,True,True,True,False,False\r
-PE-NL,Netherlands,EUR,True,True,True,False,False\r
-PE-PL,Poland,PLN,True,True,True,False,False\r
-PE-TR,Türkiye,TRY,True,True,True,False,False\r
-PET-DE,Germany,EUR,True,True,True,False,False\r
-PET-GB,United Kingdom,GBP,True,True,True,False,False\r
-PET-MX,Mexico,MXN,True,True,True,False,False\r
-PET-NL,Netherlands,EUR,True,True,True,False,False\r
-PET-PL,Poland,PLN,True,True,True,False,False\r
-PET-TR,Türkiye,TRY,True,True,True,False,False\r
-SUGAR-DE,Germany,EUR,True,True,True,False,False\r
-SUGAR-GB,United Kingdom,GBP,True,True,True,False,False\r
-SUGAR-NL,Netherlands,EUR,True,True,True,False,False\r
-SUGAR-TR,Türkiye,TRY,True,True,True,False,False\r
-`,N=`cycle,key,quarter,override_price_oc\r
+`,w=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
+PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
+PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
+PKG-1002-PL04-TH-N90-USD,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,USD,PLN,Supplier 10,S010,,PAM-PKG-1002-PL04-TH,2022-03-15,CANS,MUC-CAN,False\r
+PKG-1002-GB03-TH-N90-USD,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,USD,GBP,Supplier 15,S015,,PAM-PKG-1002-GB03-TH,2021-02-15,CANS,MUC-CAN,False\r
+PKG-1003-PL04-TH-N90-PLN,PKG-1003,PKG-1003 PET preform 25g,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 13,S013,,PAM-PKG-1003-PL04-TH,2019-07-15,PET,MUC-PET,False\r
+PKG-1003-TR05-TH-N30-TRY,PKG-1003,PKG-1003 PET preform 25g,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 05,S005,,PAM-PKG-1003-TR05-TH,2015-12-15,PET,MUC-PET,False\r
+PKG-1004-PL04-TH-N30-PLN,PKG-1004,PKG-1004 PET preform 38g,Packaging,PL04 Poznań plant,Poland,PL,TH,N30,PLN,PLN,Supplier 04,S004,,PAM-PKG-1004-PL04-TH,2022-11-15,PET,MUC-PET,False\r
+PKG-1004-NL02-TH-N90-EUR,PKG-1004,PKG-1004 PET preform 38g,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N90,EUR,EUR,Supplier 13,S013,,PAM-PKG-1004-NL02-TH,2019-09-15,PET,MUC-PET,False\r
+PKG-1004-MX06-TH-N60-MXN,PKG-1004,PKG-1004 PET preform 38g,Packaging,MX06 Monterrey plant,Mexico,MX,TH,N60,MXN,MXN,Supplier 10,S010,,PAM-PKG-1004-MX06-TH,2019-01-15,PET,MUC-PET,False\r
+PKG-1005-TR05-TH-N30-TRY,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2022-09-15,CLOSURES,MUC-CLO,False\r
+PKG-1005-PL04-TH-N90-PLN,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2020-08-15,CLOSURES,MUC-CLO,False\r
+PKG-1005-GB03-TH-N90-GBP,PKG-1005,PKG-1005 HDPE closure 28mm,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 06,S006,,PAM-PKG-1005-GB03-TH,2021-12-15,CLOSURES,MUC-CLO,False\r
+PKG-1006-GB03-TH-N90-GBP,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 14,S014,,PAM-PKG-1006-GB03-TH,2017-08-15,GLASS,MUC-GLA,False\r
+PKG-1006-DE01-TH-N90-EUR,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 03,S003,,PAM-PKG-1006-DE01-TH,2018-04-15,GLASS,MUC-GLA,False\r
+PKG-1006-NL02-TH-N60-EUR,PKG-1006,PKG-1006 Glass bottle 250ml,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N60,EUR,EUR,Supplier 12,S012,,PAM-PKG-1006-NL02-TH,2017-01-15,GLASS,MUC-GLA,False\r
+PKG-1007-MX06-KG-N60-MXN,PKG-1007,PKG-1007 Shrink film,Packaging,MX06 Monterrey plant,Mexico,MX,KG,N60,MXN,MXN,Supplier 05,S005,,PAM-PKG-1007-MX06-KG,2019-02-15,SECONDAR,MUC-SEC,False\r
+PKG-1007-NL02-KG-N90-EUR,PKG-1007,PKG-1007 Shrink film,Packaging,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 10,S010,,PAM-PKG-1007-NL02-KG,2021-07-15,SECONDAR,MUC-SEC,False\r
+PKG-1007-TR05-KG-N30-TRY,PKG-1007,PKG-1007 Shrink film,Packaging,TR05 Izmir plant,Türkiye,TR,KG,N30,TRY,TRY,Supplier 04,S004,,PAM-PKG-1007-TR05-KG,2021-02-15,SECONDAR,MUC-SEC,False\r
+PKG-1008-DE01-TH-N60-EUR,PKG-1008,PKG-1008 Carton tray 24-pack,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N60,EUR,EUR,Supplier 11,S011,,PAM-PKG-1008-DE01-TH,2019-08-15,SECONDAR,MUC-SEC,False\r
+PKG-1008-TR05-TH-N90-TRY,PKG-1008,PKG-1008 Carton tray 24-pack,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2017-10-15,SECONDAR,MUC-SEC,False\r
+PKG-1009-NL02-TH-N30-EUR,PKG-1009,PKG-1009 Wrap-around label,Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N30,EUR,EUR,Supplier 06,S006,,PAM-PKG-1009-NL02-TH,2015-11-15,LABELS,MUC-LAB,False\r
+PKG-1009-DE01-TH-N90-EUR,PKG-1009,PKG-1009 Wrap-around label,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 07,S007,,PAM-PKG-1009-DE01-TH,2022-12-15,LABELS,MUC-LAB,False\r
+PKG-1009-PL04-TH-N30-PLN,PKG-1009,PKG-1009 Wrap-around label,Packaging,PL04 Poznań plant,Poland,PL,TH,N30,PLN,PLN,Supplier 17,S017,,PAM-PKG-1009-PL04-TH,2017-03-15,LABELS,MUC-LAB,False\r
+PKG-1009-TR05-TH-N90-TRY,PKG-1009,PKG-1009 Wrap-around label,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 14,S014,,PAM-PKG-1009-TR05-TH,2016-07-15,LABELS,MUC-LAB,False\r
+PKG-1010-PL04-EA-N30-PLN,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,PL04 Poznań plant,Poland,PL,EA,N30,PLN,PLN,Supplier 11,S011,,PAM-PKG-1010-PL04-EA,2022-08-15,SECONDAR,MUC-SEC,False\r
+PKG-1010-GB03-EA-N30-GBP,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,GB03 Leeds plant,United Kingdom,GB,EA,N30,GBP,GBP,Supplier 07,S007,,PAM-PKG-1010-GB03-EA,2018-01-15,SECONDAR,MUC-SEC,False\r
+PKG-1010-MX06-EA-N60-MXN,PKG-1010,PKG-1010 Bag-in-box 10L,Packaging,MX06 Monterrey plant,Mexico,MX,EA,N60,MXN,MXN,Supplier 18,S018,,PAM-PKG-1010-MX06-EA,2017-01-15,SECONDAR,MUC-SEC,False\r
+ING-2001-TR05-KG-N90-TRY,ING-2001,ING-2001 Crystal sugar,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N90,TRY,TRY,Supplier 07,S007,,PAM-ING-2001-TR05-KG,2019-10-15,SWEETENE,MUC-SWE,False\r
+ING-2001-NL02-KG-N60-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 06,S006,,PAM-ING-2001-NL02-KG,2016-11-15,SWEETENE,MUC-SWE,False\r
+ING-2001-NL02-KG-N90-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 06,S006,,PAM-ING-2001-NL02-KG,2016-09-15,SWEETENE,MUC-SWE,False\r
+ING-2001-DE01-KG-N60-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 03,S003,,PAM-ING-2001-DE01-KG,2015-07-15,SWEETENE,MUC-SWE,False\r
+ING-2001-DE01-KG-N90-EUR,ING-2001,ING-2001 Crystal sugar,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N90,EUR,EUR,Supplier 03,S003,,PAM-ING-2001-DE01-KG,2015-01-15,SWEETENE,MUC-SWE,False\r
+ING-2001-GB03-KG-N90-GBP,ING-2001,ING-2001 Crystal sugar,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 12,S012,,PAM-ING-2001-GB03-KG,2020-08-15,SWEETENE,MUC-SWE,False\r
+ING-2002-GB03-KG-N90-GBP,ING-2002,ING-2002 HFCS 55,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 04,S004,,PAM-ING-2002-GB03-KG,2020-09-15,SWEETENE,MUC-SWE,False\r
+ING-2002-TR05-KG-N60-TRY,ING-2002,ING-2002 HFCS 55,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N60,TRY,TRY,Supplier 01,S001,,PAM-ING-2002-TR05-KG,2019-12-15,SWEETENE,MUC-SWE,False\r
+ING-2002-TR05-KG-N90-TRY,ING-2002,ING-2002 HFCS 55,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N90,TRY,TRY,Supplier 01,S001,,PAM-ING-2002-TR05-KG,2016-05-15,SWEETENE,MUC-SWE,False\r
+ING-2002-NL02-KG-N90-EUR,ING-2002,ING-2002 HFCS 55,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 07,S007,,PAM-ING-2002-NL02-KG,2015-12-15,SWEETENE,MUC-SWE,False\r
+ING-2003-NL02-KG-N60-EUR,ING-2003,ING-2003 Orange juice concentrate,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 10,S010,,PAM-ING-2003-NL02-KG,2015-07-15,JUICES,MUC-JUI,False\r
+ING-2003-TR05-KG-N60-USD,ING-2003,ING-2003 Orange juice concentrate,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N60,USD,TRY,Supplier 05,S005,,PAM-ING-2003-TR05-KG,2017-09-15,JUICES,MUC-JUI,False\r
+ING-2004-PL04-KG-N30-PLN,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,PL04 Poznań plant,Poland,PL,KG,N30,PLN,PLN,Supplier 01,S001,,PAM-ING-2004-PL04-KG,2019-09-15,JUICES,MUC-JUI,False\r
+ING-2004-GB03-KG-N90-GBP,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 03,S003,,PAM-ING-2004-GB03-KG,2017-09-15,JUICES,MUC-JUI,False\r
+ING-2004-NL02-KG-N60-EUR,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 11,S011,,PAM-ING-2004-NL02-KG,2020-01-15,JUICES,MUC-JUI,False\r
+ING-2004-DE01-KG-N60-EUR,ING-2004,ING-2004 Apple juice concentrate,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 02,S002,,PAM-ING-2004-DE01-KG,2018-11-15,JUICES,MUC-JUI,False\r
+ING-2005-MX06-KG-N90-MXN,ING-2005,ING-2005 Citric acid,Food Ingredients,MX06 Monterrey plant,Mexico,MX,KG,N90,MXN,MXN,Supplier 09,S009,,PAM-ING-2005-MX06-KG,2020-04-15,ACIDS,MUC-ACI,False\r
+ING-2005-GB03-KG-N60-GBP,ING-2005,ING-2005 Citric acid,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N60,GBP,GBP,Supplier 10,S010,,PAM-ING-2005-GB03-KG,2018-03-15,ACIDS,MUC-ACI,False\r
+ING-2005-NL02-KG-N60-EUR,ING-2005,ING-2005 Citric acid,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N60,EUR,EUR,Supplier 17,S017,,PAM-ING-2005-NL02-KG,2021-01-15,ACIDS,MUC-ACI,False\r
+ING-2006-GB03-KG-N90-GBP,ING-2006,ING-2006 CO2 liquid,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 07,S007,,PAM-ING-2006-GB03-KG,2019-10-15,GASES,MUC-GAS,False\r
+ING-2006-NL02-KG-N90-EUR,ING-2006,ING-2006 CO2 liquid,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 06,S006,,PAM-ING-2006-NL02-KG,2016-02-15,GASES,MUC-GAS,False\r
+ING-2006-DE01-KG-N60-EUR,ING-2006,ING-2006 CO2 liquid,Food Ingredients,DE01 Mönchengladbach plant,Germany,DE,KG,N60,EUR,EUR,Supplier 02,S002,,PAM-ING-2006-DE01-KG,2018-03-15,GASES,MUC-GAS,False\r
+ING-2006-PL04-KG-N30-PLN,ING-2006,ING-2006 CO2 liquid,Food Ingredients,PL04 Poznań plant,Poland,PL,KG,N30,PLN,PLN,Supplier 13,S013,,PAM-ING-2006-PL04-KG,2018-12-15,GASES,MUC-GAS,False\r
+ING-2007-GB03-KG-N90-GBP,ING-2007,ING-2007 Sucralose,Food Ingredients,GB03 Leeds plant,United Kingdom,GB,KG,N90,GBP,GBP,Supplier 17,S017,,PAM-ING-2007-GB03-KG,2015-03-15,SWEETENE,MUC-SWE,False\r
+ING-2007-TR05-KG-N30-TRY,ING-2007,ING-2007 Sucralose,Food Ingredients,TR05 Izmir plant,Türkiye,TR,KG,N30,TRY,TRY,Supplier 17,S017,,PAM-ING-2007-TR05-KG,2015-06-15,SWEETENE,MUC-SWE,False\r
+ING-2007-NL02-KG-N90-EUR,ING-2007,ING-2007 Sucralose,Food Ingredients,NL02 Rotterdam plant,Netherlands,NL,KG,N90,EUR,EUR,Supplier 08,S008,,PAM-ING-2007-NL02-KG,2017-02-15,SWEETENE,MUC-SWE,False\r
+FF-3001-DE01-L-N60-EUR,FF-3001,FF-3001 Cola flavour concentrate,F&F,DE01 Mönchengladbach plant,Germany,DE,L,N60,EUR,EUR,Supplier 12,S012,,PAM-FF-3001-DE01-L,2022-08-15,FLAVOURS,MUC-FLA,False\r
+FF-3001-PL04-L-N90-PLN,FF-3001,FF-3001 Cola flavour concentrate,F&F,PL04 Poznań plant,Poland,PL,L,N90,PLN,PLN,Supplier 12,S012,,PAM-FF-3001-PL04-L,2016-02-15,FLAVOURS,MUC-FLA,False\r
+FF-3001-GB03-L-N60-GBP,FF-3001,FF-3001 Cola flavour concentrate,F&F,GB03 Leeds plant,United Kingdom,GB,L,N60,GBP,GBP,Supplier 08,S008,,PAM-FF-3001-GB03-L,2017-06-15,FLAVOURS,MUC-FLA,False\r
+FF-3001-TR05-L-N90-TRY,FF-3001,FF-3001 Cola flavour concentrate,F&F,TR05 Izmir plant,Türkiye,TR,L,N90,TRY,TRY,Supplier 16,S016,,PAM-FF-3001-TR05-L,2021-06-15,FLAVOURS,MUC-FLA,False\r
+FF-3002-GB03-L-N60-GBP,FF-3002,FF-3002 Lemon-lime flavour,F&F,GB03 Leeds plant,United Kingdom,GB,L,N60,GBP,GBP,Supplier 15,S015,,PAM-FF-3002-GB03-L,2017-07-15,FLAVOURS,MUC-FLA,False\r
+FF-3002-MX06-L-N60-MXN,FF-3002,FF-3002 Lemon-lime flavour,F&F,MX06 Monterrey plant,Mexico,MX,L,N60,MXN,MXN,Supplier 18,S018,,PAM-FF-3002-MX06-L,2019-04-15,FLAVOURS,MUC-FLA,False\r
+FF-3002-PL04-L-N60-PLN,FF-3002,FF-3002 Lemon-lime flavour,F&F,PL04 Poznań plant,Poland,PL,L,N60,PLN,PLN,Supplier 15,S015,,PAM-FF-3002-PL04-L,2021-07-15,FLAVOURS,MUC-FLA,False\r
+FF-3002-TR05-L-N60-TRY,FF-3002,FF-3002 Lemon-lime flavour,F&F,TR05 Izmir plant,Türkiye,TR,L,N60,TRY,TRY,Supplier 18,S018,,PAM-FF-3002-TR05-L,2018-07-15,FLAVOURS,MUC-FLA,False\r
+FF-3002-TR05-L-N90-TRY,FF-3002,FF-3002 Lemon-lime flavour,F&F,TR05 Izmir plant,Türkiye,TR,L,N90,TRY,TRY,Supplier 18,S018,,PAM-FF-3002-TR05-L,2017-01-15,FLAVOURS,MUC-FLA,False\r
+FF-3003-MX06-KG-N60-MXN,FF-3003,FF-3003 Caramel colour,F&F,MX06 Monterrey plant,Mexico,MX,KG,N60,MXN,MXN,Supplier 11,S011,,PAM-FF-3003-MX06-KG,2015-01-15,COLOURS,MUC-COL,False\r
+FF-3003-TR05-KG-N60-TRY,FF-3003,FF-3003 Caramel colour,F&F,TR05 Izmir plant,Türkiye,TR,KG,N60,TRY,TRY,Supplier 11,S011,,PAM-FF-3003-TR05-KG,2015-04-15,COLOURS,MUC-COL,False\r
+FF-3003-PL04-KG-N60-PLN,FF-3003,FF-3003 Caramel colour,F&F,PL04 Poznań plant,Poland,PL,KG,N60,PLN,PLN,Supplier 03,S003,,PAM-FF-3003-PL04-KG,2018-09-15,COLOURS,MUC-COL,False\r
+FF-3003-NL02-KG-N30-EUR,FF-3003,FF-3003 Caramel colour,F&F,NL02 Rotterdam plant,Netherlands,NL,KG,N30,EUR,EUR,Supplier 15,S015,,PAM-FF-3003-NL02-KG,2018-10-15,COLOURS,MUC-COL,False\r
+FP-4001-MX06-TH-N60-USD,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,MX06 Monterrey plant,Mexico,MX,TH,N60,USD,MXN,Supplier 02,S002,Retail,PAM-FP-4001-MX06-TH,2018-08-15,CO-PACK,MUC-CO-,False\r
+FP-4001-TR05-TH-N60-TRY,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 11,S011,On-trade,PAM-FP-4001-TR05-TH,2015-11-15,CO-PACK,MUC-CO-,False\r
+FP-4001-NL02-TH-N60-EUR,FP-4001,FP-4001 Co-packed energy drink 250ml,Finished Products,NL02 Rotterdam plant,Netherlands,NL,TH,N60,EUR,EUR,Supplier 15,S015,Retail,PAM-FP-4001-NL02-TH,2020-05-15,CO-PACK,MUC-CO-,False\r
+FP-4002-DE01-TH-N90-EUR,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,DE01 Mönchengladbach plant,Germany,DE,TH,N90,EUR,EUR,Supplier 17,S017,On-trade,PAM-FP-4002-DE01-TH,2022-10-15,CO-PACK,MUC-CO-,False\r
+FP-4002-PL04-TH-N60-PLN,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,PL04 Poznań plant,Poland,PL,TH,N60,PLN,PLN,Supplier 11,S011,On-trade,PAM-FP-4002-PL04-TH,2017-02-15,CO-PACK,MUC-CO-,False\r
+FP-4002-MX06-TH-N60-MXN,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,MX06 Monterrey plant,Mexico,MX,TH,N60,MXN,MXN,Supplier 17,S017,On-trade,PAM-FP-4002-MX06-TH,2016-10-15,CO-PACK,MUC-CO-,False\r
+FP-4002-GB03-TH-N60-GBP,FP-4002,FP-4002 Co-packed iced tea 500ml PET,Finished Products,GB03 Leeds plant,United Kingdom,GB,TH,N60,GBP,GBP,Supplier 17,S017,Retail,PAM-FP-4002-GB03-TH,2018-05-15,CO-PACK,MUC-CO-,False\r
+PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packaging,NL02 Rotterdam plant,Netherlands,NL,TH,N30,EUR,EUR,Supplier 06,S006,,PAM-PKG-1009-NL02-TH,2026-05-20,LABELS,MUC-LAB,False\r
+PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
+PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
+PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
+`,T=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,P=`cycle,model,quarter,index\r
-Nov-25,PAPER-DE,FY25-Q1,0.0\r
-Nov-25,PAPER-DE,FY25-Q2,-0.004\r
-Nov-25,PAPER-DE,FY25-Q3,-0.00404\r
-Nov-25,PAPER-DE,FY25-Q4,-0.00396\r
-Nov-25,PAPER-DE,FY26-Q1,0.002001\r
-Nov-25,PAPER-DE,FY26-Q2,0.003981\r
-Nov-25,PAPER-DE,FY26-Q3,0.00394\r
-Nov-25,PAPER-DE,FY26-Q4,0.003901\r
-Nov-25,PAPER-DE,FY27-Q1,0.001931\r
-Nov-25,PAPER-DE,FY27-Q2,0.003843\r
-Nov-25,PAPER-DE,FY27-Q3,0.003805\r
-Nov-25,PAPER-DE,FY27-Q4,0.003768\r
-Nov-25,PAPER-NL,FY25-Q1,0.0\r
-Nov-25,PAPER-NL,FY25-Q2,-0.004\r
-Nov-25,PAPER-NL,FY25-Q3,-0.00404\r
-Nov-25,PAPER-NL,FY25-Q4,-0.00396\r
-Nov-25,PAPER-NL,FY26-Q1,0.002001\r
-Nov-25,PAPER-NL,FY26-Q2,0.003981\r
-Nov-25,PAPER-NL,FY26-Q3,0.00394\r
-Nov-25,PAPER-NL,FY26-Q4,0.003901\r
-Nov-25,PAPER-NL,FY27-Q1,0.001931\r
-Nov-25,PAPER-NL,FY27-Q2,0.003843\r
-Nov-25,PAPER-NL,FY27-Q3,0.003805\r
-Nov-25,PAPER-NL,FY27-Q4,0.003768\r
-Nov-25,PAPER-PL,FY25-Q1,0.0\r
-Nov-25,PAPER-PL,FY25-Q2,-0.004\r
-Nov-25,PAPER-PL,FY25-Q3,-0.00404\r
-Nov-25,PAPER-PL,FY25-Q4,-0.00396\r
-Nov-25,PAPER-PL,FY26-Q1,0.002001\r
-Nov-25,PAPER-PL,FY26-Q2,0.003981\r
-Nov-25,PAPER-PL,FY26-Q3,0.00394\r
-Nov-25,PAPER-PL,FY26-Q4,0.003901\r
-Nov-25,PAPER-PL,FY27-Q1,0.001931\r
-Nov-25,PAPER-PL,FY27-Q2,0.003843\r
-Nov-25,PAPER-PL,FY27-Q3,0.003805\r
-Nov-25,PAPER-PL,FY27-Q4,0.003768\r
-Nov-25,PAPER-TR,FY25-Q1,0.0\r
-Nov-25,PAPER-TR,FY25-Q2,-0.004\r
-Nov-25,PAPER-TR,FY25-Q3,-0.00404\r
-Nov-25,PAPER-TR,FY25-Q4,-0.00396\r
-Nov-25,PAPER-TR,FY26-Q1,0.002001\r
-Nov-25,PAPER-TR,FY26-Q2,0.003981\r
-Nov-25,PAPER-TR,FY26-Q3,0.00394\r
-Nov-25,PAPER-TR,FY26-Q4,0.003901\r
-Nov-25,PAPER-TR,FY27-Q1,0.001931\r
-Nov-25,PAPER-TR,FY27-Q2,0.003843\r
-Nov-25,PAPER-TR,FY27-Q3,0.003805\r
-Nov-25,PAPER-TR,FY27-Q4,0.003768\r
-Nov-25,GLASS-DE,FY25-Q1,0.0\r
-Nov-25,GLASS-DE,FY25-Q2,0.012\r
-Nov-25,GLASS-DE,FY25-Q3,-0.005769\r
-Nov-25,GLASS-DE,FY25-Q4,-0.002963\r
-Nov-25,GLASS-DE,FY26-Q1,0.005984\r
-Nov-25,GLASS-DE,FY26-Q2,0.008802\r
-Nov-25,GLASS-DE,FY26-Q3,0.005702\r
-Nov-25,GLASS-DE,FY26-Q4,-0.002798\r
-Nov-25,GLASS-DE,FY27-Q1,-0.002824\r
-Nov-25,GLASS-DE,FY27-Q2,-0.002851\r
-Nov-25,GLASS-DE,FY27-Q3,0.0\r
-Nov-25,GLASS-DE,FY27-Q4,0.002878\r
-Nov-25,GLASS-GB,FY25-Q1,0.0\r
-Nov-25,GLASS-GB,FY25-Q2,0.012\r
-Nov-25,GLASS-GB,FY25-Q3,-0.005769\r
-Nov-25,GLASS-GB,FY25-Q4,-0.002963\r
-Nov-25,GLASS-GB,FY26-Q1,0.005984\r
-Nov-25,GLASS-GB,FY26-Q2,0.008802\r
-Nov-25,GLASS-GB,FY26-Q3,0.005702\r
-Nov-25,GLASS-GB,FY26-Q4,-0.002798\r
-Nov-25,GLASS-GB,FY27-Q1,-0.002824\r
-Nov-25,GLASS-GB,FY27-Q2,-0.002851\r
-Nov-25,GLASS-GB,FY27-Q3,0.0\r
-Nov-25,GLASS-GB,FY27-Q4,0.002878\r
-Nov-25,GLASS-NL,FY25-Q1,0.0\r
-Nov-25,GLASS-NL,FY25-Q2,0.012\r
-Nov-25,GLASS-NL,FY25-Q3,-0.005769\r
-Nov-25,GLASS-NL,FY25-Q4,-0.002963\r
-Nov-25,GLASS-NL,FY26-Q1,0.005984\r
-Nov-25,GLASS-NL,FY26-Q2,0.008802\r
-Nov-25,GLASS-NL,FY26-Q3,0.005702\r
-Nov-25,GLASS-NL,FY26-Q4,-0.002798\r
-Nov-25,GLASS-NL,FY27-Q1,-0.002824\r
-Nov-25,GLASS-NL,FY27-Q2,-0.002851\r
-Nov-25,GLASS-NL,FY27-Q3,0.0\r
-Nov-25,GLASS-NL,FY27-Q4,0.002878\r
-Feb-26,PAPER-DE,FY25-Q1,0.0\r
-Feb-26,PAPER-DE,FY25-Q2,-0.004\r
-Feb-26,PAPER-DE,FY25-Q3,-0.00404\r
-Feb-26,PAPER-DE,FY25-Q4,-0.004082\r
-Feb-26,PAPER-DE,FY26-Q1,0.002122\r
-Feb-26,PAPER-DE,FY26-Q2,0.004223\r
-Feb-26,PAPER-DE,FY26-Q3,0.00418\r
-Feb-26,PAPER-DE,FY26-Q4,0.004138\r
-Feb-26,PAPER-DE,FY27-Q1,0.002049\r
-Feb-26,PAPER-DE,FY27-Q2,0.004077\r
-Feb-26,PAPER-DE,FY27-Q3,0.004037\r
-Feb-26,PAPER-DE,FY27-Q4,0.003998\r
-Feb-26,PAPER-NL,FY25-Q1,0.0\r
-Feb-26,PAPER-NL,FY25-Q2,-0.004\r
-Feb-26,PAPER-NL,FY25-Q3,-0.00404\r
-Feb-26,PAPER-NL,FY25-Q4,-0.004082\r
-Feb-26,PAPER-NL,FY26-Q1,0.002122\r
-Feb-26,PAPER-NL,FY26-Q2,0.004223\r
-Feb-26,PAPER-NL,FY26-Q3,0.00418\r
-Feb-26,PAPER-NL,FY26-Q4,0.004138\r
-Feb-26,PAPER-NL,FY27-Q1,0.002049\r
-Feb-26,PAPER-NL,FY27-Q2,0.004077\r
-Feb-26,PAPER-NL,FY27-Q3,0.004037\r
-Feb-26,PAPER-NL,FY27-Q4,0.003998\r
-Feb-26,PAPER-PL,FY25-Q1,0.0\r
-Feb-26,PAPER-PL,FY25-Q2,-0.004\r
-Feb-26,PAPER-PL,FY25-Q3,-0.00404\r
-Feb-26,PAPER-PL,FY25-Q4,-0.004082\r
-Feb-26,PAPER-PL,FY26-Q1,0.002122\r
-Feb-26,PAPER-PL,FY26-Q2,0.004223\r
-Feb-26,PAPER-PL,FY26-Q3,0.00418\r
-Feb-26,PAPER-PL,FY26-Q4,0.004138\r
-Feb-26,PAPER-PL,FY27-Q1,0.002049\r
-Feb-26,PAPER-PL,FY27-Q2,0.004077\r
-Feb-26,PAPER-PL,FY27-Q3,0.004037\r
-Feb-26,PAPER-PL,FY27-Q4,0.003998\r
-Feb-26,PAPER-TR,FY25-Q1,0.0\r
-Feb-26,PAPER-TR,FY25-Q2,-0.004\r
-Feb-26,PAPER-TR,FY25-Q3,-0.00404\r
-Feb-26,PAPER-TR,FY25-Q4,-0.004082\r
-Feb-26,PAPER-TR,FY26-Q1,0.002122\r
-Feb-26,PAPER-TR,FY26-Q2,0.004223\r
-Feb-26,PAPER-TR,FY26-Q3,0.00418\r
-Feb-26,PAPER-TR,FY26-Q4,0.004138\r
-Feb-26,PAPER-TR,FY27-Q1,0.002049\r
-Feb-26,PAPER-TR,FY27-Q2,0.004077\r
-Feb-26,PAPER-TR,FY27-Q3,0.004037\r
-Feb-26,PAPER-TR,FY27-Q4,0.003998\r
-Feb-26,GLASS-DE,FY25-Q1,0.0\r
-Feb-26,GLASS-DE,FY25-Q2,0.012\r
-Feb-26,GLASS-DE,FY25-Q3,-0.005769\r
-Feb-26,GLASS-DE,FY25-Q4,-0.002941\r
-Feb-26,GLASS-DE,FY26-Q1,0.006046\r
-Feb-26,GLASS-DE,FY26-Q2,0.008893\r
-Feb-26,GLASS-DE,FY26-Q3,0.005761\r
-Feb-26,GLASS-DE,FY26-Q4,-0.002827\r
-Feb-26,GLASS-DE,FY27-Q1,-0.002854\r
-Feb-26,GLASS-DE,FY27-Q2,-0.002881\r
-Feb-26,GLASS-DE,FY27-Q3,0.0\r
-Feb-26,GLASS-DE,FY27-Q4,0.002908\r
-Feb-26,GLASS-GB,FY25-Q1,0.0\r
-Feb-26,GLASS-GB,FY25-Q2,0.012\r
-Feb-26,GLASS-GB,FY25-Q3,-0.005769\r
-Feb-26,GLASS-GB,FY25-Q4,-0.002941\r
-Feb-26,GLASS-GB,FY26-Q1,0.006046\r
-Feb-26,GLASS-GB,FY26-Q2,0.008893\r
-Feb-26,GLASS-GB,FY26-Q3,0.005761\r
-Feb-26,GLASS-GB,FY26-Q4,-0.002827\r
-Feb-26,GLASS-GB,FY27-Q1,-0.002854\r
-Feb-26,GLASS-GB,FY27-Q2,-0.002881\r
-Feb-26,GLASS-GB,FY27-Q3,0.0\r
-Feb-26,GLASS-GB,FY27-Q4,0.002908\r
-Feb-26,GLASS-NL,FY25-Q1,0.0\r
-Feb-26,GLASS-NL,FY25-Q2,0.012\r
-Feb-26,GLASS-NL,FY25-Q3,-0.005769\r
-Feb-26,GLASS-NL,FY25-Q4,-0.002941\r
-Feb-26,GLASS-NL,FY26-Q1,0.006046\r
-Feb-26,GLASS-NL,FY26-Q2,0.008893\r
-Feb-26,GLASS-NL,FY26-Q3,0.005761\r
-Feb-26,GLASS-NL,FY26-Q4,-0.002827\r
-Feb-26,GLASS-NL,FY27-Q1,-0.002854\r
-Feb-26,GLASS-NL,FY27-Q2,-0.002881\r
-Feb-26,GLASS-NL,FY27-Q3,0.0\r
-Feb-26,GLASS-NL,FY27-Q4,0.002908\r
-Aug-26,PAPER-DE,FY25-Q1,0.0\r
-Aug-26,PAPER-DE,FY25-Q2,-0.004\r
-Aug-26,PAPER-DE,FY25-Q3,-0.00404\r
-Aug-26,PAPER-DE,FY25-Q4,-0.004082\r
-Aug-26,PAPER-DE,FY26-Q1,0.002062\r
-Aug-26,PAPER-DE,FY26-Q2,0.004103\r
-Aug-26,PAPER-DE,FY26-Q3,0.00415\r
-Aug-26,PAPER-DE,FY26-Q4,0.004108\r
-Aug-26,PAPER-DE,FY27-Q1,0.002034\r
-Aug-26,PAPER-DE,FY27-Q2,0.004047\r
-Aug-26,PAPER-DE,FY27-Q3,0.004008\r
-Aug-26,PAPER-DE,FY27-Q4,0.003969\r
-Aug-26,PAPER-NL,FY25-Q1,0.0\r
-Aug-26,PAPER-NL,FY25-Q2,-0.004\r
-Aug-26,PAPER-NL,FY25-Q3,-0.00404\r
-Aug-26,PAPER-NL,FY25-Q4,-0.004082\r
-Aug-26,PAPER-NL,FY26-Q1,0.002062\r
-Aug-26,PAPER-NL,FY26-Q2,0.004103\r
-Aug-26,PAPER-NL,FY26-Q3,0.00415\r
-Aug-26,PAPER-NL,FY26-Q4,0.004108\r
-Aug-26,PAPER-NL,FY27-Q1,0.002034\r
-Aug-26,PAPER-NL,FY27-Q2,0.004047\r
-Aug-26,PAPER-NL,FY27-Q3,0.004008\r
-Aug-26,PAPER-NL,FY27-Q4,0.003969\r
-Aug-26,PAPER-PL,FY25-Q1,0.0\r
-Aug-26,PAPER-PL,FY25-Q2,-0.004\r
-Aug-26,PAPER-PL,FY25-Q3,-0.00404\r
-Aug-26,PAPER-PL,FY25-Q4,-0.004082\r
-Aug-26,PAPER-PL,FY26-Q1,0.002062\r
-Aug-26,PAPER-PL,FY26-Q2,0.004103\r
-Aug-26,PAPER-PL,FY26-Q3,0.00415\r
-Aug-26,PAPER-PL,FY26-Q4,0.004108\r
-Aug-26,PAPER-PL,FY27-Q1,0.002034\r
-Aug-26,PAPER-PL,FY27-Q2,0.004047\r
-Aug-26,PAPER-PL,FY27-Q3,0.004008\r
-Aug-26,PAPER-PL,FY27-Q4,0.003969\r
-Aug-26,PAPER-TR,FY25-Q1,0.0\r
-Aug-26,PAPER-TR,FY25-Q2,-0.004\r
-Aug-26,PAPER-TR,FY25-Q3,-0.00404\r
-Aug-26,PAPER-TR,FY25-Q4,-0.004082\r
-Aug-26,PAPER-TR,FY26-Q1,0.002062\r
-Aug-26,PAPER-TR,FY26-Q2,0.004103\r
-Aug-26,PAPER-TR,FY26-Q3,0.00415\r
-Aug-26,PAPER-TR,FY26-Q4,0.004108\r
-Aug-26,PAPER-TR,FY27-Q1,0.002034\r
-Aug-26,PAPER-TR,FY27-Q2,0.004047\r
-Aug-26,PAPER-TR,FY27-Q3,0.004008\r
-Aug-26,PAPER-TR,FY27-Q4,0.003969\r
-Aug-26,GLASS-DE,FY25-Q1,0.0\r
-Aug-26,GLASS-DE,FY25-Q2,0.012\r
-Aug-26,GLASS-DE,FY25-Q3,-0.005769\r
-Aug-26,GLASS-DE,FY25-Q4,-0.002941\r
-Aug-26,GLASS-DE,FY26-Q1,0.005941\r
-Aug-26,GLASS-DE,FY26-Q2,0.008738\r
-Aug-26,GLASS-DE,FY26-Q3,0.005599\r
-Aug-26,GLASS-DE,FY26-Q4,-0.002748\r
-Aug-26,GLASS-DE,FY27-Q1,-0.002773\r
-Aug-26,GLASS-DE,FY27-Q2,-0.002799\r
-Aug-26,GLASS-DE,FY27-Q3,0.0\r
-Aug-26,GLASS-DE,FY27-Q4,0.002826\r
-Aug-26,GLASS-GB,FY25-Q1,0.0\r
-Aug-26,GLASS-GB,FY25-Q2,0.012\r
-Aug-26,GLASS-GB,FY25-Q3,-0.005769\r
-Aug-26,GLASS-GB,FY25-Q4,-0.002941\r
-Aug-26,GLASS-GB,FY26-Q1,0.005941\r
-Aug-26,GLASS-GB,FY26-Q2,0.008738\r
-Aug-26,GLASS-GB,FY26-Q3,0.005599\r
-Aug-26,GLASS-GB,FY26-Q4,-0.002748\r
-Aug-26,GLASS-GB,FY27-Q1,-0.002773\r
-Aug-26,GLASS-GB,FY27-Q2,-0.002799\r
-Aug-26,GLASS-GB,FY27-Q3,0.0\r
-Aug-26,GLASS-GB,FY27-Q4,0.002826\r
-Aug-26,GLASS-NL,FY25-Q1,0.0\r
-Aug-26,GLASS-NL,FY25-Q2,0.012\r
-Aug-26,GLASS-NL,FY25-Q3,-0.005769\r
-Aug-26,GLASS-NL,FY25-Q4,-0.002941\r
-Aug-26,GLASS-NL,FY26-Q1,0.005941\r
-Aug-26,GLASS-NL,FY26-Q2,0.008738\r
-Aug-26,GLASS-NL,FY26-Q3,0.005599\r
-Aug-26,GLASS-NL,FY26-Q4,-0.002748\r
-Aug-26,GLASS-NL,FY27-Q1,-0.002773\r
-Aug-26,GLASS-NL,FY27-Q2,-0.002799\r
-Aug-26,GLASS-NL,FY27-Q3,0.0\r
-Aug-26,GLASS-NL,FY27-Q4,0.002826\r
-Oct-26,PAPER-DE,FY25-Q1,0.0\r
-Oct-26,PAPER-DE,FY25-Q2,-0.004\r
-Oct-26,PAPER-DE,FY25-Q3,-0.00404\r
-Oct-26,PAPER-DE,FY25-Q4,-0.004082\r
-Oct-26,PAPER-DE,FY26-Q1,0.002062\r
-Oct-26,PAPER-DE,FY26-Q2,0.004103\r
-Oct-26,PAPER-DE,FY26-Q3,0.004061\r
-Oct-26,PAPER-DE,FY26-Q4,0.003981\r
-Oct-26,PAPER-DE,FY27-Q1,0.001971\r
-Oct-26,PAPER-DE,FY27-Q2,0.003922\r
-Oct-26,PAPER-DE,FY27-Q3,0.003884\r
-Oct-26,PAPER-DE,FY27-Q4,0.003846\r
-Oct-26,PAPER-NL,FY25-Q1,0.0\r
-Oct-26,PAPER-NL,FY25-Q2,-0.004\r
-Oct-26,PAPER-NL,FY25-Q3,-0.00404\r
-Oct-26,PAPER-NL,FY25-Q4,-0.004082\r
-Oct-26,PAPER-NL,FY26-Q1,0.002062\r
-Oct-26,PAPER-NL,FY26-Q2,0.004103\r
-Oct-26,PAPER-NL,FY26-Q3,0.004061\r
-Oct-26,PAPER-NL,FY26-Q4,0.003981\r
-Oct-26,PAPER-NL,FY27-Q1,0.001971\r
-Oct-26,PAPER-NL,FY27-Q2,0.003922\r
-Oct-26,PAPER-NL,FY27-Q3,0.003884\r
-Oct-26,PAPER-NL,FY27-Q4,0.003846\r
-Oct-26,PAPER-PL,FY25-Q1,0.0\r
-Oct-26,PAPER-PL,FY25-Q2,-0.004\r
-Oct-26,PAPER-PL,FY25-Q3,-0.00404\r
-Oct-26,PAPER-PL,FY25-Q4,-0.004082\r
-Oct-26,PAPER-PL,FY26-Q1,0.002062\r
-Oct-26,PAPER-PL,FY26-Q2,0.004103\r
-Oct-26,PAPER-PL,FY26-Q3,0.004061\r
-Oct-26,PAPER-PL,FY26-Q4,0.003981\r
-Oct-26,PAPER-PL,FY27-Q1,0.001971\r
-Oct-26,PAPER-PL,FY27-Q2,0.003922\r
-Oct-26,PAPER-PL,FY27-Q3,0.003884\r
-Oct-26,PAPER-PL,FY27-Q4,0.003846\r
-Oct-26,PAPER-TR,FY25-Q1,0.0\r
-Oct-26,PAPER-TR,FY25-Q2,-0.004\r
-Oct-26,PAPER-TR,FY25-Q3,-0.00404\r
-Oct-26,PAPER-TR,FY25-Q4,-0.004082\r
-Oct-26,PAPER-TR,FY26-Q1,0.002062\r
-Oct-26,PAPER-TR,FY26-Q2,0.004103\r
-Oct-26,PAPER-TR,FY26-Q3,0.004061\r
-Oct-26,PAPER-TR,FY26-Q4,0.003981\r
-Oct-26,PAPER-TR,FY27-Q1,0.001971\r
-Oct-26,PAPER-TR,FY27-Q2,0.003922\r
-Oct-26,PAPER-TR,FY27-Q3,0.003884\r
-Oct-26,PAPER-TR,FY27-Q4,0.003846\r
-Oct-26,GLASS-DE,FY25-Q1,0.0\r
-Oct-26,GLASS-DE,FY25-Q2,0.012\r
-Oct-26,GLASS-DE,FY25-Q3,-0.005769\r
-Oct-26,GLASS-DE,FY25-Q4,-0.002941\r
-Oct-26,GLASS-DE,FY26-Q1,0.005941\r
-Oct-26,GLASS-DE,FY26-Q2,0.008738\r
-Oct-26,GLASS-DE,FY26-Q3,0.00566\r
-Oct-26,GLASS-DE,FY26-Q4,-0.002731\r
-Oct-26,GLASS-DE,FY27-Q1,-0.002756\r
-Oct-26,GLASS-DE,FY27-Q2,-0.002782\r
-Oct-26,GLASS-DE,FY27-Q3,0.0\r
-Oct-26,GLASS-DE,FY27-Q4,0.002809\r
-Oct-26,GLASS-GB,FY25-Q1,0.0\r
-Oct-26,GLASS-GB,FY25-Q2,0.012\r
-Oct-26,GLASS-GB,FY25-Q3,-0.005769\r
-Oct-26,GLASS-GB,FY25-Q4,-0.002941\r
-Oct-26,GLASS-GB,FY26-Q1,0.005941\r
-Oct-26,GLASS-GB,FY26-Q2,0.008738\r
-Oct-26,GLASS-GB,FY26-Q3,0.00566\r
-Oct-26,GLASS-GB,FY26-Q4,-0.002731\r
-Oct-26,GLASS-GB,FY27-Q1,-0.002756\r
-Oct-26,GLASS-GB,FY27-Q2,-0.002782\r
-Oct-26,GLASS-GB,FY27-Q3,0.0\r
-Oct-26,GLASS-GB,FY27-Q4,0.002809\r
-Oct-26,GLASS-NL,FY25-Q1,0.0\r
-Oct-26,GLASS-NL,FY25-Q2,0.012\r
-Oct-26,GLASS-NL,FY25-Q3,-0.005769\r
-Oct-26,GLASS-NL,FY25-Q4,-0.002941\r
-Oct-26,GLASS-NL,FY26-Q1,0.005941\r
-Oct-26,GLASS-NL,FY26-Q2,0.008738\r
-Oct-26,GLASS-NL,FY26-Q3,0.00566\r
-Oct-26,GLASS-NL,FY26-Q4,-0.002731\r
-Oct-26,GLASS-NL,FY27-Q1,-0.002756\r
-Oct-26,GLASS-NL,FY27-Q2,-0.002782\r
-Oct-26,GLASS-NL,FY27-Q3,0.0\r
-Oct-26,GLASS-NL,FY27-Q4,0.002809\r
-`,F=`key,quarter,price_oc,volume,source,gli_type\r
+`,E=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -11585,7 +10900,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,I=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,D=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -11616,10 +10931,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let L=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,R=L,z=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/master.py":n,"../../../backend/app/rpc.py":r,"../../../backend/app/service.py":i,"../../../backend/app/workspace.py":a,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":o,"../../../backend/engine/forecast.py":s,"../../../backend/engine/fx.py":c,"../../../backend/engine/gli.py":l,"../../../backend/engine/impacts.py":u,"../../../backend/engine/index.py":d,"../../../backend/engine/nmci_breakdown.py":f,"../../../backend/engine/pipeline.py":p,"../../../backend/engine/wap.py":m}),B=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":h,"../../../samples/beverages/commodities.csv":g,"../../../samples/beverages/commodity_buyer_input.csv":_,"../../../samples/beverages/commodity_prices.csv":v,"../../../samples/beverages/conversion_cost.csv":y,"../../../samples/beverages/cpe_prices.csv":b,"../../../samples/beverages/currencies.csv":x,"../../../samples/beverages/cycles.csv":S,"../../../samples/beverages/deviation_bands.csv":C,"../../../samples/beverages/embedded_exposure.csv":w,"../../../samples/beverages/forecast_volume.csv":T,"../../../samples/beverages/fx.csv":E,"../../../samples/beverages/gli_parameters.csv":D,"../../../samples/beverages/index_overrides.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/model_conversion.csv":A,"../../../samples/beverages/model_feedstocks.csv":j,"../../../samples/beverages/models.csv":M,"../../../samples/beverages/overrides.csv":N,"../../../samples/beverages/price_index.csv":P,"../../../samples/beverages/snapshot_first_cycle.csv":F,"../../../samples/beverages/validation_limits.csv":I}),V=e=>self.postMessage(e),H=null,U=async()=>{V({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let O=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,k=O,A=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/master.py":n,"../../../backend/app/rpc.py":r,"../../../backend/app/service.py":i,"../../../backend/app/workspace.py":a,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":o,"../../../backend/engine/forecast.py":s,"../../../backend/engine/fx.py":c,"../../../backend/engine/gli.py":l,"../../../backend/engine/impacts.py":u,"../../../backend/engine/nmci_breakdown.py":d,"../../../backend/engine/pipeline.py":f,"../../../backend/engine/wap.py":p}),j=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":m,"../../../samples/beverages/cost_model_index.csv":h,"../../../samples/beverages/cpe_prices.csv":g,"../../../samples/beverages/currencies.csv":_,"../../../samples/beverages/cycles.csv":v,"../../../samples/beverages/deviation_bands.csv":y,"../../../samples/beverages/embedded_exposure.csv":b,"../../../samples/beverages/forecast_volume.csv":x,"../../../samples/beverages/fx.csv":S,"../../../samples/beverages/gli_parameters.csv":C,"../../../samples/beverages/keys.csv":w,"../../../samples/beverages/overrides.csv":T,"../../../samples/beverages/snapshot_first_cycle.csv":E,"../../../samples/beverages/validation_limits.csv":D}),M=e=>self.postMessage(e),N=null,P=async()=>{M({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${R}pyodide.mjs`)).loadPyodide({indexURL:R,stdLibURL:`${L}python_stdlib.zip`,packageBaseUrl:L});V({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),V({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(z).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(B,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${k}pyodide.mjs`)).loadPyodide({indexURL:k,stdLibURL:`${O}python_stdlib.zip`,packageBaseUrl:O});M({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),M({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(A).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(A).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(j,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),H=e.globals.get(`_call`),V({type:`ready`})},W=(()=>{try{return new URL(L).host}catch{return L}})(),G=Promise.race([U(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${W}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw V({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${W}`:t}),e});self.addEventListener(`error`,e=>V({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await G;let e=performance.now(),i=JSON.parse(H(n,JSON.stringify(r??{})));V({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){V({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),N=e.globals.get(`_call`),M({type:`ready`})},F=(()=>{try{return new URL(O).host}catch{return O}})(),I=Promise.race([P(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${F}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw M({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${F}`:t}),e});self.addEventListener(`error`,e=>M({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await I;let e=performance.now(),i=JSON.parse(N(n,JSON.stringify(r??{})));M({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){M({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

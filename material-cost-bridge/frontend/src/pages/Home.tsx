@@ -129,7 +129,7 @@ export default function HomePage() {
                     {ex[k].count ? <TriangleAlert className={cx("size-4", k === "limits" || k === "missing" ? "text-warn-text" : "text-muted")} /> : <CircleCheck className="size-4 text-fav-text" />}
                     {EX_LABEL[k]}
                   </span>
-                  <span className="tnum text-muted">{ex[k].count ? <>{ex[k].keys} key{ex[k].keys === 1 ? "" : "s"} · {eur(ex[k].amount, true)}</> : "none"}</span>
+                  <span className="tnum text-muted">{ex[k].count ? <>{ex[k].keys} key{ex[k].keys === 1 ? "" : "s"} · {k === "limits" ? `${eur(ex[k].amount)} left out` : eur(ex[k].amount, true)}</> : "none"}</span>
                 </li>
               ))}
             </ul>

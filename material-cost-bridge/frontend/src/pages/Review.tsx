@@ -85,7 +85,7 @@ export default function ReviewPage() {
               {data ? (
                 <>
                   <div className="mt-2 text-[24px] font-semibold tracking-[-0.02em]">{s.keys} <span className="text-[14px] font-normal text-muted">key{s.keys === 1 ? "" : "s"}</span></div>
-                  <div className="tnum text-[12.5px] text-muted">{s.count} key-quarters · {eur(s.amount, true)} on spend</div>
+                  <div className="tnum text-[12.5px] text-muted">{s.count} key-quarters · {k === "limits" ? `${eur(s.amount)} of spend left out` : `${eur(s.amount, true)} on spend`}</div>
                 </>
               ) : <div className="skeleton mt-2 h-10" />}
               <p className="mt-2 text-[12px] leading-relaxed text-ink-2">{EX_HELP[k]}</p>
@@ -111,7 +111,7 @@ export default function ReviewPage() {
               <thead><tr className="border-y border-line bg-surface-2/60 text-left text-[12px] text-muted">
                 <th className="px-4 py-2 font-medium">{DIM_LABEL[dim]}</th>
                 {EX_ORDER.map((k) => <th key={k} className="px-2 py-2 text-right font-medium" title={EX_LABEL[k]}>{EX_SHORT[k]}</th>)}
-                <th className="px-4 py-2 text-right font-medium">On spend</th>
+                <th className="px-4 py-2 text-right font-medium" title="Spend left out, plus the effect on spend of the other exceptions">Spend</th>
               </tr></thead>
               <tbody>
                 {groups.length === 0 && <tr><td colSpan={6} className="px-4 py-6 text-center text-muted">{data ? "Nothing to show." : "Loading…"}</td></tr>}
@@ -120,13 +120,13 @@ export default function ReviewPage() {
                     className={cx("cursor-pointer border-b border-line last:border-0 hover:bg-surface-2", group === g && "bg-surface-2 font-medium")}>
                     <td className="max-w-[16rem] truncate px-4 py-2">{g}</td>
                     {EX_ORDER.map((k) => <td key={k} className="tnum px-2 py-2 text-right">{x[k] || <span className="text-muted">–</span>}</td>)}
-                    <td className="tnum px-4 py-2 text-right">{eur(x.amount, true)}</td>
+                    <td className="tnum px-4 py-2 text-right">{eur(x.amount)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <p className="border-t border-line px-4 py-2 text-[11.5px] text-muted">Click a row to list only its exceptions below. Effect on spend: cost increase +.</p>
+          <p className="border-t border-line px-4 py-2 text-[11.5px] text-muted">Click a row to list only its exceptions below.</p>
         </div>
 
         {/* sources */}
@@ -155,8 +155,8 @@ export default function ReviewPage() {
             <thead><tr className="border-y border-line bg-surface-2/60 text-left text-[12px] text-muted">
               <th className="px-4 py-2 font-medium">Key</th><th className="px-2 py-2 font-medium">Quarter</th><th className="px-2 py-2 font-medium">Exception</th>
               <th className="px-2 py-2 font-medium">Price source</th>
-              <th className="px-2 py-2 text-right font-medium">Base → forecast price (EUR)</th><th className="px-2 py-2 text-right font-medium">Move</th>
-              <th className="px-4 py-2 text-right font-medium">On spend</th>
+              <th className="px-2 py-2 text-right font-medium" title="In the key's purchase currency">Previous cycle → forecast price</th><th className="px-2 py-2 text-right font-medium">Move</th>
+              <th className="px-4 py-2 text-right font-medium" title="Left out: forecast spend not counted. Otherwise: effect on spend, cost increase +">Spend</th>
             </tr></thead>
             <tbody>
               {shown.slice(0, 200).map((e) => <ExRow key={`${e.kind}|${e.line.key}|${e.line.quarter}`} e={e} onOpen={() => setOpenKey(e.line.key)} />)}
@@ -191,9 +191,9 @@ function ExRow({ e, onOpen }: { e: Exception; onOpen: () => void }) {
       <td className="px-2 py-2"><span className={cx("rounded-full px-2 py-0.5 text-[12px]", e.kind === "limits" || e.kind === "missing" ? "bg-warn-soft text-warn-text" : "bg-surface-3 text-ink-2")}>{EX_SHORT[e.kind]}</span>
         {e.kind === "unexplained" && l.cause && <div className="mt-1 text-[11.5px] text-muted">{l.cause}</div>}</td>
       <td className="px-2 py-2 text-[12.5px] text-ink-2">{l.price_source || "–"}</td>
-      <td className="tnum px-2 py-2 text-right whitespace-nowrap">{l.base_price ? l.base_price.toFixed(2) : "–"} → <b>{l.cur_price ? l.cur_price.toFixed(2) : (l.forecast_price ? `${l.forecast_price.toFixed(2)} OC` : "–")}</b></td>
+      <td className="tnum px-2 py-2 text-right whitespace-nowrap">{l.prev_price_oc ? l.prev_price_oc.toFixed(2) : "–"} → <b>{l.forecast_price ? l.forecast_price.toFixed(2) : "–"}</b> <span className="text-[11.5px] text-muted">{l.org_currency}</span></td>
       <td className={cx("tnum px-2 py-2 text-right", e.move !== null && Math.abs(e.move) > 0.0005 && (e.move > 0 ? "text-adv-text" : "text-fav-text"))}>{e.move === null ? "–" : pct(e.move)}</td>
-      <td className="tnum px-4 py-2 text-right">{eur(e.amount, true)}</td>
+      <td className="tnum px-4 py-2 text-right">{e.kind === "limits" ? <>{eur(e.amount)} <span className="text-[11.5px] text-muted">left out</span></> : eur(e.amount, true)}</td>
     </tr>
   );
 }

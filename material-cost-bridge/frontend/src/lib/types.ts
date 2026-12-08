@@ -113,7 +113,7 @@ export const METRIC_HELP: Record<Metric | "unexplained", string> = {
   volume: "Volume change valued at the base price: (base volume − current volume) × base price. Also takes the base spend of new/lost keys and of price-validation outliers (whose current spend is set to 0).",
   nmci: "Net material cost impact: the price change that is not currency. Price impact − Direct FX − Embedded FX.",
   direct_fx: "Translation of original-currency spend into EUR at the new rate versus the base rate.",
-  embedded_fx: "Currency embedded in local-currency prices (06.03 factor × spend), where OC = LC.",
+  embedded_fx: "Currency embedded in local-currency prices (the embedded currency factor × spend), where the purchase currency is the local currency.",
   unexplained: "Spend change the rules leave unallocated: code churn, new keys in quarter on quarter, actual spend ≠ price × volume.",
 };
 
