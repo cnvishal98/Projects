@@ -357,7 +357,8 @@ NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_pric
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
 SKIPPED_SHEETS = {"mapping", "sheet 1"}
-MODES = ("full", "incremental")
+MODES = ("auto", "full", "incremental")
+FULL_SHARE = 0.95   # a file holding at least this share of the stored codes is a full extract
 
 
 class LoadError(Exception):
@@ -444,6 +445,7 @@ class _Sql:
 
 class MasterDB:
     def __init__(self, path: Path | None = None, url: str | None = None):
+        self.decision = ""                     # how the last write was done, for the load log
         self.lock = threading.RLock()          # writes: one at a time, on self.conn
         self.read_lock = threading.Lock()      # reads use their own connection, so a long load never blocks the screen
         self._local = threading.local()
@@ -497,7 +499,10 @@ class MasterDB:
         with self.tx() as s:
             s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")
             v = s.ex("SELECT version FROM md_meta").fetchone()
-            if v is not None and v[0] != SCHEMA_VERSION:       # an older layout: start again (data is reloaded from files)
+            # the first layout had no version row: tables without one are old too
+            had_tables = s.ex("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'md_tables'" if self.kind == "sqlite"
+                              else "SELECT 1 FROM information_schema.tables WHERE table_name = 'md_tables'").fetchone()
+            if (v is not None and v[0] != SCHEMA_VERSION) or (v is None and had_tables):   # older layout: start again (files are reloaded)
                 for name in [*SCHEMA, "tables"]:
                     s.ex(f"DROP TABLE IF EXISTS md_{name}")
                 s.ex("DELETE FROM md_meta")
@@ -523,9 +528,11 @@ class MasterDB:
         cols = SCHEMA[name][2]
         scoped = "cycle" in cols
         if scoped and not cycle:
-            raise LoadError(f"{SCHEMA[name][0]} is loaded for one cycle: pick the cycle first.")
+            raise LoadError(f"{SCHEMA[name][0]} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
         where, args = (" WHERE cycle = ?", (cycle,)) if scoped else ("", ())
         with self.tx() as s:
+            if mode == "auto":
+                mode, self.decision = self._decide(s, name, rows, where, args)
             if mode == "full":
                 s.ex(f"DELETE FROM md_{name}{where}", args)
             else:
@@ -538,6 +545,22 @@ class MasterDB:
             s.insert(f"md_{name}", cols, rows)
             self._count(s, name, source, mode)
         return len(rows)
+
+    def _decide(self, s: _Sql, name: str, rows: list[tuple], where: str, args) -> tuple[str, str]:
+        """Full or incremental, worked out from the file: a file that holds (nearly) every stored code is a full
+        extract, so codes missing from it are removed; a smaller file only adds and updates."""
+        k = SCHEMA[name][2].index(NK[name])
+        stored = {r[0] for r in s.ex(f"SELECT DISTINCT {NK[name]} FROM md_{name}{where}", args).fetchall()}
+        if not stored:
+            return "full", "first load"
+        in_file = {r[k] for r in rows}
+        both = len(stored & in_file)
+        if both >= FULL_SHARE * len(stored):
+            gone = len(stored) - both
+            return "full", (f"full load: the file holds {both:,} of the {len(stored):,} stored codes"
+                            + (f"; {gone:,} not in the file were removed" if gone else ""))
+        return "incremental", (f"update: the file holds {len(in_file):,} codes ({len(in_file - stored):,} new); "
+                               f"the other {len(stored) - both:,} stored codes were kept")
 
     def add_missing(self, name: str, rows: list[tuple], source: str) -> int:
         """Adds rows whose code is not in the table yet; never changes an existing row."""
@@ -710,7 +733,7 @@ class Job:
 
     def start(self, db: MasterDB, files: list[tuple[str, Path]], mode: str, cycle: str | None) -> dict:
         if mode not in MODES:
-            raise LoadError("Pick a full or an incremental load.")
+            raise LoadError(f"Unknown load type '{mode}'.")
         with self.lock:
             if self.state["running"]:
                 raise LoadError("A load is already running. Wait for it to finish.")
@@ -741,13 +764,13 @@ def _open(path: Path):
         raise LoadError(f"Could not open as an Excel workbook ({type(e).__name__}).") from e
 
 
-def load_file(db: MasterDB, filename: str, path: Path, mode: str = "full", cycle: str | None = None, say=print) -> list[str]:
+def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle: str | None = None, say=print) -> list[str]:
     """Works out what each sheet is from its headers and loads it. Returns the tables written."""
     cycle = cycle_name(cycle) if cycle else None
     wb = _open(path)
     done: list[str] = []
     sheets = {s.lower(): s for s in wb.sheetnames}
-    how = "full load" if mode == "full" else "incremental load"
+    how = {"full": " (full load)", "incremental": " (update)"}.get(mode, "")
     found = []
     for low, real in sheets.items():
         if low in SKIPPED_SHEETS and "5 key - new" in sheets:
@@ -765,10 +788,11 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "full", cycle
         head = [next(rows, ()) for _ in range(2)]
         table = "fx_key" if kind == "fx" else kind
         scoped = "cycle" in SCHEMA[table][2]
-        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]} ({how}{f', cycle {cycle}' if scoped and cycle else ''})…")
+        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
+        db.decision = ""
         n = READERS[kind](db, head, rows, filename, mode, cycle, say)
-        say(f"{filename}: {n:,} rows {'loaded' if mode == 'full' else 'added or updated'} ({time.time() - t0:.0f} s).")
+        say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")
         done.append(table)
     wb.close()
     if not done:
@@ -803,7 +827,7 @@ def _cols(header: tuple) -> dict[str, list[int]]:
 
 def _need_cycle(cycle, what):
     if not cycle:
-        raise LoadError(f"{what} is loaded for one cycle: pick the cycle on the load screen.")
+        raise LoadError(f"{what} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
     return cycle
 
 
@@ -900,7 +924,7 @@ def _read_actuals(db, head, rows, src, mode, cycle, say):
             if d:
                 out.append((cycle, k, q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),
                             d.get("eur_price", 0.0), d.get("eur_spend", 0.0)))
-    if mode == "incremental":   # keys in the file with only zeros still clear their old values
+    if mode != "full":   # keys in the file with only zeros still clear their old values
         _clear_keys(db, "actuals", cycle, seen - {r[1] for r in out})
     return db.write("actuals", out, src, mode, cycle)
 
@@ -918,7 +942,7 @@ def _clear_keys(db: MasterDB, name: str, cycle: str, keys: set[str]) -> None:
 def _read_cpe(db, head, rows, src, mode, cycle, say):
     in_file = cycle_name(head[0][0]) if head[0] and _txt(head[0][0]) else None
     if cycle and in_file and in_file != cycle:
-        raise LoadError(f"{src} holds CPE prices for the {in_file} cycle, but {cycle} was picked. Pick {in_file}, or load the right file.")
+        raise LoadError(f"{src} holds CPE prices for {in_file}, but the current cycle is {cycle}. Load the {cycle} CPE file.")
     cycle = _need_cycle(cycle or in_file, "CPE")
     cols = [(i, quarter(q)) for i, q in enumerate(head[1]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
     out, seen = [], set()
@@ -930,7 +954,7 @@ def _read_cpe(db, head, rows, src, mode, cycle, say):
             v = _num(r[i]) if i < len(r) else 0.0
             if v:
                 out.append((cycle, _txt(r[0]), q, v))
-    if mode == "incremental":
+    if mode != "full":
         _clear_keys(db, "cpe", cycle, seen - {r[1] for r in out})
     return db.write("cpe", out, src, mode, cycle)
 
@@ -945,9 +969,9 @@ def _read_fx(db, head, rows, src, mode, cycle, say):
         if i >= 2 and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):
             cols.append((i, cyc, quarter(q)))
     if not cycle:
-        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}: pick the cycle to load.")
+        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")
     if cycle not in found:
-        raise LoadError(f"{src} has no {cycle} cycle (it holds {', '.join(found)}).")
+        raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")
     cols = [(i, q) for i, c, q in cols if c == cycle]
     sets: dict[tuple, str] = {}
     rates: list[tuple] = []
@@ -979,7 +1003,7 @@ READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "ac
            "cpe": _read_cpe, "fx": _read_fx}
 
 
-def import_file(db, filename, path, say=print, mode="full", cycle=None):   # older call shape
+def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape
     return load_file(db, filename, path, mode, cycle, say)
 
 

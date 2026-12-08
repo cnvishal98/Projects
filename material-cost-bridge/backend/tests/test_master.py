@@ -66,7 +66,7 @@ def db(tmp_path):
     return m.MasterDB(path=tmp_path / "master.sqlite")
 
 
-def load(db, tmp_path, name, raw, mode="full", cycle=None):
+def load(db, tmp_path, name, raw, mode="auto", cycle=None):
     p = tmp_path / name
     p.write_bytes(raw)
     return m.load_file(db, name, p, mode, cycle, lambda _: None)
@@ -118,7 +118,7 @@ def test_full_load_replaces_master(db, tmp_path):
 
 
 def test_transaction_data_is_loaded_per_cycle(db, tmp_path):
-    with pytest.raises(m.LoadError, match="pick the cycle"):
+    with pytest.raises(m.LoadError, match="no open cycle"):
         load(db, tmp_path, "actual.xlsx", ACTUAL)
     load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Oct-26")
     load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Aug-26")
@@ -128,7 +128,7 @@ def test_transaction_data_is_loaded_per_cycle(db, tmp_path):
     t = {x["name"]: x for x in db.tables()}
     assert t["actuals"]["rows"] == 2 and t["actuals"]["by_cycle"] == {"Aug-26": 1, "Oct-26": 1}
     # CPE names its cycle in the file: it must match the cycle picked
-    with pytest.raises(m.LoadError, match="Pick Oct-26"):
+    with pytest.raises(m.LoadError, match="current cycle is Aug-26"):
         load(db, tmp_path, "cpe.xlsx", CPE, cycle="Aug-26")
     load(db, tmp_path, "cpe.xlsx", CPE, cycle="Oct-26")
     assert {(x["key"], x["quarter"], x["cpe_price_oc"]) for x in db.page("cpe")["rows"]} == {
@@ -148,9 +148,9 @@ def test_incremental_transaction_load(db, tmp_path):
 
 
 def test_fx_reads_only_the_chosen_cycle(db, tmp_path):
-    with pytest.raises(m.LoadError, match="pick the cycle"):
+    with pytest.raises(m.LoadError, match="no open cycle"):
         load(db, tmp_path, "fx.xlsx", FX)
-    with pytest.raises(m.LoadError, match="no Dec-26 cycle"):
+    with pytest.raises(m.LoadError, match="no rates for the current cycle, Dec-26"):
         load(db, tmp_path, "fx.xlsx", FX, cycle="Dec-26")
     load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")
     rows = db.page("fx_key")["rows"]                     # one row per key and rate type
@@ -239,3 +239,37 @@ def test_reads_do_not_wait_for_a_load(db, tmp_path):
         t.start()
         t.join(timeout=5)
     assert got == [2]
+
+
+def key_row(i):
+    return [f"{i}_S-STX001-Tonnes-DDP-EUR", "Dairy", "Milk", "Skim - EU", "Tonnes", "DDP", "a@example.com", f"{i}_S", "skim",
+            "Region A", "Cluster A1", "Region A", "Country A", "Site 1", "STX001", None, "TOP GLI", "DDP", "EUR", None]
+
+
+def test_the_app_decides_full_or_update(db, tmp_path):
+    log = []
+    run = lambda name, raw: m.load_file(db, name, (tmp_path / name).write_bytes(raw) and tmp_path / name, say=log.append)  # noqa: E731
+    run("a.xlsx", five_key_rows(*[key_row(i) for i in range(40)]))
+    assert db.page("five_key")["total"] == 40 and "first load" in log[-1]
+    run("b.xlsx", five_key_rows(*[key_row(i) for i in range(5)], key_row(99)))       # a few changes: an update
+    assert db.page("five_key")["total"] == 41 and "update" in log[-1] and "1 new" in log[-1]
+    run("c.xlsx", five_key_rows(*[key_row(i) for i in range(1, 41)]))                # the whole extract again: full
+    assert db.page("five_key")["total"] == 40 and "full load" in log[-1] and "2 not in the file were removed" in log[-1]
+    assert db.page("five_key", q="99_S")["total"] == 0 and db.page("five_key", q="40_S")["total"] == 1
+
+
+def test_api_loads_transaction_data_into_the_current_cycle():
+    os.environ["MCB_STORE"] = "memory"
+    from fastapi.testclient import TestClient
+    from app.main import app, current_cycle
+    c = TestClient(app)
+    cur = c.get("/api/master").json()["current_cycle"]
+    assert cur and cur == current_cycle()
+    assert c.post("/api/master/import", files=[("files", ("actual.xlsx", ACTUAL))]).status_code == 200
+    for _ in range(100):
+        j = c.get("/api/master/job").json()
+        if not j["running"]:
+            break
+        time.sleep(0.1)
+    assert j["error"] is None, j
+    assert c.get(f"/api/master/actuals?cycle={cur}").json()["total"] == 1

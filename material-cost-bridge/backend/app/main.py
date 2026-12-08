@@ -369,8 +369,15 @@ def _master_open(m):
 def master_tables():
     db, job = master()
     planning = [c["cycle"] for c in ws().info()["cycles"]]
-    return {"tables": db.tables(), "job": job.status(), "checks": db.checks(), "summary": db.summary(),
+    return {"tables": db.tables(), "job": job.status(), "summary": db.summary(), "current_cycle": current_cycle(),
             "cycles": sorted(set(planning) | set(db.cycles()), key=__import__("app.master", fromlist=["_ckey"])._ckey)}
+
+
+def current_cycle() -> str | None:
+    """The cycle transaction data is loaded into: the latest one that is not closed."""
+    cs = [c for c in ws().info()["cycles"] if not c.get("snapshot_only")]
+    live = [c for c in cs if c["state"] != "closed"]
+    return live[-1]["cycle"] if live else None
 
 
 @app.get("/api/master/job")
@@ -379,9 +386,10 @@ def master_job():
 
 
 @app.post("/api/master/import")
-async def master_import(files: list[UploadFile] = File(...), mode: str = Form("full"), cycle: str = Form("")):
-    """Workbooks (.xlsx); `mode` full or incremental, `cycle` for transaction data. Saved to temporary files, then read
-    in the background; poll /api/master/job."""
+async def master_import(files: list[UploadFile] = File(...), mode: str = Form("auto"), cycle: str = Form("")):
+    """Workbooks (.xlsx). The app works out full or incremental per table (`mode` can force one), and transaction data
+    goes to the current cycle unless `cycle` names another. Saved to temporary files, then read in the background;
+    poll /api/master/job."""
     import tempfile
     from app import master as m
     db, job = master()
@@ -400,7 +408,7 @@ async def master_import(files: list[UploadFile] = File(...), mode: str = Form("f
                         raise HTTPException(413, f"{name} is larger than 400 MB.")
                     out.write(chunk)
             saved.append((name, Path(tmp)))
-        return job.start(db, saved, mode, cycle.strip() or None)
+        return job.start(db, saved, mode, cycle.strip() or current_cycle())
     except (HTTPException, m.ImportError_) as e:
         for _, p in saved:
             p.unlink(missing_ok=True)
