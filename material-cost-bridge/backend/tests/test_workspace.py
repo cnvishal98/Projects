@@ -154,3 +154,23 @@ def test_file_store_round_trip(tmp_path, base):
     w1.act("Oct-26", "lock", "fp", "fpa")
     w2 = Workspace(FileStore(tmp_path))
     assert w2.state_of("Oct-26") == "locked" and w2.audit()[0]["action"] == "cycle"
+
+
+def test_upgrade_never_deletes_user_data(tmp_path):
+    """An older workspace missing a new input table keeps everything: its edits, its log and the Data screen database."""
+    w = Workspace(FileStore(tmp_path))
+    (tmp_path / "master.sqlite").write_bytes(b"loaded data")
+    (tmp_path / "tables" / "cost_model_index.csv").unlink()           # as written by an older version
+    before = {p.name for p in tmp_path.rglob("*") if p.is_file()} - {"cost_model_index.csv"}
+    w2 = Workspace(FileStore(tmp_path))
+    assert (tmp_path / "master.sqlite").read_bytes() == b"loaded data"
+    assert before <= {p.name for p in tmp_path.rglob("*") if p.is_file()}
+    assert len(w2.tables["cost_model_index"]) > 0                    # demo workspace: the demo rows are added
+
+
+def test_clear_keeps_the_data_screen_database(tmp_path):
+    s = FileStore(tmp_path)
+    Workspace(s)
+    (tmp_path / "master.sqlite").write_bytes(b"loaded data")
+    s.clear()
+    assert (tmp_path / "master.sqlite").exists() and not s.tables
