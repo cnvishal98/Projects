@@ -118,7 +118,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
     <div className="min-h-full">
 
       {/* controls */}
-      <div className="sticky top-0 z-30 border-b border-line bg-page/85 backdrop-blur-md">
+      <div className="sticky top-0 z-30 border-b border-line bg-page">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-end gap-x-4 gap-y-3 px-4 py-3 sm:px-6">
           <Field label="Comparison">
             <Segmented label="Comparison" value={st.mode} onChange={(mode) => set({ mode })}

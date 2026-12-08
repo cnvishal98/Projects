@@ -101,7 +101,7 @@ export function Modal({ title, onClose, children, footer, wide }: { title: React
   }, [onClose]);
   return (
     <div className="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true">
-      <div className="anim-fade absolute inset-0 bg-black/30 backdrop-blur-[2px]" onClick={onClose} />
+      <div className="anim-fade absolute inset-0 bg-black/30" onClick={onClose} />
       <div className={cx("anim-pop relative flex max-h-[calc(100vh-2rem)] w-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-pop", wide ? "max-w-[920px]" : "max-w-[560px]")}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5">
           <h2 className="text-lg font-semibold tracking-tight">{title}</h2>

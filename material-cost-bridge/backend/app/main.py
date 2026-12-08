@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,6 +33,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def time_requests(request, call_next):
+    """Prints any request slower than 0.5 s (shown in the start window and backend/start-log.txt)."""
+    t = time.perf_counter()
+    response = await call_next(request)
+    took = time.perf_counter() - t
+    if took > 0.5:
+        print(f"slow: {request.method} {request.url.path} took {took:.1f} s", flush=True)
+    return response
+
 
 MAX_UPLOAD = 50 * 1024 * 1024
 ROOT = Path(os.environ.get("MCB_WORKSPACE", Path(__file__).resolve().parents[1] / ".workspace"))

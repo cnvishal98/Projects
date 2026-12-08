@@ -26,7 +26,7 @@ export function KeyDrawer({ keyId, lines, selected, mode, sign, onClose }: {
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={`Key ${keyId}`}>
-      <div className="anim-fade absolute inset-0 bg-black/25 backdrop-blur-[1px]" onClick={onClose} />
+      <div className="anim-fade absolute inset-0 bg-black/25" onClick={onClose} />
       <aside className="anim-slide relative flex h-full w-full max-w-[680px] flex-col overflow-hidden border-l border-line bg-surface shadow-pop">
         <header className="flex items-start justify-between gap-4 border-b border-line px-6 py-5">
           <div className="min-w-0">

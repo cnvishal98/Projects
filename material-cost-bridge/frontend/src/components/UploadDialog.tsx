@@ -49,7 +49,7 @@ export function UploadDialog({ source, meta, onClose, onLoaded }: {
 
   return (
     <div className="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true" aria-labelledby="upload-title">
-      <div className="anim-fade absolute inset-0 bg-black/30 backdrop-blur-[2px]" onClick={onClose} />
+      <div className="anim-fade absolute inset-0 bg-black/30" onClick={onClose} />
       <div className="anim-pop relative w-full max-w-[620px] overflow-hidden rounded-2xl border border-line bg-surface shadow-pop">
         <div className="flex items-start justify-between gap-4 px-6 pt-5">
           <div>

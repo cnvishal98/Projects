@@ -8,7 +8,8 @@
     <meta name="claude:search" content="A material cost planning app for procurement and finance: forecast cycles move through stages from setup to closed, data teams load CSV files with checks and a preview of every change, buyers edit quarter-on-quarter %, override prices and index overrides, approvers clear prices outside the limits, and every change lands in an audit log. A cost bridge tab splits spend change into volume, price, NMCI and FX with a waterfall and drill-down. Clean light and dark finance styling. Also called a procurement forecast or cost planning tool." />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Crect x='6' y='9' width='4' height='16' rx='1' fill='%23fff'/%3E%3Crect x='12' y='9' width='4' height='6' rx='1' fill='%23ec4647'/%3E%3Crect x='18' y='15' width='4' height='4' rx='1' fill='%23338ced'/%3E%3Crect x='24' y='11' width='4' height='14' rx='1' fill='%23fff'/%3E%3C/svg%3E" />
     <script>
-      try { const t = localStorage.getItem("mcb-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+      var t = "light"; try { t = localStorage.getItem("mcb-theme") || "light"; } catch (e) {}
+      if (t !== "system") document.documentElement.dataset.theme = t;
     </script>
   </head>
   <body>

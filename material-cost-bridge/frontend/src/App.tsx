@@ -171,7 +171,7 @@ function ThemeToggle() {
     const n = next[t];
     setT(n);
     if (n === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = n;
-    try { if (n === "system") localStorage.removeItem("mcb-theme"); else localStorage.setItem("mcb-theme", n); } catch { /* ignore */ }
+    try { localStorage.setItem("mcb-theme", n); } catch { /* ignore */ }
   };
   const Icon = t === "light" ? Sun : t === "dark" ? Moon : Monitor;
   return <Button variant="ghost" title={`Theme: ${t} (click to change)`} icon={<Icon className="size-4" />} onClick={apply} />;

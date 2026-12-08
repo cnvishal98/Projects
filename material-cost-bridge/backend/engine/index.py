@@ -135,38 +135,56 @@ def model_index(*, quarters: list[str], models: pd.DataFrame, model_feedstocks: 
             rate_cache[k] = {quarter_index(q): (a.get(q, 0.0) / b.get(q, 0.0) if b.get(q, 0.0) else 0.0) for q in a.index}
         return rate_cache[k]
 
+    # Look-ups built once (not per model and quarter): commodity type and currency, each model's feedstock and
+    # conversion lines as plain tuples.
+    com_type = {f: str(t) for f, t in zip(com.index, com["type"])}
+    com_ccy = {f: c for f, c in zip(com.index, com["currency"])} if "currency" in com.columns else {}
+
+    def lines(df: pd.DataFrame, cols: list[str]) -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        for r in df[["model", *[c for c in cols if c in df.columns]]].to_dict("records"):
+            out.setdefault(r["model"], []).append(r)
+        return out
+
+    fs_by = lines(model_feedstocks, ["feedstock", "weightage", "lag", "currency"])
+    cc_by = lines(model_conversion, ["component", "weightage", "lag", "currency"])
+    fs_prep = {}
+    for mdl, fl in fs_by.items():
+        out = []
+        for f in fl:
+            kind = com_type.get(f["feedstock"], "EA")
+            ccy = com_ccy.get(f["feedstock"]) if kind.upper() == "EA" and f["feedstock"] in com_type else (f.get("currency") or "")
+            out.append((str(f["feedstock"]), f["feedstock"], _f(f["weightage"]), str(f["lag"]), kind.upper().startswith("NON"), ccy))
+        fs_prep[mdl] = out
+    cc_prep = {mdl: [(str(c["component"]), c["component"], _f(c["weightage"]), str(c["lag"]), c.get("currency") or "")
+                     for c in cl] for mdl, cl in cc_by.items()}
+
     rows = []
     for m in models.itertuples():
         appl = {c: _b(getattr(m, c, False)) for c in ("feedstock", "feedstock_forex", "conversion_forex", "price_index")}
-        fs = model_feedstocks[model_feedstocks["model"] == m.model]
-        cc = model_conversion[model_conversion["model"] == m.model]
+        fs = fs_prep.get(m.model, [])
+        cc = cc_prep.get(m.model, [])
         for qi in qis:
             fi = ffx = ci = cfx = gfi = fwo = cwo = 0.0
-            for f in fs.itertuples():
-                w, lag = _f(f.weightage), str(f.lag)
-                kind = str(com.at[f.feedstock, "type"]) if f.feedstock in com.index else "EA"
-                o = ovr.get((m.model, qi, str(f.feedstock)), 0.0)
-                if kind.upper().startswith("NON"):
-                    base = gross = buyer.get((f.feedstock, qi), 0.0)
+            for name, feed, w, lag, non, f_ccy in fs:
+                o = ovr.get((m.model, qi, name), 0.0)
+                if non:
+                    base = gross = buyer.get((feed, qi), 0.0)
                 else:
-                    base = price_movement(prices.get(f.feedstock, {}), qi, lag)
-                    gross = price_movement(gross_prices.get(f.feedstock, {}), qi, lag)
+                    base = price_movement(prices.get(feed, {}), qi, lag)
+                    gross = price_movement(gross_prices.get(feed, {}), qi, lag)
                 mv = o if o != 0 else base
                 fi += mv * w
                 fwo += base * w          # 14.09 'Final QOQ Movement - without Override with Wgt.'
                 gfi += gross * w         # 14.09 'QOQ Movement based on Gross Price with Wgt.'
-                f_ccy = (com.at[f.feedstock, "currency"] if kind.upper() == "EA" and f.feedstock in com.index
-                         else getattr(f, "currency", "") or "")
                 ffx += forex_movement(xrate(m.currency, f_ccy), qi, lag) * w * (1 + mv) if f_ccy else 0.0
-            for c in cc.itertuples():
-                w = _f(c.weightage)
-                o = ovr.get((m.model, qi, str(c.component)), 0.0)
-                raw = conv.get((c.component, m.country, qi), 0.0)
+            for name, comp, w, lag, c_ccy in cc:
+                o = ovr.get((m.model, qi, name), 0.0)
+                raw = conv.get((comp, m.country, qi), 0.0)
                 mv = o if o != 0 else raw
                 ci += mv * w
                 cwo += raw * w           # 14.15 'Final QOQ Movement - without Override with Wgt.'
-                c_ccy = getattr(c, "currency", "") or ""
-                cfx += forex_movement(xrate(m.currency, c_ccy), qi, str(c.lag)) * w * (1 + mv) if c_ccy else 0.0
+                cfx += forex_movement(xrate(m.currency, c_ccy), qi, lag) * w * (1 + mv) if c_ccy else 0.0
             fi = fi if appl["feedstock"] else 0.0
             ffx = ffx if appl["feedstock_forex"] else 0.0
             cfx = cfx if appl["conversion_forex"] else 0.0
