@@ -32,6 +32,10 @@ interface (`backend/app/workspace.py`), so PostgreSQL can replace it without cha
    The first start installs pandas and the web server from pypi.org (a few minutes); later starts take seconds.
 4. The app opens at http://127.0.0.1:8000. Keep the black window open while you use it; close it to stop.
 
+While it runs, it updates itself: every 90 seconds it checks GitHub for a newer version of this folder, copies it in
+(your `.venv` and `.workspace` stay), restarts in a few seconds and shows a "Refresh" button on the page
+(`backend/run_local.py`; set `MCB_NO_UPDATE=1` to switch this off).
+
 Your changes are kept in `backend/.workspace/` between starts. The screens it serves are a build kept in
 `backend/app/web/`: after changing the frontend, rebuild them with `npm run build:local` in `frontend/`.
 
