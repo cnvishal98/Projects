@@ -116,7 +116,7 @@ export default function App() {
         {!DEMO && <UpdateBanner />}
 
         {tab === "reports" ? <BridgePage rev={rev} /> : (
-          <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
+          <main className={cx("mx-auto px-4 sm:px-6", tab === "input" ? "max-w-[1920px] py-3" : "max-w-[1440px] py-6")}>
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
                 {tab === "home" && <HomePage />}
