@@ -7,26 +7,33 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 
 ## Screens
 
-| Screen | Who | What |
+The app opens on **Home**: the forecast cycle as five steps, left to right, with where each step stands for the
+chosen cycle, what needs attention, and a short guide to how the change in cost is explained. A step bar at the top
+of every screen leads through the same five steps, and each step ends with a link to the next.
+
+| Step | Who | What |
 |---|---|---|
-| **Data** | Data maintainer | One screen for master data (Site, GLI / FG, 5 Key) and transaction data by cycle (Actuals, CPE, exchange rates at 5 Key level). Load workbooks as a full or an incremental load; transaction data for a chosen cycle; a 5 Key file also adds the sites and GLIs it uses that are missing. Checks before the cycle; search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time. The old model input tables are under 'Calculation inputs' (linked from this screen) until the calculation reads these tables |
-| **Cycles** | FP&A | Open → Locked → Closed (Locked can be unlocked); start a new cycle (copies settings and planning input); data checklist; history |
-| **Data** | Model owner, data integration, analysts | Every input table; load a CSV, see the checks and every added / changed / removed row before accepting; copy or download |
-| **Buyer input** | Buyers, analysts | Quarter-on-quarter % for commodities without a market price, override prices, index overrides; reason required |
-| **Price validation** | Everyone (read-only) | Prices outside the cycle-on-cycle % or NMCI limits. With the cycle's switch on they are left out of the bridge, as in Anaplan; fix the price or the limits to bring one back |
-| **Bridge** | Everyone | COC / YOY / QOQ bridge, NMCI breakdown, drill-down |
+| **1 Data** | Data maintainer | One screen for master data (Site, GLI / FG, 5 Key) and transaction data by cycle (Actuals, CPE, exchange rates at 5 Key level; the cost model index is still loaded under Calculation inputs). Load workbooks as a full or an incremental load; transaction data for a chosen cycle; a 5 Key file also adds the sites and GLIs it uses that are missing. Checks before the cycle; search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time. The old model input tables are under 'Calculation inputs' (linked from this screen) until the calculation reads these tables |
+| **2 Buyer input** | Buyers | Override prices per 5 Key and quarter; reason required |
+| **3 Check** | FP&A with buyers | What needs attention, found by the app (nobody validates prices line by line): prices left out by the limits, keys with volume but no price, big price moves against the base (threshold ±10–50%), change the rules can't allocate. By category / country / supplier, largest first, with the key's detail and a download. Where forecast prices come from |
+| **4 Reports** | FP&A, procurement leadership | Cost bridge (waterfall, movers, by quarter, reconciliation); Summary (cycle on cycle, year on year and quarter on quarter side by side); Impact by category, country, site, supplier or material down to the 5 Key; NMCI breakdown and NMCI parts by category; Forecast by quarter (spend, volume and price by quarter and year against a base cycle, growth on the year before) |
+| **5 Lock & close** | FP&A | Open → Locked → Closed (Locked can be unlocked); history |
 | **Audit log** | Everyone | Who changed what, from and to, when and why |
 
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
-in the audit log.
+in the audit log. Starting a new cycle is not in the app for now.
 
-What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (FP&A can
-unlock); master data any time. Closing a cycle freezes its numbers. Every
-accepted change recalculates the model; a change that breaks the calculation is refused and not stored.
+What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (it can be
+unlocked); master data any time. Closing a cycle freezes its numbers. Every accepted change recalculates the model; a
+change that breaks the calculation is refused and not stored.
 
-There is **no sign-in yet**: pick who you are acting as at the top right (the role is trusted as given). There is
-**no database yet**: the workspace is kept in files in `backend/.workspace/` (git-ignored) behind a `Store`
-interface (`backend/app/workspace.py`), so PostgreSQL can replace it without changing the rules or screens.
+**Cost models are not built in the app for now.** Their result comes in as data: the **cost model index** per cycle ×
+5 Key × quarter (`cost_model_index`: the quarter-on-quarter index, with its feedstock, conversion and forex parts for
+the NMCI breakdown; blank parts are 0 and their share of NMCI shows as Others). A key with an index row in the cycle
+counts as having a cost model in the forecast rules.
+
+The workspace is kept in files in `backend/.workspace/` (git-ignored), or in PostgreSQL (see below), behind a `Store`
+interface (`backend/app/workspace.py`).
 
 ## Run it on your computer (no coding)
 
@@ -66,7 +73,7 @@ The app starts with a made-up soft drinks dataset (`samples/beverages/`, regener
 from your own inputs (a .zip of the same CSV files; **Template** downloads a small consistent slice of them). Delete
 `backend/.workspace/` to start again from the demo data.
 
-Everything is calculated from raw data: FX rates, GLI New/Existing and Top/Tail, the commodity index per cost model,
+Everything except the cost model index is calculated from raw data: FX rates, GLI New/Existing and Top/Tail,
 embedded currency factors, weighted-average prices, the Forecast Engine, code churn, price validation and the
 COC / YOY / QOQ impacts with the NMCI breakdown (actualisation, baseline, feedstock, conversion, forex, others).
 Nothing is taken from Anaplan. See `docs/anaplan_logic.md`.
@@ -104,7 +111,7 @@ Changes made in the demo are lost on reload. To host Pyodide yourself, build wit
 ```
 backend/engine/forecast.py  Forecast Engine (04.02)            backend/engine/pipeline.py  inputs -> cycles -> validation
 backend/engine/impacts.py   impact modules (07.01-07.03)       backend/app/   FastAPI, dataset handling, workspace, rpc
-frontend/src/pages/         Cycles, Data, BuyerInput, PriceChecks, Bridge, Audit
+frontend/src/pages/         Home, MasterData, BuyerInput, Review (Check), Bridge (Reports), Close, Audit, Data (calculation inputs)
 frontend/src/components/    waterfall, quarter chart, movers, drill-down grid, key drawer, upload, planning UI
 frontend/src/lib/           types, aggregation, formatting, data source and planning client (HTTP or in-browser)
 frontend/src/worker/        in-browser engine (Pyodide) for the demo build

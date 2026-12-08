@@ -14,15 +14,15 @@ the app should follow FP&A habits: versions, period rollups, drill-down, and imp
 implements the Anaplan COC / YOY / QOQ impact modules (saving = positive), documented in `docs/anaplan_logic.md`,
 with open decisions listed there. That supersedes the prototype method below for the production engine,
 pending the owner's answers on the listed issues. The prototype section is kept for reference.
-The Forecast Engine (04.02) and every upstream module (00.05 FX, 04.03 GLI Top/Tail, 14.xx index, 06.03 embedded factors,
-16.01/05.03 WAP) and the NMCI breakdown (`engine/nmci_breakdown.py`) are built from raw data (`engine/*.py`, chained in `engine/pipeline.py`); nothing is pulled from Anaplan.
+The Forecast Engine (04.02) and every upstream module (00.05 FX, 04.03 GLI Top/Tail, 06.03 embedded factors,
+16.01/05.03 WAP) and the NMCI breakdown (`engine/nmci_breakdown.py`) are built from raw data (`engine/*.py`, chained in `engine/pipeline.py`); nothing is pulled from Anaplan. The cost model index is an input.
 Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Jan–Dec. Demo cycles: Feb-26, Aug-26, Oct-26
 (current), plus a Nov-25 snapshot; all heavy. Demo data is a made-up soft drinks dataset in `samples/beverages/`.
 The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
 material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
 
 **Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
-approvals, as in Anaplan), file loads with checks and preview, buyer input, read-only price validation list, audit log (`backend/app/workspace.py`, screens in
+approvals, as in Anaplan), file loads with checks and preview, buyer input, audit log (`backend/app/workspace.py`, screens in
 `frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, FX at 5 Key per cycle) live in their own
 database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or PostgreSQL), loaded on the Data screen (full or
 incremental; transaction data per cycle; a 5 Key load adds missing sites and GLIs). The owner wants no Anaplan wording
@@ -30,6 +30,15 @@ or module numbers on screen; the calculations do not use them yet (they still ru
 JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in and no roles for now (owner's choice): everyone may do everything; a name box labels audit entries. Role rules stay in the code behind `ENFORCE_ROLES` for when sign-in arrives. The demo build runs the backend's Python in the browser
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
 scheduled feeds, exports. Process map: `docs/process_flow.html`.
+
+**Screens (Dec 2026):** the app opens on a Home page that shows the cycle as five steps (1 Data, 2 Buyer input,
+3 Check the forecast, 4 Reports, 5 Lock & close), with a step bar on every screen. The Cycles tab, the price validation
+screen and "start new cycle" are removed (owner: new cycle comes later). Check lists exceptions found by the app instead of
+line-by-line validation. Reports: cost bridge, summary of all three comparisons, impact by dimension, NMCI breakdown,
+forecast by quarter. **Cost models are removed for now** (owner's choice): their result is a transaction input,
+`cost_model_index` (cycle × 5 Key × quarter: QoQ index plus optional feedstock / conversion / forex parts); a key with a
+row counts as having a cost model. Still to do (owner's next scope): master / transaction data as a toggle on top
+instead of the side panel, no checks shown before the cycle, buyer input at 5 Key level like the Anaplan screen.
 
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
 agreed bridge logic (`agg()` and `bridge()` functions), a waterfall chart, a drill-down table and CSV

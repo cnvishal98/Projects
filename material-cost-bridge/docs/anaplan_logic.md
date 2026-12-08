@@ -82,8 +82,8 @@ forecast price, source and CC volume become the next cycle's snapshot (05.10 / 0
 2. **Base price (RMPM)** from the chosen source; non-heavy cycle uses the previous cycle's snapshot price (05.10) everywhere.
    WAP = 05.03 Avg Price at PAM 5 Key Top for Top + New, else 16.01 Weighted Avg Price in OC.
 3. **Final Net index** = 14.18 Final Index (only with a cost model), zero for CPE / Overrides / Price Rollover / Missing.
-   Not zeroed for Actualized (only affects the displayed price there). Packaging: zero for Tail lines whose cost model has
-   no 14.18 Price Index, otherwise only in the listed base-quarter / Index-on-Pre.-Quarter cases.
+   Not zeroed for Actualized (only affects the displayed price there). Packaging: zero only in the listed base-quarter /
+   Index-on-Pre.-Quarter cases. (The Tail rule for cost models without a Price Index was dropped with the cost models.)
 4. **Final price** = RMPM for CPE / Overrides and for F&F / Food Ingredients in the base quarter; RMPM × (1 + index) ÷ embedded
    factor for non-Packaging Previous Cycle / PQ Actualized / Pre. Quarter, and for the Packaging-Tail cases; else
    RMPM × (1 + index). Embedded factor = 1 − 06.03 COC factor where OC = LC and the factor ≠ 1, else 1.
@@ -128,7 +128,7 @@ Every number that used to be an Anaplan output is now calculated here from raw d
 |---|---|---|
 | 00.05 Exchange rates | `engine/fx.py` | `fx.csv` AVG/END rates per EUR and per USD; `currencies.csv` EU / Non EU |
 | 04.03–04.05, 03.01/03.02 GLI type, Top / Tail | `engine/gli.py` | actuals, forecast volume, previous snapshot, `gli_parameters.csv`, optional `gli_overrides.csv` |
-| 14.04–14.21 index per cost model | `engine/index.py` | `models`, `model_feedstocks`, `model_conversion`, `commodities`, monthly `commodity_prices`, `commodity_buyer_input`, `conversion_cost`, `price_index`, optional `index_overrides` |
+| 14.18 index (cost model result) | **input**, not calculated | `cost_model_index.csv`: QoQ index per cycle × 5 Key × quarter, optional feedstock / conversion / forex parts. Cost models are removed from the app for now (owner, Dec 2026); `engine/index.py` was deleted |
 | 06.02 → 06.03 embedded factors | `engine/embedded.py` | `embedded_exposure.csv` (exposure % per embedded key × currency) + FX |
 | 16.01 WAP, 05.03 Avg Price at PAM key | `engine/wap.py` | actuals + previous snapshot, pooled on `keys.pam_key` |
 | 04.02 Forecast Engine | `engine/forecast.py` | all of the above + CPE, overrides, forecast volume |
@@ -181,27 +181,24 @@ to NMCI. Every part is 0 when the base or the current spend is 0. Formulas are i
 | Contract actualisation | base quarter with CPE ≠ 0 and source = Overrides | – | same, base quarter only |
 | Baseline | (prev − current OC price at the "Find Base Quarter") × previous cycle's cumulative index × volume × prev-cycle OC→EUR | – | – |
 | Base actualisation | – | 14.28 C1+C2+C3+C4 | – |
-| Feedstock gross / net / overrides | cumulative factor (prev-cycle snapshot vs this cycle, up to 5 quarters past the base) × volume × base price | −PY price × (Π of four quarters' (1 + index) − 1) × volume | −prev. quarter price × index × volume |
-| Conversion / conversion overrides | same, w/o and with overrides | same | same |
-| Forex in NMCI | same, from the quarter after the base, minus Embedded | same, minus Embedded | same, minus Embedded |
+| Feedstock | cumulative factor (prev-cycle index vs this cycle, up to 5 quarters past the base) × volume × base price | −PY price × (Π of four quarters' (1 + part) − 1) × volume | −prev. quarter price × part × volume |
+| Conversion | same, from the conversion part (COC factor rounded to 2 decimals as in the blueprint) | same | same |
+| Forex in NMCI | same, from the forex part, minus Embedded | same, minus Embedded | same, minus Embedded |
 
-The index parts come from `engine/index.py`: gross (gross-price movement), net without override, with override, conversion
-without / with override, feedstock + conversion forex. Lines on a supplier Price Index get 0 factors (their NMCI is in Others).
+Since cost models were removed (Dec 2026), the index and its parts come from the `cost_model_index` input. The gross /
+net / override split no longer exists: one Feedstock part and one Conversion part. Blank parts are 0, so their share sits
+in Others.
 
-**Blueprint findings for the owner** (replicated as written; listed as open issues 8–11):
+**Blueprint findings for the owner** (open issues 8–11): 8 (QOQ Feedstock Override −1 quirk) and 9 (QOQ Net Feedstock with
+overrides) no longer apply, as the override split is gone.
 
-8. **QOQ Feedstock Override** – `-1 * IF … ELSE P × fs × V − Gross − Net`: the −1 covers the whole IF, so the part equals
-   −2 × P × fs × V even with no override, and Others offsets it. In 07.01 the −1 covers only the first term.
-   Probably meant: `-1 * P × fs × V − Gross − Net`.
-9. **QOQ Net Feedstock** uses the index *with* overrides (07.01 / 07.02 use the one without).
 10. **COC conversion factors** are `ROUND(…, 2)` one quarter after the base, which usually rounds a quarterly
     conversion movement to 0 (feedstock factors are not rounded).
 11. **CPE Applicability flag** needs CPE ≠ 0 *and* price source = Overrides, so Contract actualisation only appears when
     an override replaced a CPE price; a plain CPE base quarter goes to Baseline / Others.
 
 **Assumptions** (not readable from the blueprint):
-- The previous cycle's snapshot of the index parts (05.03 "Feedstock Index w/o Overrides", "Gross Feedstock Index", etc.)
-  is taken as that cycle's own 14.18 values (in Anaplan these line items are filled by an action at cycle close).
+- The previous cycle's snapshot of the index parts is taken as that cycle's own `cost_model_index` values (in Anaplan these line items are filled by an action at cycle close).
 - "Previous Year Q3" (01.01, entered) defaults to Q3 of the year before the cycle month; it can be set per cycle with a
   `previous_year_q3` column in `cycles.csv`.
 - Anaplan ROUND is half-up; numpy rounds half-to-even (affects only exact .005 cases of the 2-decimal rounding).

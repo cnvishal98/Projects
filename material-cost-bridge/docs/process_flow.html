@@ -159,14 +159,14 @@ const C={b:'var(--green)',p:'var(--amber)',n:'var(--ink)'};
 const lanes=['Model owner','Data integration','Commodity analyst','App (automatic)','Buyers','FP&A'];
 const S=[
  {t:'Master data',l:0,s:'p',who:'Model owner, with commodity analysts for cost models',in:'Material keys and attributes, sites, countries, markets, profit centres, cost models and recipes, price indices, embedded exposure, thresholds, currencies',today:'Built: file load with checks and a preview of every change; no edit screens yet',tgt:'Screens to view and edit each list, with history. Keys and attributes fed nightly from ERP; app-only attributes edited in the app'},
- {t:'Open cycle',l:5,s:'b',who:'FP&A cycle owner',in:'Current and previous cycle, actualised quarters, heavy or light cycle, model logic, churn and price validation switches',today:'Built: Start a new cycle copies settings and planning input; status Open, Locked or Closed',tgt:'A "New cycle" screen that copies the previous settings, rolls the quarters forward and opens it'},
+ {t:'Open cycle',l:5,s:'b',who:'FP&A cycle owner',in:'Current and previous cycle, actualised quarters, heavy or light cycle, model logic, churn and price validation switches',today:'Status Open, Locked or Closed; starting a new cycle is removed for now (to come back later)',tgt:'A "New cycle" screen that copies the previous settings, rolls the quarters forward and opens it'},
  {t:'Load transactions',l:1,s:'b',who:'Data integration team',in:'Actual purchases (volume, spend), forecast volume, contract prices (CPE), FX rates',today:'Built: file load per table with checks, preview and a data checklist per cycle; scheduled feeds not yet',tgt:'Scheduled feeds or file upload with checks and preview; status shows each load as done'},
- {t:'Load market data',l:2,s:'p',who:'Commodity analysts',in:'Monthly commodity prices (gross and net), CPI and PPI, logistics rates',today:'Commodity prices built (file load with preview); CPI, PPI and logistics not built',tgt:'Upload or feed from the market data provider, with a chart to spot gaps and jumps before accepting'},
+ {t:'Load market data',l:2,s:'p',who:'Commodity analysts',in:'Monthly commodity prices (gross and net), CPI and PPI, logistics rates',today:'Cost models removed for now: their result is loaded as the cost model index (per 5 Key and quarter); CPI, PPI and logistics not built',tgt:'Upload or feed from the market data provider, with a chart to spot gaps and jumps before accepting'},
  {t:'Calculate',l:3,s:'b',who:'The app, after every accepted load or edit',in:'Everything above',tgt:'Same engine, triggered automatically and stored per cycle in the database',today:'Built: runs after every accepted load or edit; a change that breaks it is refused'},
- {t:'Buyer input',l:4,s:'b',who:'Buyers, for their own categories',in:'Quarter-on-quarter % for non-index items, override prices, quarter overrides, conversion and index overrides, GLI class overrides',today:'Built: editable grids with a reason on every change; GLI class override via file load only',tgt:'Editable grid with reasons, live recalculation, submit button'},
- {t:'Validate',l:3,s:'b',who:'The app',in:'Cycle-on-cycle % and NMCI limits by category',today:'Built: read-only list of prices over the limit; they are left out of the bridge',tgt:'Same; the buyer corrects a price to bring it back'},
+ {t:'Buyer input',l:4,s:'b',who:'Buyers, for their own categories',in:'Quarter-on-quarter % for non-index items, override prices, quarter overrides, conversion and index overrides, GLI class overrides',today:'Built: override grid with a reason on every change; GLI class override via file load only; 5 Key screen like Anaplan still to do',tgt:'Editable grid with reasons, live recalculation, submit button'},
+ {t:'Validate',l:3,s:'b',who:'The app',in:'Cycle-on-cycle % and NMCI limits by category',today:'Built: Check step lists exceptions found by the app (left out by limits, missing price, big moves, unexplained); nobody validates line by line',tgt:'Same; the buyer corrects a price to bring it back'},
  {t:'Overlays',l:5,s:'n',who:'FP&A',in:'Manual adjustments, FAFB entries',today:'Not built',tgt:'Adjustment screen by key and quarter with a reason; shown as its own bar in the bridge'},
- {t:'Review the bridge',l:5,s:'b',who:'FP&A, procurement leadership',in:'Calculated impacts',today:'Built: COC, YOY, QOQ bridge, NMCI breakdown, drill-down to key',tgt:'Same, plus saved views, exports and a Power BI feed'},
+ {t:'Review the bridge',l:5,s:'b',who:'FP&A, procurement leadership',in:'Calculated impacts',today:'Built: Reports step: cost bridge, summary of COC / YOY / QOQ, impact by dimension to the 5 Key, NMCI breakdown, forecast by quarter',tgt:'Same, plus saved views, exports and a Power BI feed'},
  {t:'Lock and close',l:5,s:'b',who:'FP&A cycle owner',in:'Final numbers',today:'Built: lock stops edits; close freezes the cycle numbers',tgt:'Lock stores a snapshot that never changes; it becomes the base for the next cycle-on-cycle'}
 ];
 const map=document.getElementById('map');
@@ -194,8 +194,8 @@ const R=[
  ['Master data (kept up all year)'],
  ['Material keys and attributes','Model owner','ERP material master','Nightly','00.01, 02.01','b File load with preview','Feed + edit screen'],
  ['Sites, countries, markets, profit centres','Model owner','ERP / finance master','On change','02.04–02.11','b File load with preview','Edit screen'],
- ['Cost models, recipes, conversion weights','Commodity analyst','Analyst','On change','14.01–14.05, 14.13','b File load with preview','Edit screen with history'],
- ['Price indices and model mapping','Commodity analyst','Analyst','On change','14.19–14.25','b File load with preview','Edit screen'],
+ ['Cost models, recipes, conversion weights','Commodity analyst','Analyst','On change','14.01–14.05, 14.13','n Removed for now','Edit screen with history'],
+ ['Cost model index (per 5 Key and quarter)','Commodity analyst','Cost model, outside the app','Each cycle','14.18','b File load with preview','Feed or upload'],
  ['Embedded currency exposure','Commodity analyst','Analyst','Yearly','06.01–06.02','b File load with preview','Edit screen'],
  ['Thresholds, GLI parameters, validation limits','Model owner','Policy','Yearly','03.xx','b File load with preview','Edit screen with history'],
  ['Currencies, EU / non-EU','Model owner','Treasury','Rarely','Currency list','b File load with preview','Edit screen'],
@@ -204,14 +204,13 @@ const R=[
  ['Forecast volume','Data integration','Demand planning','Each cycle','00.04','b File load with preview','Feed or upload'],
  ['Contract prices (CPE)','Buyers','Contract system','Each cycle','00.02','b File load with preview','Upload or edit in grid'],
  ['FX rates','Data integration','Treasury','Each cycle','00.05','b File load with preview','Feed from treasury'],
- ['Commodity prices, gross and net','Commodity analyst','Market data provider','Monthly','13.02–13.03','b File load with preview','Feed or upload, gap chart'],
+ ['Commodity prices, gross and net','Commodity analyst','Market data provider','Monthly','13.02–13.03','n Removed for now','Feed or upload, gap chart'],
  ['CPI and PPI','Commodity analyst','Statistics offices','Monthly','13.01','n Not built','Upload'],
  ['Logistics rates','Commodity analyst','Freight provider','Monthly','13.04','n Not built','Upload'],
  ['Datalake cost (MCAS)','Data integration','Datalake','Monthly','04.06–04.09','n Not built','Feed'],
  ['Planner input (during the input window)'],
- ['Quarter-on-quarter % for non-index items','Buyers','Typed in','Each cycle','14.07','b Input grid','Input grid'],
- ['Override price, quarter overrides','Buyers','Typed in','Each cycle','04.02, 14.09','b Input grid','Input grid with reason'],
- ['Conversion and index overrides','Commodity analyst','Typed in','Each cycle','14.15, 14.18','b Input grid','Input grid with reason'],
+  ['Override price, quarter overrides','Buyers','Typed in','Each cycle','04.02, 14.09','b Input grid','Input grid with reason'],
+ ['Conversion and index overrides','Commodity analyst','Typed in','Each cycle','14.15, 14.18','n Removed for now','Input grid with reason'],
  ['GLI class override','Buyers','Typed in','Each cycle','04.03','p File load only','Input grid'],
  ['Manual adjustments','FP&A','Typed in','Each cycle','08.01','n Not built','Adjustment screen'],
  ['FAFB','FP&A','Typed in','Each cycle','10.xx','n Not built','Input screen']
