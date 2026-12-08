@@ -507,6 +507,25 @@ def cockpit_save(cycle: str, body: dict = Body(...), x_user: str = Header("unkno
     return _save_overrides(cycle, body.get("rows") or [], body.get("reason", ""), x_user)
 
 
+@app.post("/api/cockpit/{cycle}/review")
+def cockpit_review(cycle: str, body: dict = Body(...), x_user: str = Header("unknown")):
+    """{keys: [...], reviewed: true|false}: marks keys as reviewed for the cycle (or takes the mark off)."""
+    from app.cockpit import InputError
+    ok, why = _cycle_editable(cycle)
+    if not ok:
+        raise HTTPException(403, why.replace("override prices", "reviews"))
+    reviewed = bool(body.get("reviewed", True))
+    try:
+        changed = cockpit().set_review(cycle, [str(k) for k in body.get("keys") or []], reviewed, x_user)
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
+    if changed:
+        ws()._audit(x_user, "admin", "review", table="buyer_review", cycle=cycle,
+                    detail=f"{'Marked' if reviewed else 'Unmarked'} {len(changed)} key{'s' if len(changed) != 1 else ''} as reviewed: "
+                           + ", ".join(changed[:10]) + (" …" if len(changed) > 10 else ""))
+    return {"ok": True, "changed": len(changed)}
+
+
 @app.post("/api/cockpit/{cycle}/upload")
 async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str = Form(""), x_user: str = Header("unknown")):
     from app.cockpit import InputError

@@ -1,4 +1,4 @@
-import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, FileUp, RotateCcw, Save, Search, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, FileUp, RotateCcw, Save, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DownloadMenu, fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
@@ -10,16 +10,25 @@ import { usePlan } from "../lib/planCtx";
  *  where that price comes from, exceptions to look at, and override prices typed in the grid or loaded from a file.
  *  Calculated in the backend (app/cockpit.py) and read a page at a time. */
 
-interface Kpi { name: string; lines: number; spend_4q: number }
+interface Kpi { name: string; lines: number; spend_4q: number; fc_spend: number }
+interface Summary {
+  forecast_spend: number; lines_with_demand: number; spend_4q: number;
+  coverage: { priced: number; with_demand: number; pct: number | null };
+  impact: number; impact_up: number; impact_down: number; override_impact: number; overridden: number;
+  reviewed: number; pending: number; missing_nodemand: number; unvalued: number;
+  missing_demand: { lines: number; exposure: number; not_valued: number; valued_same_gli: number; top: { key: string; description: string; exposure: number; valued: boolean; basis: string; missing_volume: number; uom: string }[] };
+}
 interface Row {
   key: string; gli_code: string; description: string; site_code: string; site: string; country: string; supplier: string; buyer: string;
   network: string; pt: string; pc: string; uom: string; incoterm_code: string; oc: string; gli_classification: string;
   tier: string; status: string; spend_4q: number; volume_4q: number; latest_actual: number;
   price: number[]; src: string[]; cpe: number[]; prev: number[]; override: (number | null)[]; flags: string[];
+  calc: number[]; vol: number[]; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
+  missing_volume: number; exposure_basis: string; reviewed_by: [string, string] | null;
 }
 interface View {
   cycle: string; previous_cycle: string | null; previous_used: boolean; quarters: string[]; actualised: string[]; forecast: string[];
-  kpis: Kpi[]; source_mix: Record<string, number>; total: number; offset: number; rows: Row[]; options: Record<string, string[]>;
+  kpis: Kpi[]; summary: Summary; has_volume: boolean; source_mix: Record<string, number>; total: number; offset: number; rows: Row[]; options: Record<string, string[]>;
   precedence: { source: string; rule: string }[]; limits: { qoq: number; coc: number }; editable: boolean; why: string;
 }
 interface Detail extends Row { quarters: string[]; actualised: string[]; forecast: string[]; actuals_all: Record<string, number>; overrides: { quarter: string; price_oc: number; reason: string; by: string; at: string }[] }
@@ -35,15 +44,14 @@ const FILTERS: { id: string; label: string }[] = [
 ];
 const FLAG: Record<string, { label: string; cls: string }> = {
   missing: { label: "Missing price", cls: "bg-adv-soft text-adv-text" },
+  missing_demand: { label: "Missing price · demand", cls: "bg-adv-soft text-adv-text" },
+  missing_nodemand: { label: "Missing · no demand", cls: "bg-surface-3 text-ink-2" },
+  pending: { label: "Pending review", cls: "bg-warn-soft text-warn-text" },
+  reviewed: { label: "Reviewed", cls: "bg-fav-soft text-fav-text" },
+  unvalued: { label: "No FX rate", cls: "bg-surface-3 text-ink-2" },
   qoq: { label: "QoQ", cls: "bg-warn-soft text-warn-text" },
   coc: { label: "CoC", cls: "bg-warn-soft text-warn-text" },
   override: { label: "Override", cls: "bg-surface-3 text-ink-2" },
-};
-// a KPI row picks these grid filters
-const KPI_FILTER: Record<string, Partial<Filt>> = {
-  "Total lines": {}, "New lines": { status: "new" }, "Existing lines": { status: "existing" }, "Top lines": { tier: "Top" },
-  "Tail lines": { tier: "Tail" }, "QoQ exception": { exception: "qoq" }, "CoC exception": { exception: "coc" },
-  "Missing price": { exception: "missing" }, Overridden: { exception: "override" },
 };
 interface Filt { q: string; exception: string; source: string; tier: string; status: string; sort: string; qoq: string; coc: string; [k: string]: string }
 const EMPTY: Filt = { q: "", exception: "", source: "", tier: "", status: "", sort: "spend", qoq: "10", coc: "10" };
@@ -53,6 +61,7 @@ const fp = (v: number | null | undefined) => {
   const d = Math.abs(v) < 1 ? 4 : 2;
   return v.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d });
 };
+const eurS = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${eur(Math.abs(v))}`;
 const eur = (v: number) => (Math.abs(v) >= 1e6 ? `€${(v / 1e6).toLocaleString("en-GB", { maximumFractionDigits: 1 })}m` : Math.abs(v) >= 1e3 ? `€${(v / 1e3).toLocaleString("en-GB", { maximumFractionDigits: 0 })}k` : `€${v.toFixed(0)}`);
 const n0 = (v: number) => v.toLocaleString("en-GB");
 const pct = (a: number, b: number) => (a && b ? `${a / b - 1 >= 0 ? "+" : ""}${((a / b - 1) * 100).toFixed(1)}%` : "");
@@ -106,6 +115,14 @@ export default function BuyerInputPage() {
   }, [cycle, f, offset, tick, toast]);
 
   const pick = (patch: Partial<Filt>) => { setF((s) => ({ ...s, ...patch }) as Filt); setOffset(0); };
+  const review = async (keys: string[], reviewed: boolean) => {
+    try {
+      await getJson(`/api/cockpit/${encodeURIComponent(cycle)}/review`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user }, body: JSON.stringify({ keys, reviewed }),
+      });
+      setTick((t) => t + 1);
+    } catch (e) { toast("error", (e as Error).message); }
+  };
   const dirty = Object.keys(edits).length;
 
   const save = async () => {
@@ -140,7 +157,7 @@ export default function BuyerInputPage() {
 
   return (
     <>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em]">Buyer input</h1>
           <p className="text-[13px] text-ink-2">Check each 5 Key's forecast price and correct it with an override. Every change needs a reason and goes to the audit log.</p>
@@ -160,8 +177,9 @@ export default function BuyerInputPage() {
 
       {!v ? <div className="skeleton h-96" /> : (
         <>
-          <Summary v={v} f={f} onKpi={(name) => pick({ exception: "", tier: "", status: "", ...KPI_FILTER[name] })}
-            onSource={(src) => pick({ source: f.source === src ? "" : src })} />
+          <Kpis v={v} f={f} pick={pick} />
+          <MissingPanel v={v} f={f} pick={pick} onOpen={setDetail} />
+          <FocusChips v={v} f={f} pick={pick} />
           <Methodology v={v} f={f} pick={pick} />
           <Filters v={v} f={f} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
@@ -173,7 +191,8 @@ export default function BuyerInputPage() {
               </div>
               <label className="flex items-center gap-2 text-[12.5px] text-muted">Sort
                 <select value={f.sort} onChange={(e) => pick({ sort: e.target.value })} className="h-8 rounded-md border border-line-strong bg-surface px-2 text-[12.5px] text-ink">
-                  <option value="spend">Spend, largest first</option><option value="exceptions">Most exceptions first</option><option value="key">5 Key</option>
+                  <option value="spend">Forecast spend</option><option value="impact">Price impact</option><option value="exposure">Missing price exposure</option>
+                  <option value="override_impact">Override impact</option><option value="exceptions">Most exceptions</option><option value="spend_4q">Actual spend, last 4Q</option><option value="key">5 Key</option>
                 </select></label>
               <span className="flex items-center gap-1 text-[12.5px] text-muted">
                 <span className="tnum">{v.total ? `${n0(offset + 1)}–${n0(Math.min(offset + PAGE, v.total))}` : "0"}</span>
@@ -181,7 +200,7 @@ export default function BuyerInputPage() {
                 <Button variant="ghost" title="Next page" icon={<ChevronRight className="size-4" />} disabled={offset + PAGE >= v.total} onClick={() => setOffset(offset + PAGE)} />
               </span>
             </div>
-            <Grid v={v} edits={edits} setEdits={setEdits} editable={editable} onOpen={setDetail} />
+            <Grid v={v} edits={edits} setEdits={setEdits} editable={editable} onOpen={setDetail} onReview={review} />
             {!v.total && <p className="px-4 py-6 text-center text-[13px] text-muted">No keys match these filters.</p>}
           </section>
         </>
@@ -203,69 +222,182 @@ export default function BuyerInputPage() {
   );
 }
 
-/** One compact strip: line counts and exceptions (click to filter) and where the forecast prices come from. */
-function Summary({ v, f, onKpi, onSource }: { v: View; f: Filt; onKpi: (name: string) => void; onSource: (s: string) => void }) {
-  const active = (name: string) => {
-    const want = KPI_FILTER[name];
-    return (["exception", "tier", "status"] as const).every((k) => (want[k] ?? "") === f[k]);
-  };
-  const total = Object.values(v.source_mix).reduce((a, b) => a + b, 0) || 1;
-  const tile = (k: Kpi, review: boolean) => {
-    const warn = review && k.lines > 0 && k.name !== "Overridden";
-    return (
-      <button key={k.name} onClick={() => onKpi(k.name)} aria-pressed={active(k.name)}
-        title={`${k.name}: ${n0(k.lines)} lines · ${eur(k.spend_4q)} actual spend, last 4 quarters`}
-        className={cx("flex flex-col items-start rounded-lg px-2 py-1 text-left ring-1 ring-inset transition-colors",
-          active(k.name) ? "bg-ink text-surface ring-ink" : "ring-line hover:bg-surface-2")}>
-        <span className={cx("whitespace-nowrap text-[10.5px] leading-tight", active(k.name) ? "text-surface/80" : "text-muted")}>{k.name}</span>
-        <span className="flex items-baseline gap-1.5">
-          <span className={cx("tnum text-[15px] font-semibold leading-tight", !active(k.name) && warn && (k.name === "Missing price" ? "text-adv-text" : "text-warn-text"))}>{n0(k.lines)}</span>
-          <span className={cx("tnum text-[11px]", active(k.name) ? "text-surface/80" : "text-muted")}>{eur(k.spend_4q)}</span>
-        </span>
-      </button>
-    );
-  };
+type Pick = (p: Partial<Filt>) => void;
+const NO_FOCUS = { exception: "", tier: "", status: "", source: "" };
+
+/** Headline figures for the keys in the current filters; each card shows the keys behind it. */
+function Kpis({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
+  const s = v.summary;
+  const cov = s.coverage.pct;
+  const noVol = !v.has_volume;
+  const reviewTotal = s.reviewed + s.pending;
   return (
-    <section className="card mb-3 flex flex-wrap items-stretch gap-x-3 gap-y-2 px-3 py-2">
-      <div className="flex flex-wrap gap-1" aria-label="Lines">{v.kpis.slice(0, 5).map((k) => tile(k, false))}</div>
-      <div className="hidden w-px bg-line lg:block" />
-      <div className="flex flex-wrap gap-1" aria-label="To review">{v.kpis.slice(5).map((k) => tile(k, true))}</div>
-      <div className="hidden w-px bg-line xl:block" />
-      <div className="flex min-w-[230px] flex-1 flex-col justify-center gap-1">
-        <div className="flex items-baseline justify-between gap-2 text-[11px] text-muted">
-          <span className="truncate">Price source · {v.forecast[0]}–{v.forecast.at(-1)}</span>
-          <span className="tnum">{n0(total)} prices</span>
+    <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
+      <Card label="Forecast spend" active={f.sort === "spend" && !f.exception}
+        value={noVol ? "–" : eur(s.forecast_spend)}
+        sub={noVol ? "Load forecast volume on the Data screen" : `${n0(s.lines_with_demand)} lines with forecast demand · ${v.forecast[0]}–${v.forecast.at(-1)}`}
+        foot={`Actual spend, last 4 quarters: ${eur(s.spend_4q)}`}
+        onClick={() => pick({ ...NO_FOCUS, sort: "spend" })} />
+      <Card label="Price coverage" active={f.exception === "missing_demand"}
+        value={cov == null ? "–" : `${(cov * 100).toFixed(1)}%`} tone={cov != null && cov < 0.98 ? "adv" : undefined}
+        sub={cov == null ? "No forecast demand loaded" : `${n0(s.coverage.priced)} of ${n0(s.coverage.with_demand)} quarters with demand have a price`}
+        bar={cov ?? undefined}
+        onClick={() => pick({ ...NO_FOCUS, exception: "missing_demand", sort: "exposure" })} />
+      <Card label="Price impact vs last actual" active={f.sort === "impact"}
+        value={noVol ? "–" : eurS(s.impact)} tone={s.impact > 0 ? "adv" : s.impact < 0 ? "fav" : undefined}
+        sub="Forecast price against the latest actual price, at forecast volume"
+        foot={noVol ? undefined : `Increases ${eurS(s.impact_up)} · decreases ${eurS(s.impact_down)}`}
+        onClick={() => pick({ ...NO_FOCUS, sort: "impact" })} />
+      <Card label="Override impact" active={f.exception === "override"}
+        value={noVol ? "–" : eurS(s.override_impact)} tone={s.override_impact > 0 ? "adv" : s.override_impact < 0 ? "fav" : undefined}
+        sub={`${n0(s.overridden)} line${s.overridden === 1 ? "" : "s"} with an override price`}
+        foot="Override against the price the key would have without it"
+        onClick={() => pick({ ...NO_FOCUS, exception: "override", sort: "override_impact" })} />
+      <Card label="Review" active={f.exception === "pending" || f.exception === "reviewed"}
+        value={<>{n0(s.pending)} <span className="text-[13px] font-medium text-muted">pending</span></>} tone={s.pending ? "warn" : undefined}
+        sub={`${n0(s.reviewed)} reviewed${reviewTotal ? ` of ${n0(reviewTotal)} to look at` : ""}`}
+        bar={reviewTotal ? s.reviewed / reviewTotal : undefined} barTone="fav"
+        foot={<span className="flex gap-3">
+          <button className="underline" onClick={(e) => { e.stopPropagation(); pick({ ...NO_FOCUS, exception: "pending", sort: "spend" }); }}>Show pending</button>
+          <button className="underline" onClick={(e) => { e.stopPropagation(); pick({ ...NO_FOCUS, exception: "reviewed" }); }}>Show reviewed</button>
+        </span>}
+        onClick={() => pick({ ...NO_FOCUS, exception: "pending", sort: "spend" })} />
+    </div>
+  );
+}
+
+function Card({ label, value, sub, foot, tone, bar, barTone, active, onClick }: {
+  label: string; value: React.ReactNode; sub: React.ReactNode; foot?: React.ReactNode; tone?: "adv" | "fav" | "warn";
+  bar?: number; barTone?: "fav"; active?: boolean; onClick: () => void;
+}) {
+  return (
+    <div role="button" tabIndex={0} onClick={onClick} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onClick()} aria-pressed={active}
+      className={cx("card flex cursor-pointer flex-col gap-1 p-4 text-left transition-shadow hover:shadow-pop", active && "ring-2 ring-ink")}>
+      <span className="text-[12px] font-medium text-muted">{label}</span>
+      <span className={cx("tnum text-[24px] font-semibold leading-tight tracking-[-0.02em]",
+        tone === "adv" && "text-adv-text", tone === "fav" && "text-fav-text", tone === "warn" && "text-warn-text")}>{value}</span>
+      {bar != null && <span className="my-1 h-1.5 overflow-hidden rounded-full bg-surface-3"><span className={cx("block h-full rounded-full", barTone === "fav" ? "bg-fav" : bar < 0.98 ? "bg-adv" : "bg-fav")} style={{ width: `${Math.min(100, bar * 100)}%` }} /></span>}
+      <span className="text-[12.5px] leading-snug text-ink-2">{sub}</span>
+      {foot && <span className="mt-auto pt-1 text-[11.5px] text-muted">{foot}</span>}
+    </div>
+  );
+}
+
+/** Missing prices, split by whether the quarter has forecast demand; those with demand ranked by forecast exposure. */
+function MissingPanel({ v, f, pick, onOpen }: { v: View; f: Filt; pick: Pick; onOpen: (k: string) => void }) {
+  const m = v.summary.missing_demand;
+  const none = v.summary.missing_nodemand;
+  if (!m.lines && !none) return null;
+  return (
+    <section className="card mb-4 grid gap-0 overflow-hidden lg:grid-cols-[1fr_minmax(260px,340px)]">
+      <div className="p-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-[14px] font-semibold">Missing prices with forecast demand</h2>
+          {m.lines > 0 && <button onClick={() => pick({ ...NO_FOCUS, exception: "missing_demand", sort: "exposure" })}
+            className={cx("text-[12.5px] font-medium underline", f.exception === "missing_demand" && "text-muted no-underline")}>
+            {f.exception === "missing_demand" ? "Shown below" : `Show all ${n0(m.lines)}, largest exposure first`}</button>}
         </div>
-        <div className="flex h-2 overflow-hidden rounded-full bg-surface-3" role="img" aria-label="Price sources">
-          {Object.entries(v.source_mix).filter(([, n]) => n > 0).map(([src, n]) => <div key={src} style={{ width: `${(n / total) * 100}%`, background: SOURCE_COLOR[src] }} title={`${src}: ${n0(n)}`} className="border-r border-surface last:border-0" />)}
-        </div>
-        <div className="flex flex-wrap gap-x-2.5 gap-y-1">
-          {Object.entries(v.source_mix).map(([src, n]) => (
-            <button key={src} onClick={() => onSource(src)} disabled={!n} aria-pressed={f.source === src}
-              className={cx("inline-flex items-center gap-1 rounded px-1 text-[11.5px] disabled:opacity-40", f.source === src ? "bg-ink text-surface" : "hover:bg-surface-2")}>
-              <span className="size-2 rounded-full" style={{ background: SOURCE_COLOR[src] }} />{src}<span className={cx("tnum", f.source === src ? "" : "text-muted")}>{((n / total) * 100).toFixed(0)}%</span>
-            </button>
-          ))}
-        </div>
+        {m.lines === 0 ? <p className="mt-1 text-[13px] text-ink-2">None: every quarter with forecast demand has a price.</p> : (
+          <>
+            <p className="mt-1 text-[13px] text-ink-2">
+              <b className="tnum font-semibold text-adv-text">{n0(m.lines)}</b> line{m.lines === 1 ? "" : "s"} · forecast exposure <b className="tnum font-semibold">{eur(m.exposure)}</b>
+              {m.valued_same_gli > 0 && <span className="text-muted"> · {n0(m.valued_same_gli)} valued at the same GLI's price elsewhere</span>}
+              {m.not_valued > 0 && <span className="text-muted"> · {n0(m.not_valued)} not valued (no price for the key or its GLI)</span>}
+            </p>
+            <ol className="mt-3 divide-y divide-line rounded-lg ring-1 ring-inset ring-line">
+              {m.top.map((t, i) => (
+                <li key={t.key} className="flex items-center gap-3 px-3 py-2 text-[12.5px]">
+                  <span className="tnum w-4 text-muted">{i + 1}</span>
+                  <button onClick={() => onOpen(t.key)} className="min-w-0 flex-1 text-left">
+                    <span className="block truncate font-medium hover:underline">{t.description || t.key}</span>
+                    <span className="block truncate font-mono text-[11px] text-muted">{t.key}</span>
+                  </button>
+                  <span className="tnum shrink-0 text-right text-muted">{n0(Math.round(t.missing_volume))} {t.uom}</span>
+                  <span className="tnum w-24 shrink-0 text-right font-semibold" title={t.basis === "same GLI" ? "Valued at the median price of the same GLI at other keys" : undefined}>
+                    {t.valued ? eur(t.exposure) : "not valued"}{t.basis === "same GLI" && <span className="ml-0.5 text-muted">*</span>}</span>
+                </li>
+              ))}
+            </ol>
+          </>
+        )}
+      </div>
+      <div className="border-t border-line bg-surface-2/50 p-4 lg:border-l lg:border-t-0">
+        <h2 className="text-[14px] font-semibold">Missing prices, no forecast demand</h2>
+        <p className="mt-1 text-[13px] text-ink-2"><b className="tnum font-semibold">{n0(none)}</b> line{none === 1 ? "" : "s"}. No cost impact while there is no volume; fix when convenient.</p>
+        {none > 0 && <button onClick={() => pick({ ...NO_FOCUS, exception: "missing_nodemand", sort: "spend_4q" })} className="mt-2 text-[12.5px] font-medium underline">Show them</button>}
+        <p className="mt-3 text-[11.5px] leading-snug text-muted">Exposure = the missing quarters' forecast volume × the key's latest actual price (else a CPE or previous-cycle price of another quarter; * else the median price of the same GLI and unit at other keys), in EUR.</p>
       </div>
     </section>
   );
 }
 
+/** Which lines the grid shows: line type and exceptions, with counts in the current filters. */
+function FocusChips({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
+  const k = Object.fromEntries(v.kpis.map((x) => [x.name, x.lines]));
+  const chip = (label: string, n: number | undefined, on: boolean, patch: Partial<Filt>, tone?: string) => (
+    <button key={label} onClick={() => pick({ ...NO_FOCUS, ...(on ? {} : patch) })} aria-pressed={on}
+      className={cx("inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] ring-1 ring-inset transition-colors",
+        on ? "bg-ink text-surface ring-ink" : "ring-line-strong hover:bg-surface-2")}>
+      {label}{n != null && <span className={cx("tnum", on ? "text-surface/80" : tone ?? "text-muted")}>{n0(n)}</span>}
+    </button>
+  );
+  const none = !f.exception && !f.tier && !f.status && !f.source;
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-[12px] text-muted">Lines</span>
+        {chip("All", k["Total lines"], none, {})}
+        {chip("New", k["New lines"], f.status === "new", { status: "new" })}
+        {chip("Existing", k["Existing lines"], f.status === "existing", { status: "existing" })}
+        {chip("Top", k["Top lines"], f.tier === "Top", { tier: "Top" })}
+        {chip("Tail", k["Tail lines"], f.tier === "Tail", { tier: "Tail" })}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-[12px] text-muted">Exceptions</span>
+        {chip("QoQ", k["QoQ exception"], f.exception === "qoq", { exception: "qoq" }, "text-warn-text")}
+        {chip("CoC", k["CoC exception"], f.exception === "coc", { exception: "coc" }, "text-warn-text")}
+        {chip("Missing · demand", v.summary.missing_demand.lines, f.exception === "missing_demand", { exception: "missing_demand", sort: "exposure" }, "text-adv-text")}
+        {chip("Missing · no demand", v.summary.missing_nodemand, f.exception === "missing_nodemand", { exception: "missing_nodemand" })}
+        {v.summary.unvalued > 0 && chip("No FX rate", v.summary.unvalued, f.exception === "unvalued", { exception: "unvalued" })}
+      </div>
+    </div>
+  );
+}
+
+function SourceMix({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
+  const total = Object.values(v.source_mix).reduce((a, b) => a + b, 0) || 1;
+  return (
+    <div className="mt-3 max-w-3xl">
+      <div className="mb-1 text-[12px] text-muted">Where this selection's forecast prices come from ({n0(total)} key-quarters); click a source to show its keys</div>
+      <div className="flex h-2 overflow-hidden rounded-full bg-surface-3" role="img" aria-label="Price sources">
+        {Object.entries(v.source_mix).filter(([, n]) => n > 0).map(([src, n]) => <div key={src} style={{ width: `${(n / total) * 100}%`, background: SOURCE_COLOR[src] }} title={`${src}: ${n0(n)}`} className="border-r border-surface last:border-0" />)}
+      </div>
+      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+        {Object.entries(v.source_mix).map(([src, n]) => (
+          <button key={src} onClick={() => pick({ source: f.source === src ? "" : src })} disabled={!n} aria-pressed={f.source === src}
+            className={cx("inline-flex items-center gap-1 rounded px-1 text-[12px] disabled:opacity-40", f.source === src ? "bg-ink text-surface" : "hover:bg-surface-2")}>
+            <span className="size-2 rounded-full" style={{ background: SOURCE_COLOR[src] }} />{src}<span className={cx("tnum", f.source === src ? "" : "text-muted")}>{((n / total) * 100).toFixed(0)}%</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** How a forecast price is chosen, the exception definitions and limits: folded away unless opened (remembered). */
-function Methodology({ v, f, pick }: { v: View; f: Filt; pick: (p: Partial<Filt>) => void }) {
+function Methodology({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
   const [open, setOpen] = useState(() => { try { return localStorage.getItem("mcb-bi-method") === "1"; } catch { return false; } });
   const toggle = () => setOpen((o) => { try { localStorage.setItem("mcb-bi-method", o ? "0" : "1"); } catch { /* ignore */ } return !o; });
   const lim = "h-7 w-14 rounded-md border border-line-strong bg-surface px-1.5 text-right text-[12.5px] tnum";
   return (
-    <section className="card mb-3">
-      <button onClick={toggle} aria-expanded={open} className="flex w-full items-center gap-2 px-4 py-2 text-left">
+    <section className="card mb-4">
+      <button onClick={toggle} aria-expanded={open} className="flex w-full items-center gap-2 px-4 py-2.5 text-left">
         <ChevronDown className={cx("size-4 text-muted transition-transform", !open && "-rotate-90")} />
         <span className="text-[13px] font-semibold">Forecast methodology</span>
         {!open && (
           <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[12px] text-muted">
             {v.precedence.map((p, i) => <span key={p.source} className="inline-flex items-center gap-1">{i > 0 && <ArrowRight className="size-3" />}<span className="size-1.5 rounded-full" style={{ background: SOURCE_COLOR[p.source] }} />{p.source}</span>)}
-            <span className="ml-2">· QoQ limit {f.qoq}% · CoC limit {f.coc}%</span>
+            <span className="ml-2">· QoQ limit {f.qoq}% · CoC limit {f.coc}% · price sources</span>
           </span>
         )}
       </button>
@@ -284,6 +416,7 @@ function Methodology({ v, f, pick }: { v: View; f: Filt; pick: (p: Partial<Filt>
             ))}
           </ol>
           {!v.previous_used && <p className="mt-2 text-[11.5px] text-muted">{v.previous_cycle ? `No usable prices from ${v.previous_cycle}` : "No earlier cycle is loaded"}, so 'Previous cycle' is not used.</p>}
+          <SourceMix v={v} f={f} pick={pick} />
           <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12px] text-ink-2">
             <label className="flex items-center gap-1.5"><b className="font-medium">QoQ exception</b>: price moves more than
               <input inputMode="decimal" aria-label="QoQ limit %" value={f.qoq} onChange={(e) => pick({ qoq: e.target.value })} className={lim} />% against the quarter before</label>
@@ -301,8 +434,8 @@ function Filters({ v, f, qText, setQText, pick, onClear }: { v: View; f: Filt; q
   const any = FILTERS.some((x) => f[x.id]) || f.exception || f.source || f.tier || f.status || f.q;
   const sel = "h-8 min-w-[110px] flex-1 rounded-[8px] border border-line-strong bg-surface px-2 text-[12.5px] shadow-card";
   return (
-    <section className="mb-3">
-      <div className="flex flex-wrap items-center gap-1.5">
+    <section className="mb-4">
+      <div className="flex flex-wrap items-center gap-2">
         <label className="flex h-8 min-w-[220px] flex-[2] items-center gap-2 rounded-[8px] border border-line-strong bg-surface px-2.5 shadow-card">
           <Search className="size-4 text-muted" />
           <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="Search 5 Key, GLI, description, supplier…" aria-label="Search keys" className="w-full bg-transparent text-[12.5px] outline-none" />
@@ -334,10 +467,10 @@ function Pill({ children, onX }: { children: React.ReactNode; onX: () => void })
   return <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 py-0.5 pl-2.5 pr-1 ring-1 ring-inset ring-line">{children}<button onClick={onX} aria-label="Remove filter" className="grid size-4 place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-ink"><X className="size-3" /></button></span>;
 }
 
-const KEY_W = 300, SPEND_W = 92;   // the frozen 5 Key columns (px)
+const CHK_W = 40, KEY_W = 300, SPEND_W = 96, IMP_W = 96;   // the frozen columns on the left (px)
 
 /** Scrolls on its own and fills the window: the header rows stay at the top and the 5 Key and spend columns on the left. */
-function Grid({ v, edits, setEdits, editable, onOpen }: { v: View; edits: Record<string, string>; setEdits: React.Dispatch<React.SetStateAction<Record<string, string>>>; editable: boolean; onOpen: (k: string) => void }) {
+function Grid({ v, edits, setEdits, editable, onOpen, onReview }: { v: View; edits: Record<string, string>; setEdits: React.Dispatch<React.SetStateAction<Record<string, string>>>; editable: boolean; onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void }) {
   const nh = v.actualised.length;
   const set = (r: Row, i: number, val: string) => {
     const id = `${r.key}|${v.quarters[i]}`;
@@ -349,15 +482,23 @@ function Grid({ v, edits, setEdits, editable, onOpen }: { v: View; edits: Record
   const frozen = "sticky z-10 bg-surface group-hover:bg-surface-2";
   const head = "sticky top-0 z-20 bg-surface-2";
   const cell = "border-b border-line";
+  const marked = (r: Row) => !!r.reviewed_by;
+  const allMarked = v.rows.length > 0 && v.rows.every(marked);
+  const L1 = CHK_W, L2 = CHK_W + KEY_W, L3 = CHK_W + KEY_W + SPEND_W;
   return (
     <div ref={box} className="max-h-[calc(100vh-150px)] min-h-[360px] overflow-auto overscroll-contain">
       <table className="min-w-max border-separate border-spacing-0 text-[12.5px]">
         <thead className="text-[11.5px] text-muted">
           <tr>
-            <th style={{ left: 0, width: KEY_W, minWidth: KEY_W }} className={cx(head, "z-30 px-3 py-1.5 text-left font-medium", cell)}>5 Key</th>
-            <th style={{ left: KEY_W, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-1.5 text-right font-medium", cell)}>Spend, last 4Q</th>
+            <th style={{ left: 0, width: CHK_W, minWidth: CHK_W }} className={cx(head, "z-30 px-2 py-2 text-center", cell)}>
+              <input type="checkbox" aria-label="Mark every key on this page as reviewed" title="Mark every key on this page as reviewed" disabled={!editable || !v.rows.length}
+                checked={allMarked} onChange={() => onReview(v.rows.map((r) => r.key), !allMarked)} className="size-4 cursor-pointer accent-[var(--fav)]" />
+            </th>
+            <th style={{ left: L1, width: KEY_W, minWidth: KEY_W }} className={cx(head, "z-30 px-3 py-2 text-left font-medium", cell)}>5 Key</th>
+            <th style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 px-2 py-2 text-right font-medium", cell)} title="Forecast price × forecast volume, EUR">Forecast spend</th>
+            <th style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the latest actual price, at forecast volume, EUR">Price impact</th>
             {v.quarters.map((q, i) => (
-              <th key={q} className={cx(head, "px-1.5 py-1.5 text-right font-medium", cell, i === nh && nh > 0 && "border-l border-line")}>
+              <th key={q} className={cx(head, "px-2 py-2 text-right font-medium", cell, i === nh && nh > 0 && "border-l border-line")}>
                 <div className="text-[10px] font-normal uppercase tracking-[0.05em] opacity-80">{i < nh ? "Actual" : "Forecast"}</div>
                 <div className={cx(i < nh ? "opacity-70" : "text-ink-2")}>{q}</div>
               </th>
@@ -367,7 +508,12 @@ function Grid({ v, edits, setEdits, editable, onOpen }: { v: View; edits: Record
         <tbody>
           {v.rows.map((r) => (
             <tr key={r.key} className="group">
-              <td style={{ left: 0, width: KEY_W, minWidth: KEY_W, maxWidth: KEY_W }} className={cx(frozen, cell, "px-3 py-1")}>
+              <td style={{ left: 0, width: CHK_W, minWidth: CHK_W }} className={cx(frozen, cell, "px-2 py-2 text-center")}>
+                <input type="checkbox" aria-label={`Reviewed ${r.key}`} disabled={!editable} checked={marked(r)} onChange={() => onReview([r.key], !marked(r))}
+                  title={r.reviewed_by ? `Reviewed by ${r.reviewed_by[0]}, ${fmtTime(r.reviewed_by[1])}` : r.flags.includes("override") ? "Has an override (counts as reviewed); tick to mark it reviewed too" : "Mark as reviewed"}
+                  className="size-4 cursor-pointer accent-[var(--fav)]" />
+              </td>
+              <td style={{ left: L1, width: KEY_W, minWidth: KEY_W, maxWidth: KEY_W }} className={cx(frozen, cell, "px-3 py-2")}>
                 <button onClick={() => onOpen(r.key)} className="flex w-full min-w-0 items-baseline gap-1.5 text-left" title={`${r.description}\n${r.key}\n${[r.site, r.supplier, r.buyer].filter(Boolean).join(" · ")}`}>
                   <span className="truncate font-medium hover:underline">{r.description || r.gli_code}</span>
                 </button>
@@ -375,12 +521,18 @@ function Grid({ v, edits, setEdits, editable, onOpen }: { v: View; edits: Record
                   <span className="truncate font-mono">{r.key}</span>
                   {r.tier && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">{r.tier}</span>}
                   {r.status === "New" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">New</span>}
-                  {r.flags.filter((x) => x !== "override").map((x) => <span key={x} className={cx("shrink-0 rounded px-1 font-medium", FLAG[x].cls)}>{x === "missing" ? "Missing" : FLAG[x].label}</span>)}
+                  {r.flags.filter((x) => ["qoq", "coc", "missing_demand", "missing_nodemand", "unvalued"].includes(x)).map((x) => (
+                    <span key={x} className={cx("shrink-0 rounded px-1 font-medium", FLAG[x].cls)}>
+                      {x === "missing_demand" ? `Missing · ${r.exposure_valued ? eur(r.exposure) : "demand"}` : x === "missing_nodemand" ? "Missing · no demand" : FLAG[x].label}
+                    </span>))}
+                  {r.flags.includes("reviewed") && <Check className="size-3.5 shrink-0 text-fav-text" aria-label="Reviewed" />}
                 </div>
               </td>
-              <td style={{ left: KEY_W, width: SPEND_W, minWidth: SPEND_W }} className={cx(frozen, cell, "tnum border-r border-line-strong px-2 py-1 text-right text-ink-2")}>{r.spend_4q ? eur(r.spend_4q) : "–"}</td>
+              <td style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(frozen, cell, "tnum px-2 py-2 text-right")} title={`Actual spend, last 4 quarters: ${eur(r.spend_4q)}`}>{r.fc_spend ? eur(r.fc_spend) : "–"}</td>
+              <td style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(frozen, cell, "tnum border-r border-line-strong px-2 py-2 text-right", r.impact > 0 ? "text-adv-text" : r.impact < 0 ? "text-fav-text" : "text-muted")}
+                title={r.ovr_impact ? `Of which overrides: ${eurS(r.ovr_impact)}` : undefined}>{r.impact ? eurS(r.impact) : "–"}</td>
               {v.quarters.map((q, i) => {
-                if (i < nh) return <td key={q} className={cx(cell, "tnum px-1.5 py-1 text-right text-muted group-hover:bg-surface-2/50")}>{fp(r.price[i])}</td>;
+                if (i < nh) return <td key={q} className={cx(cell, "tnum px-2 py-2 text-right text-muted group-hover:bg-surface-2/50")}>{fp(r.price[i])}</td>;
                 const id = `${r.key}|${q}`;
                 const edited = id in edits;
                 const ov = r.override[i];
@@ -389,12 +541,12 @@ function Grid({ v, edits, setEdits, editable, onOpen }: { v: View; edits: Record
                 const before = i === nh ? r.latest_actual : r.price[i - 1];
                 const mv = pct(r.price[i], before);
                 return (
-                  <td key={q} className={cx(cell, "px-1 py-1 group-hover:bg-surface-2/50", i === nh && nh > 0 && "border-l border-line")}>
+                  <td key={q} className={cx(cell, "px-1.5 py-2 group-hover:bg-surface-2/50", i === nh && nh > 0 && "border-l border-line")}>
                     <span className="relative block">
                       <span aria-hidden className="pointer-events-none absolute left-1.5 top-1/2 size-1.5 -translate-y-1/2 rounded-full" style={{ background: SOURCE_COLOR[src] }} />
                       <input aria-label={`Override ${r.key} ${q}`} inputMode="decimal" disabled={!editable} value={val} placeholder={fp(r.price[i])}
                         onChange={(e) => set(r, i, e.target.value)}
-                        title={`${edited ? "New override (not saved yet)" : r.src[i]}: ${fp(r.price[i])} ${r.oc}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${mv ? ` · ${mv} vs quarter before` : ""}`}
+                        title={`${edited ? "New override (not saved yet)" : r.src[i]}: ${fp(r.price[i])} ${r.oc}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${mv ? ` · ${mv} vs quarter before` : ""}${r.vol[i] ? ` · forecast volume ${n0(Math.round(r.vol[i]))} ${r.uom}` : " · no forecast demand"}${r.src[i] === "Override" && r.calc[i] ? ` · without override ${fp(r.calc[i])}` : ""}`}
                         className={cx("tnum h-7 w-[96px] rounded-md border pl-4 pr-1.5 text-right text-[12.5px] outline-none placeholder:text-ink focus:border-focus focus:ring-2 focus:ring-focus/25 disabled:cursor-default",
                           edited ? "border-warn-text bg-warn-soft font-semibold" : ov != null ? "border-[#d08a00]/60 bg-surface font-semibold" : "border-transparent bg-transparent hover:border-line-strong",
                           r.src[i] === "Missing" && !edited && "placeholder:text-adv-text")} />
@@ -423,7 +575,10 @@ function KeyDetail({ cycle, k, onClose }: { cycle: string; k: string; onClose: (
           <div className="font-mono text-[12px] text-muted">{d.key}</div>
           <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-[13px] sm:grid-cols-4">
             {([["Site", d.site], ["Supplier", d.supplier], ["Buyer", d.buyer], ["Currency", d.oc], ["UOM", d.uom], ["Incoterm", d.incoterm_code],
-              ["PC", d.pc], ["GLI classification", d.gli_classification], ["Lines", `${d.tier || "–"} · ${d.status}`], ["Spend, last 4Q", d.spend_4q ? eur(d.spend_4q) : "–"]] as const).map(([a, b]) => (
+              ["PC", d.pc], ["GLI classification", d.gli_classification], ["Lines", `${d.tier || "–"} · ${d.status}`], ["Spend, last 4Q", d.spend_4q ? eur(d.spend_4q) : "–"],
+              ["Forecast spend", d.fc_spend ? eur(d.fc_spend) : "–"], ["Price impact", d.impact ? eurS(d.impact) : "–"],
+              ["Reviewed", d.reviewed_by ? `${d.reviewed_by[0]}, ${fmtTime(d.reviewed_by[1])}` : d.flags.includes("override") ? "Has an override" : "Not yet"],
+              ["Missing exposure", d.exposure ? eur(d.exposure) : "–"]] as const).map(([a, b]) => (
               <div key={a}><dt className="text-[11px] text-muted">{a}</dt><dd className="truncate">{b || "–"}</dd></div>
             ))}
           </dl>
@@ -436,6 +591,7 @@ function KeyDetail({ cycle, k, onClose }: { cycle: string; k: string; onClose: (
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Source</td>{d.src.map((s, i) => <td key={i} className="px-2 py-1 text-right text-[11.5px]"><span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full" style={{ background: SOURCE_COLOR[s] }} />{s}</span></td>)}</tr>
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">CPE</td>{d.cpe.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Previous cycle</td>{d.prev.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
+                <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Forecast volume ({d.uom})</td>{d.vol.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{i < d.actualised.length ? "" : p ? n0(Math.round(p)) : "–"}</td>)}</tr>
                 <tr><td className="py-1 pr-3 text-muted">Override</td>{d.override.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
               </tbody>
             </table>

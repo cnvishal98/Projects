@@ -21,8 +21,22 @@ Exceptions on a key (any forecast quarter):
                       latest actual price)
     CoC exception     the price differs more than the CoC limit from the previous cycle's price for that quarter
 
+    Missing price     the price source is Missing; "with demand" when that quarter has forecast volume (its forecast
+                      exposure is valued at the latest actual price, else at a CPE or previous-cycle price of another
+                      quarter, else at the median latest actual EUR price of the same GLI and unit at other keys),
+                      "no demand" otherwise
+
 Lines: Top / Tail from the key's GLI classification; New = no actual volume in the last four actualised quarters,
 otherwise Existing.
+
+Money (EUR), per forecast quarter with forecast volume (table \`volume\`) and the key's OC -> EUR rate (rates at 5 Key,
+else the ratio of EUR to OC actual spend, else 1 for EUR keys):
+    forecast spend    price x volume x rate
+    price impact      (price - latest actual price) x volume x rate: what the forecast prices cost against today's price
+    override impact   (override price - price the key would have without the override) x volume x rate
+
+Review: a buyer marks a key as reviewed (table md_bi_review); a key with an override counts as reviewed. Keys with a QoQ
+or CoC exception or a missing price with demand that are not reviewed are "pending".
 
 Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when
 and why. Results per cycle are cached until the data or an override changes.
@@ -49,7 +63,10 @@ SOURCES = ["Actual", *[p[0] for p in PRECEDENCE]]
 ATTRS = ["key", "gli_code", "description", "site_code", "site", "country", "supplier", "buyer", "network", "pt", "pc",
          "uom", "incoterm_code", "oc", "gli_classification"]
 FILTERS = ["buyer", "network", "pt", "pc", "site", "country", "supplier", "gli_classification"]
-EXCEPTIONS = {"missing": "Missing price", "qoq": "QoQ exception", "coc": "CoC exception", "override": "Has an override"}
+EXCEPTIONS = {"missing": "Missing price", "missing_demand": "Missing price with forecast demand",
+              "missing_nodemand": "Missing price, no forecast demand", "qoq": "QoQ exception", "coc": "CoC exception",
+              "override": "Has an override", "pending": "Pending review", "reviewed": "Reviewed", "unvalued": "No exchange rate"}
+REVIEW_FLAGS = {"qoq", "coc", "missing_demand"}
 DEFAULT_LIMIT = 0.10
 MAX_FORECAST_QUARTERS = 9
 
@@ -100,6 +117,8 @@ class Cockpit:
             s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
                  "reason text, by_user text, at text)")
             s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_review (cycle text, key text, by_user text, at text)")
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_review_ck ON md_bi_review (cycle, key)")
 
     # ----- data -----
     def _stamp(self) -> tuple:
@@ -124,10 +143,10 @@ class Cockpit:
 
     def _compute(self, cycle: str) -> dict:
         db = self.db
-        acts: dict[str, dict[str, tuple[float, float, float]]] = {}
-        for k, q, vol, price, spend in db._q(
-                "SELECT key, quarter, volume, oc_price, eur_spend FROM md_actuals WHERE cycle = ?", (cycle,)):
-            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0)
+        acts: dict[str, dict[str, tuple[float, float, float, float]]] = {}
+        for k, q, vol, price, spend, oc_spend in db._q(
+                "SELECT key, quarter, volume, oc_price, eur_spend, oc_spend FROM md_actuals WHERE cycle = ?", (cycle,)):
+            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0, oc_spend or 0.0)
         cpe: dict[str, dict[str, float]] = {}
         for k, q, p in db._q("SELECT key, quarter, cpe_price_oc FROM md_cpe WHERE cycle = ?", (cycle,)):
             if p:
@@ -135,6 +154,11 @@ class Cockpit:
         ovr: dict[str, dict[str, float]] = {}
         for k, q, p in db._q("SELECT key, quarter, price_oc FROM md_bi_override WHERE cycle = ?", (cycle,)):
             ovr.setdefault(k, {})[q] = p
+        vol: dict[str, dict[str, float]] = {}
+        for k, q, v in db._q("SELECT key, quarter, volume FROM md_volume WHERE cycle = ?", (cycle,)):
+            if v:
+                vol.setdefault(k, {})[q] = v
+        rev = {k: (by, at) for k, by, at in db._q("SELECT key, by_user, at FROM md_bi_review WHERE cycle = ?", (cycle,))}
 
         act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)
         cpe_q = sorted({q for d in cpe.values() for q in d}, key=_qkey)
@@ -162,11 +186,45 @@ class Cockpit:
                     prev_prices[k] = d
 
         ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "act_q": act_q, "hist": hist, "fq": fq,
-               "quarters": [*hist, *fq]}
-        rows = {a["key"]: self._row(ctx, a) for a in (dict(zip(ATTRS, rec)) for rec in db._q(
-            f"SELECT {', '.join(ATTRS)} FROM md_five_key"))}
+               "quarters": [*hist, *fq], "vol": vol, "rev": rev, "fx": self._fx(cycle, fq)}
+        attrs = [dict(zip(ATTRS, rec)) for rec in db._q(f"SELECT {', '.join(ATTRS)} FROM md_five_key")]
+        # reference EUR price per GLI and unit (median of each key's latest actual EUR price), to value missing prices of
+        # keys that have no price of their own
+        by_gli: dict[tuple[str, str], list[float]] = {}
+        for a in attrs:
+            ka = acts.get(a["key"])
+            if not ka:
+                continue
+            for q in reversed(act_q):
+                x = ka.get(q)
+                if x and x[0] and x[2]:
+                    by_gli.setdefault((a["gli_code"], a["uom"]), []).append(x[2] / x[0])
+                    break
+        ctx["gli_ref"] = {g: sorted(v)[len(v) // 2] for g, v in by_gli.items()}
+        rows = {a["key"]: self._row(ctx, a) for a in attrs}
         return {"cycle": cycle, "previous": prev if prev_prices else None, "previous_cycle": prev,
                 "quarters": ctx["quarters"], "actualised": hist, "forecast": fq, "rows": rows, "ctx": ctx}
+
+    def _fx(self, cycle: str, fq: list[str]) -> dict[str, list[float]]:
+        """OC -> EUR rate per key for the forecast quarters, from the rates at 5 Key (a quarter without a rate takes the
+        latest earlier one, else the first later one)."""
+        sets: dict[str, dict[str, float]] = {}
+        for sid, q, v in self.db._q("SELECT rate_set, quarter, rate FROM md_fx_rates WHERE cycle = ? AND rate_type = ?",
+                                    (cycle, "oc_to_eur")):
+            sets.setdefault(sid, {})[q] = v or 0.0
+        vecs: dict[str, list[float]] = {}
+        for sid, d in sets.items():
+            have = sorted((q for q, v in d.items() if v), key=_qkey)
+            vec = []
+            for q in fq:
+                if d.get(q):
+                    vec.append(d[q])
+                    continue
+                earlier = [x for x in have if _qkey(x) <= _qkey(q)]
+                vec.append(d[earlier[-1]] if earlier else d[have[0]] if have else 0.0)
+            vecs[sid] = vec
+        return {k: vecs[sid] for k, sid in self.db._q("SELECT key, oc_to_eur FROM md_fx_key WHERE cycle = ?", (cycle,))
+                if sid in vecs}
 
     @staticmethod
     def _row(ctx: dict, a: dict) -> dict:
@@ -176,24 +234,72 @@ class Cockpit:
         price = [ka.get(q, (0, 0, 0))[1] for q in hist]
         src = ["Actual"] * len(hist)
         latest = next((ka[q][1] for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), 0.0)
-        before = latest
         flags = set()
+
+        def track(use_override: bool) -> tuple[list[float], list[str]]:
+            before, ps, ss = latest, [], []
+            for i, q in enumerate(fq):
+                if use_override and q in ko:
+                    p, s = ko[q], "Override"
+                elif kc.get(q):
+                    p, s = kc[q], "CPE"
+                elif kp.get(q):
+                    p, s = kp[q], "Previous cycle"
+                elif before:
+                    p, s = before, ("Last actual" if i == 0 else "Previous quarter")
+                else:
+                    p, s = 0.0, "Missing"
+                ps.append(p)
+                ss.append(s)
+                before = p
+            return ps, ss
+
+        fp, fs = track(True)
+        calc = track(False)[0] if ko else fp
+        price += fp
+        src += fs
+        if ko:
+            flags.add("override")
+
+        # money, EUR
+        kv = ctx["vol"].get(k, {})
+        vols = [kv.get(q, 0.0) for q in fq]
+        rate = ctx["fx"].get(k)
+        if not rate:
+            eur = sum(x[2] for x in ka.values()); ocs = sum(x[3] for x in ka.values())
+            r0 = eur / ocs if eur and ocs else 1.0 if (a["oc"] or "").upper() == "EUR" else 0.0
+            rate = [r0] * len(fq)
+        ref = latest or next((x for x in [*kc.values(), *kp.values()] if x), 0.0)
+        ref_eur = 0.0 if ref else ctx.get("gli_ref", {}).get((a["gli_code"], a["uom"]), 0.0)   # same GLI elsewhere, EUR
+        fc_spend = impact = ovr_impact = exposure = miss_vol = 0.0
+        demand_q = priced_q = 0
+        miss_demand = miss_any = unvalued = False
         for i, q in enumerate(fq):
-            if q in ko:
-                p, s = ko[q], "Override"
-                flags.add("override")
-            elif kc.get(q):
-                p, s = kc[q], "CPE"
-            elif kp.get(q):
-                p, s = kp[q], "Previous cycle"
-            elif before:
-                p, s = before, ("Last actual" if i == 0 else "Previous quarter")
-            else:
-                p, s = 0.0, "Missing"
-                flags.add("missing")
-            price.append(p)
-            src.append(s)
-            before = p
+            p, v, x = fp[i], vols[i], rate[i]
+            if fs[i] == "Missing":
+                miss_any = True
+            if not v:
+                continue
+            demand_q += 1
+            if not x:
+                unvalued = True
+            if fs[i] == "Missing":
+                miss_demand = True
+                miss_vol += v
+                exposure += v * ref * x if ref else v * ref_eur
+                continue
+            priced_q += 1
+            fc_spend += p * v * x
+            if latest:
+                impact += (p - latest) * v * x
+            if fs[i] == "Override" and calc[i]:
+                ovr_impact += (p - calc[i]) * v * x
+        if miss_any:
+            flags.add("missing")
+            flags.add("missing_demand" if miss_demand else "missing_nodemand")
+        if unvalued:
+            flags.add("unvalued")
+        reviewed = ctx["rev"].get(k)
         cls = (a["gli_classification"] or "").upper()
         return {
             **{c: a[c] for c in ATTRS},
@@ -206,6 +312,13 @@ class Cockpit:
             "cpe": [kc.get(q, 0.0) for q in quarters],
             "prev": [kp.get(q, 0.0) for q in quarters],
             "override": [ko.get(q) for q in quarters],
+            "calc": [*([0.0] * len(hist)), *calc],
+            "vol": [*([0.0] * len(hist)), *vols],
+            "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,
+            "exposure": exposure, "exposure_valued": bool(ref or ref_eur),
+            "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,
+            "demand_q": demand_q, "priced_q": priced_q,
+            "reviewed_by": reviewed,
             "flags": flags,
         }
 
@@ -227,6 +340,31 @@ class Cockpit:
             for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:
                 del self._cache[other]
 
+    def set_review(self, cycle: str, keys: list[str], reviewed: bool, user: str) -> list[str]:
+        """Marks keys as reviewed (or not). Returns the keys that changed."""
+        res = self.compute(cycle)
+        unknown = [k for k in keys if k not in res["rows"]]
+        if unknown:
+            raise InputError(f"Not in the 5 Key master: {', '.join(unknown[:5])}.")
+        ctx = res["ctx"]
+        changed = [k for k in dict.fromkeys(keys) if (k in ctx["rev"]) != reviewed]
+        if not changed:
+            return []
+        at = now()
+        with self.db.tx() as s:
+            for k in changed:
+                s.ex("DELETE FROM md_bi_review WHERE cycle = ? AND key = ?", (cycle, k))
+                if reviewed:
+                    s.ex("INSERT INTO md_bi_review VALUES (?, ?, ?, ?)", (cycle, k, user, at))
+        with self._lock:
+            for k in changed:
+                if reviewed:
+                    ctx["rev"][k] = (user, at)
+                else:
+                    ctx["rev"].pop(k, None)
+                res["rows"][k] = self._row(ctx, res["rows"][k])
+        return changed
+
     # ----- exceptions with limits -----
     @staticmethod
     def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:
@@ -241,6 +379,10 @@ class Cockpit:
             if c is not None and abs(c) > coc_lim:
                 f.add("coc")
             before = p
+        if r["reviewed_by"] or "override" in f:
+            f.add("reviewed")
+        elif f & REVIEW_FLAGS:
+            f.add("pending")
         return f
 
     # ----- the screen -----
@@ -265,6 +407,7 @@ class Cockpit:
             base.append((r, self._flags(r, nh, qoq_limit, coc_limit)))
 
         kpi = self._kpis(base)
+        summary = self._summary(base)
         shown = [(r, f) for r, f in base
                  if (not exception or exception in f)
                  and (not source or source in r["src"][nh:])
@@ -273,9 +416,17 @@ class Cockpit:
         if sort == "key":
             shown.sort(key=lambda x: x[0]["key"])
         elif sort == "exceptions":
-            shown.sort(key=lambda x: (-len(x[1] - {"override"}), -x[0]["spend_4q"]))
-        else:
+            shown.sort(key=lambda x: (-len(x[1] & (REVIEW_FLAGS | {"missing_nodemand"})), -x[0]["fc_spend"]))
+        elif sort == "impact":
+            shown.sort(key=lambda x: -abs(x[0]["impact"]))
+        elif sort == "override_impact":
+            shown.sort(key=lambda x: -abs(x[0]["ovr_impact"]))
+        elif sort == "exposure":
+            shown.sort(key=lambda x: (-x[0]["exposure"], -x[0]["missing_volume"], -x[0]["spend_4q"]))
+        elif sort == "spend_4q":
             shown.sort(key=lambda x: -x[0]["spend_4q"])
+        else:
+            shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))
         limit = max(1, min(int(limit), 200))
         page = shown[max(0, offset): offset + limit]
         mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
@@ -285,7 +436,7 @@ class Cockpit:
         return {
             "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
             "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
-            "kpis": kpi, "source_mix": mix, "total": len(shown), "offset": offset,
+            "kpis": kpi, "summary": summary, "source_mix": mix, "has_volume": bool(res["ctx"]["vol"]), "total": len(shown), "offset": offset,
             "rows": [self._out(r, f) for r, f in page],
             "options": self._options_cached(res, filters),
             "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
@@ -297,7 +448,10 @@ class Cockpit:
         return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
                 "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
                 "price": r["price"], "src": r["src"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
-                "flags": sorted(f)}
+                "calc": r["calc"], "vol": r["vol"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
+                "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),
+                "exposure_valued": r["exposure_valued"], "exposure_basis": r["exposure_basis"], "missing_volume": r["missing_volume"],
+                "reviewed_by": list(r["reviewed_by"]) if r["reviewed_by"] else None, "flags": sorted(f)}
 
     @staticmethod
     def _kpis(base: list[tuple[dict, set[str]]]) -> list[dict]:
@@ -315,8 +469,41 @@ class Cockpit:
         out = []
         for name, test in groups:
             hit = [r for r, f in base if test(r, f)]
-            out.append({"name": name, "lines": len(hit), "spend_4q": round(sum(r["spend_4q"] for r in hit), 2)})
+            out.append({"name": name, "lines": len(hit), "spend_4q": round(sum(r["spend_4q"] for r in hit), 2),
+                        "fc_spend": round(sum(r["fc_spend"] for r in hit), 2)})
         return out
+
+    @staticmethod
+    def _summary(base: list[tuple[dict, set[str]]]) -> dict:
+        """The headline figures for the keys in the current filters."""
+        rs = [r for r, _ in base]
+        demand_q = sum(r["demand_q"] for r in rs)
+        priced_q = sum(r["priced_q"] for r in rs)
+        miss = [r for r, f in base if "missing_demand" in f]
+        miss.sort(key=lambda r: (-r["exposure"], -r["missing_volume"]))
+        by_basis = lambda b: sum(1 for r in miss if r["exposure_basis"] == b)  # noqa: E731
+        count = lambda flag: sum(1 for _, f in base if flag in f)  # noqa: E731
+        up = sum(r["impact"] for r in rs if r["impact"] > 0)
+        return {
+            "forecast_spend": round(sum(r["fc_spend"] for r in rs), 2),
+            "lines_with_demand": sum(1 for r in rs if r["demand_q"]),
+            "spend_4q": round(sum(r["spend_4q"] for r in rs), 2),
+            "coverage": {"priced": priced_q, "with_demand": demand_q,
+                         "pct": round(priced_q / demand_q, 4) if demand_q else None},
+            "impact": round(sum(r["impact"] for r in rs), 2), "impact_up": round(up, 2),
+            "impact_down": round(sum(r["impact"] for r in rs if r["impact"] < 0), 2),
+            "override_impact": round(sum(r["ovr_impact"] for r in rs), 2), "overridden": count("override"),
+            "reviewed": count("reviewed"), "pending": count("pending"),
+            "missing_demand": {"lines": len(miss), "exposure": round(sum(r["exposure"] for r in miss), 2),
+                               "not_valued": sum(1 for r in miss if not r["exposure_valued"]),
+                               "valued_same_gli": by_basis("same GLI"),
+                               "top": [{"key": r["key"], "description": r["description"], "exposure": round(r["exposure"], 2),
+                                        "valued": r["exposure_valued"], "basis": r["exposure_basis"],
+                                        "missing_volume": r["missing_volume"], "uom": r["uom"]}
+                                       for r in miss[:5]]},
+            "missing_nodemand": count("missing_nodemand"),
+            "unvalued": count("unvalued"),
+        }
 
     def _options_cached(self, res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
         cache = res.setdefault("options", {})
@@ -444,15 +631,17 @@ class Cockpit:
             off += 200
         qs, nh = v["quarters"], len(v["actualised"])
         head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",
-                "New / Existing", "Spend last 4 quarters (EUR)", "Exceptions"]
+                "New / Existing", "Spend last 4 quarters (EUR)", "Forecast spend (EUR)", "Price impact vs last actual (EUR)",
+                "Override impact (EUR)", "Missing price exposure (EUR)", "Reviewed by", "Exceptions"]
         head += [f"{q} Actual price" for q in qs[:nh]]
         head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]
         head += [f"{q} Override price" for q in qs[nh:]]
         out = []
         for r in rows:
             out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],
-                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"],
-                        ", ".join(EXCEPTIONS[f] for f in r["flags"]),
+                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"], r["fc_spend"], r["impact"],
+                        r["ovr_impact"], r["exposure"], (r["reviewed_by"] or [""])[0],
+                        ", ".join(EXCEPTIONS[f] for f in r["flags"] if f not in ("missing", "reviewed")),
                         *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],
                         *["" if x is None else x for x in r["override"][nh:]]])
         return head, out

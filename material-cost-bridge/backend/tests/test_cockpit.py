@@ -126,6 +126,8 @@ def test_api(tmp_path, monkeypatch):
                 data={"reason": "file"})
     assert up.json()["changed"] == 1
     assert c.get(f"/api/cockpit/Zzz-30/key?key={K1}").json()["overrides"][0]["by"] == "Ann"
+    r = c.post("/api/cockpit/Zzz-30/review", json={"keys": [K1], "reviewed": True}, headers={"X-User": "Ann"})
+    assert r.json()["changed"] == 1 and c.get("/api/audit").json()[0]["action"] == "review"
     # the Excel download loads straight back (it has an 'About' sheet before the data)
     import io
     from openpyxl import load_workbook
@@ -138,3 +140,61 @@ def test_api(tmp_path, monkeypatch):
     up = c.post("/api/cockpit/Zzz-30/upload", files={"file": ("b.xlsx", buf.getvalue())}, data={"reason": "file"})
     assert up.json() == {"ok": True, "changed": 1, "read": 3}
     main._md.clear()
+
+
+def test_money_coverage_missing_and_review(ck):
+    db = ck.db
+    # forecast volume: K1 in two quarters, K3 (no price) in one quarter -> missing with demand; K2 none
+    db.write("volume", [("Oct-26", K1, "FY26-Q4", 10), ("Oct-26", K1, "FY27-Q1", 10), ("Oct-26", K3, "FY27-Q2", 4)],
+             "t", "full", "Oct-26")
+    v = ck.view("Oct-26")
+    s = v["summary"]
+    r1 = next(r for r in v["rows"] if r["key"] == K1)
+    # K1 is EUR with actual spend = OC spend: rate 1. FY26-Q4 5.0 (previous cycle), FY27-Q1 9.0 (CPE)
+    assert r1["fc_spend"] == 140.0
+    assert r1["impact"] == (5 - 6) * 10 + (9 - 6) * 10        # against the latest actual price 6.0
+    assert s["forecast_spend"] == 140.0
+    assert s["coverage"] == {"priced": 2, "with_demand": 3, "pct": round(2 / 3, 4)}
+    assert s["missing_demand"]["lines"] == 1 and s["missing_demand"]["not_valued"] == 1
+    assert s["missing_nodemand"] == 0                           # K3 is missing in every quarter, with demand in one
+    r3 = next(r for r in v["rows"] if r["key"] == K3)
+    assert "missing_demand" in r3["flags"] and "pending" in r3["flags"]
+    # an override fills K3's price: coverage complete, override impact 0 (nothing to compare with), reviewed
+    ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": 2}], "price list", "Ann")
+    # override K1's CPE quarter: impact (8 - 9) x 10
+    ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q1", "price": 8}], "deal", "Ann")
+    s = ck.view("Oct-26")["summary"]
+    assert s["override_impact"] == -10.0 and s["coverage"]["pct"] == 1.0 and s["missing_demand"]["lines"] == 0
+    # review marks
+    assert ck.set_review("Oct-26", [K2], True, "Ann") == [K2]
+    r2 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K2)
+    assert "reviewed" in r2["flags"] and r2["reviewed_by"][0] == "Ann"
+    assert ck.set_review("Oct-26", [K2], True, "Ann") == []
+    ck.set_review("Oct-26", [K2], False, "Ann")
+    assert ck.view("Oct-26", exception="reviewed")["total"] == 2    # K1 and K3 have overrides
+    assert ck.view("Oct-26", sort="exposure")["rows"][0]["key"] in (K1, K2, K3)
+
+
+def test_missing_exposure_ranked(ck):
+    db = ck.db
+    k4, k5 = "G4-S1-KG-DDP-EUR", "G5-S1-KG-DDP-EUR"
+    db.write("five_key", [key(k4, "Buyer 1", "TOP GLI"), key(k5, "Buyer 1", "TAIL GLI")], "t", "incremental")
+    # no actuals; a CPE price only from FY27-Q3: the earlier quarters are missing, valued at that CPE price
+    db.write("cpe", [("Oct-26", k4, "FY27-Q3", 2.0), ("Oct-26", k5, "FY27-Q3", 50.0)], "t", "incremental", "Oct-26")
+    db.write("volume", [("Oct-26", k4, "FY26-Q4", 100), ("Oct-26", k5, "FY26-Q4", 10), ("Oct-26", K2, "FY26-Q4", 1)],
+             "t", "full", "Oct-26")
+    v = ck.view("Oct-26", exception="missing_demand", sort="exposure")
+    assert [r["key"] for r in v["rows"]] == [k5, k4, K3][:v["total"]]
+    assert v["rows"][0]["exposure"] == 500.0 and v["rows"][1]["exposure"] == 200.0
+    m = v["summary"]["missing_demand"]
+    assert m["top"][0]["key"] == k5 and m["exposure"] == 700.0
+    assert ck.view("Oct-26", exception="missing_nodemand")["total"] == 1      # K3: missing, no volume
+
+
+def test_missing_valued_from_same_gli(ck):
+    db = ck.db
+    k6 = "G1-S9-KG-DDP-EUR"          # same GLI and unit as K1, no price of its own
+    db.write("five_key", [key(k6, "Buyer 1", "TOP GLI")], "t", "incremental")
+    db.write("volume", [("Oct-26", k6, "FY26-Q4", 5)], "t", "full", "Oct-26")
+    r = next(r for r in ck.view("Oct-26", exception="missing_demand")["rows"] if r["key"] == k6)
+    assert r["exposure_basis"] == "same GLI" and r["exposure"] == 30.0     # K1's latest EUR price 6.0 x 5

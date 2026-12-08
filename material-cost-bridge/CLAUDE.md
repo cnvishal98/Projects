@@ -29,7 +29,9 @@ incremental; transaction data goes to the current cycle; a 5 Key load adds missi
 are calculated from the per-currency rate file, not loaded; "w/o triangulation" = 1 / AVG EUR[OC] is an assumption to confirm).
 Buyer input (Buyer's Cockpit, `app/cockpit.py`) reads those tables: price per 5 Key and quarter by precedence Override → CPE →
 Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (not yet
-read by the calculation or Bridge). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
+read by the calculation or Bridge), review marks in `md_bi_review`. KPIs (for the current filters): forecast spend (price × forecast
+volume × OC→EUR at 5 Key), price coverage (quarters with demand that have a price), price impact vs the latest actual price, override
+impact, reviewed / pending. Missing prices split by forecast demand; exposure ranked (own price, else same GLI's median EUR price). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
 are to be removed). The owner wants no Anaplan wording
 or module numbers on screen; the calculations do not use them yet (they still run on the demo inputs). Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
 JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in and no roles for now (owner's choice): everyone may do everything; a name box labels audit entries. Role rules stay in the code behind `ENFORCE_ROLES` for when sign-in arrives. The demo build runs the backend's Python in the browser
