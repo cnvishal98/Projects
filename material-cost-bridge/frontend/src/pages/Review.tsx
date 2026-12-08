@@ -8,9 +8,10 @@ import { eur, pct } from "../lib/format";
 import { useCycle, usePlan } from "../lib/planCtx";
 import { DIM_LABEL, type Dim } from "../lib/types";
 import { useCycleLines } from "../lib/useCycleLines";
+import { takeReviewFocus } from "../lib/intent";
 
 const JUMPS = [0.1, 0.15, 0.25, 0.5];
-const GROUP_DIMS: Dim[] = ["category", "country", "supplier", "site", "org_currency"];
+const GROUP_DIMS: Dim[] = ["category", "material", "country", "supplier", "site", "org_currency"];
 
 /** Step 3: what needs attention in the cycle's forecast, found by the app; no line-by-line validation. */
 export default function ReviewPage() {
@@ -18,9 +19,10 @@ export default function ReviewPage() {
   const c = useCycle();
   const { data, error } = useCycleLines(c?.cycle ?? "", rev);
   const [jump, setJump] = useState(0.15);
-  const [kind, setKind] = useState<ExKind | "all">("all");
-  const [dim, setDim] = useState<Dim>("category");
-  const [group, setGroup] = useState<string | null>(null);
+  const [init] = useState(takeReviewFocus);  // a focus handed over from Home or the reports
+  const [kind, setKind] = useState<ExKind | "all">(init?.kind ?? "all");
+  const [dim, setDim] = useState<Dim>(init?.material ? "material" : "category");
+  const [group, setGroup] = useState<string | null>(init?.material ?? null);
   const [openKey, setOpenKey] = useState<string | null>(null);
 
   const all = useMemo(() => (data ? findExceptions(data.lines, jump) : []), [data, jump]);

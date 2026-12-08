@@ -7,9 +7,16 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 
 ## Screens
 
-The app opens on **Home**: the forecast cycle as five steps, left to right, with where each step stands for the
-chosen cycle, what needs attention, and a short guide to how the change in cost is explained. A step bar at the top
-of every screen leads through the same five steps, and each step ends with a link to the next.
+The app opens on **Home**, one screen that says what to do and where things stand:
+- **What to do now**: a to-do list built by the app (missing data sets, keys with no price, keys left out by the limits,
+  big price moves, then lock / close), each with a button that opens the right screen already filtered.
+- **Four answers** for the chosen year (the cycle's forecast year by default): total forecast spend (actual and
+  forecast), how much material cost changed against the previous cycle, which materials need attention and why, and
+  what is driving the change (volume, NMCI, FX, unexplained, plus the materials adding most cost).
+- **Where the cycle stands**: the five steps with their status, and the lock / close buttons.
+
+The same four answers sit at the top of **Reports**, for the comparison, period and filters chosen there. A step bar
+at the top of every screen leads through the five steps.
 
 | Step | Who | What |
 |---|---|---|

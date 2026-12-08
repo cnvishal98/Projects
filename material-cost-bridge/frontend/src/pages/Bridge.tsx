@@ -10,10 +10,13 @@ import { NmciBreakdown } from "../components/NmciBreakdown";
 import { QuarterChart } from "../components/QuarterChart";
 import { Button, CardHeader, Chip, Field, MultiSelect, Segmented, Select, cx } from "../components/ui";
 import { Waterfall } from "../components/Waterfall";
+import { Answers } from "../components/Answers";
+import { focusReview } from "../lib/intent";
+import { usePlan } from "../lib/planCtx";
 import { baseLabel, byQuarter, causes, matches, movers, periodOptions, qIndex, spendEffect, sum } from "../lib/aggregate";
 import { source } from "../lib/data";
 import { DownloadMenu } from "../components/plan-ui";
-import { eur, pct } from "../lib/format";
+import { eur } from "../lib/format";
 import {
   DIM_LABEL, DRIVERS, METRIC_LABEL, MODE_LABEL, NO_FILTERS,
   type Dim, type Filters, type Line, type Meta, type Metric, type Mode, type SignMode,
@@ -41,6 +44,7 @@ function load(): UiState {
 }
 
 export default function BridgePage({ rev = 0 }: { rev?: number }) {
+  const { go } = usePlan();
   const [st, setSt] = useState<UiState>(load);
   const set = useCallback((p: Partial<UiState>) => setSt((s) => ({ ...s, ...p })), []);
   const [meta, setMeta] = useState<Meta | null>(null);
@@ -111,9 +115,6 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
 
   const baseName = baseLabel(st.mode, current, base, period);
   const curName = period ? `${current} · ${period.label.replace(" full year", "")}` : current;
-  const change = sums.cur_spend - sums.base_spend;
-  const changePct = sums.base_spend ? change / sums.base_spend : 0;
-  const ranked = DRIVERS.map((d) => ({ d, v: spendEffect(sums, d) })).sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
   const activeFilters = FILTER_DIMS.flatMap((d) => st.filters[d].map((v) => ({ d, v })));
   const residual = sums.base_spend + DRIVERS.reduce((a, d) => a + spendEffect(sums, d), 0) + spendEffect(sums, "unexplained") - sums.cur_spend;
 
@@ -179,6 +180,27 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
       </div>
 
       <main className="mx-auto max-w-[1440px] space-y-5 px-4 py-6 sm:px-6">
+        {!error && !cocUnavailable && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <p className="text-[12.5px] font-medium text-muted">{MODE_LABEL[st.mode]} · {ready ? `${baseName} → ${curName}` : "Loading…"} · cost increase shown as +</p>
+              {activeFilters.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[12px] text-muted">Filtered to</span>
+                  {activeFilters.map(({ d, v }) => (
+                    <Chip key={d + v} onRemove={() => setFilter(d, st.filters[d].filter((x) => x !== v))}><span className="text-muted">{DIM_LABEL[d]}:</span> {v}</Chip>
+                  ))}
+                </div>
+              )}
+            </div>
+            {ready ? (
+              <Answers lines={periodLines} baseName={baseName} curName={curName}
+                onMaterial={(m) => setFilter("material", st.filters.material.includes(m) ? st.filters.material : [...st.filters.material, m])}
+                onDriver={(focus) => set({ focus, report: "bridge" })}
+                onAllMaterials={() => { focusReview({}); go("review"); }} attentionLabel="All exceptions in Check the forecast" />
+            ) : <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <div key={i} className="card skeleton h-[220px]" />)}</div>}
+          </div>
+        )}
         <nav aria-label="Reports" className="grid gap-2 sm:grid-cols-3 xl:grid-cols-5">
           {REPORTS.map((r) => (
             <button key={r.id} onClick={() => set({ report: r.id })} aria-current={report === r.id ? "page" : undefined}
@@ -234,35 +256,6 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
 
         {!error && !cocUnavailable && report === "bridge" && (
           <>
-            {/* headline */}
-            <section className="flex flex-col gap-5 xl:flex-row xl:items-end xl:justify-between">
-              <div className="min-w-0 max-w-3xl">
-                <p className="text-[12.5px] font-medium text-muted">{MODE_LABEL[st.mode]} · {ready ? `${baseName} → ${curName}` : "Loading…"}</p>
-                {ready ? (
-                  <h1 className="mt-1.5 text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-balance sm:text-[30px]">
-                    Material cost {change >= 0 ? "up" : "down"} <span className={change > 0 ? "text-adv-text" : "text-fav-text"}>{eur(Math.abs(change))}</span>{" "}
-                    <span className="text-muted">({pct(changePct)})</span>
-                  </h1>
-                ) : <div className="skeleton mt-2 h-9 w-[28rem] max-w-full" />}
-                {ready && <p className="mt-2 text-[15px] leading-relaxed text-ink-2">{driverSentence(ranked, st.sign, -(issues.find((i) => i.cause === "Excluded by price validation")?.amount ?? 0), st.mode)}</p>}
-                {activeFilters.length > 0 && (
-                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[12px] text-muted">Filtered to</span>
-                    {activeFilters.map(({ d, v }) => (
-                      <Chip key={d + v} onRemove={() => setFilter(d, st.filters[d].filter((x) => x !== v))}><span className="text-muted">{DIM_LABEL[d]}:</span> {v}</Chip>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:w-[640px] xl:shrink-0">
-                <Kpi label="Base spend" value={ready ? eur(sums.base_spend) : null} sub={baseName.split(" · ")[0]} />
-                <Kpi label="Current spend" value={ready ? eur(sums.cur_spend) : null} sub={current} />
-                <Kpi label="Change" value={ready ? eur(change, true) : null} sub={ready ? pct(changePct) : ""} tone={change > 0.5 ? "adv" : change < -0.5 ? "fav" : undefined} />
-                <Kpi label="NMCI" value={ready ? eur(st.sign === "spend" ? spendEffect(sums, "nmci") : sums.nmci, true) : null}
-                  sub={ready && sums.base_spend ? `${pct(spendEffect(sums, "nmci") / sums.base_spend)} of base` : ""} tone={spendEffect(sums, "nmci") > 0.5 ? "adv" : spendEffect(sums, "nmci") < -0.5 ? "fav" : undefined} />
-              </div>
-            </section>
-
             {/* waterfall + movers */}
             <section className="grid gap-5 lg:grid-cols-[minmax(0,1.8fr)_minmax(320px,1fr)]">
               <div className="card relative flex flex-col overflow-hidden">
@@ -363,31 +356,6 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
       {openKey && lines && (
         <KeyDrawer keyId={openKey} lines={lines} selected={selectedQ} mode={st.mode} sign={st.sign} onClose={() => setOpenKey(null)} />
       )}
-    </div>
-  );
-}
-
-function driverSentence(ranked: { d: string; v: number }[], sign: SignMode, excluded = 0, mode: Mode = "coc"): string {
-  const big = ranked.filter((r) => Math.abs(r.v) >= 0.5);
-  if (!big.length) return "No driver moved in this selection.";
-  const word = (v: number) => (v > 0 ? "adds" : "saves");
-  const name = (d: string) => ({ volume: "volume", nmci: "NMCI", direct_fx: "direct FX", embedded_fx: "embedded FX" } as Record<string, string>)[d] ?? METRIC_LABEL[d as Metric];
-  const parts = big.map((r) => `${name(r.d)} ${word(r.v)} ${eur(Math.abs(r.v))}`);
-  let out = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
-  out = out.replace(/^./, (c) => c.toUpperCase()) + ".";
-  if (excluded >= 0.5) out += ` ${eur(excluded)} of forecast spend is left out by price validation (${mode === "qoq" ? "it shows as Unexplained" : "part of the volume figure"}).`;
-  return out + (sign === "anaplan" ? " (savings shown as positive.)" : "");
-}
-
-
-
-
-function Kpi({ label, value, sub, tone }: { label: string; value: string | null; sub?: string; tone?: "adv" | "fav" }) {
-  return (
-    <div className="card px-4 py-3">
-      <div className="text-[12px] font-medium text-muted">{label}</div>
-      {value === null ? <div className="skeleton mt-1.5 h-6 w-20" /> : <div className="mt-0.5 text-[21px] font-semibold tracking-[-0.02em]">{value}</div>}
-      <div className={cx("tnum mt-0.5 truncate text-[12px]", tone === "adv" ? "font-medium text-adv-text" : tone === "fav" ? "font-medium text-fav-text" : "text-muted")}>{sub || " "}</div>
     </div>
   );
 }
