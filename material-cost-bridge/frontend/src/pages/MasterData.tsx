@@ -102,7 +102,7 @@ export default function MasterDataPage() {
           <p className="mb-2 text-[15px] font-semibold text-ink">Nothing loaded yet</p>
           Click <b>Load files</b> and pick your workbooks (several at once is fine): Site master, 5 Key attributes (5 Key and GLI
           master), Actuals, CPE prices and exchange rates at 5 Key level. The app recognises each file from its headers. A 5 Key
-          file also adds any sites and GLIs it uses that are not in their masters yet. A <i>Mapping</i> sheet and the old-code
+          file also adds any sites and GLIs it uses that are not in their masters yet. A <i>Mapping</i> sheet and the old-code{" "}
           <i>Sheet 1</i> are skipped, and buyer e-mail addresses are stored as Buyer 1, Buyer 2, …
         </section>
       )}

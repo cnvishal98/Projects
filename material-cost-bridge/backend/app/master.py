@@ -150,7 +150,10 @@ class _Sql:
 
 class MasterDB:
     def __init__(self, path: Path | None = None, url: str | None = None):
-        self.lock = threading.RLock()
+        self.lock = threading.RLock()          # writes: one at a time, on self.conn
+        self.read_lock = threading.Lock()      # reads use their own connection, so a long load never blocks the screen
+        self._local = threading.local()
+        self.path, self.url = path, url
         if url:
             import psycopg
             self.conn = psycopg.connect(url, autocommit=True)
@@ -161,7 +164,20 @@ class MasterDB:
             self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.kind = "sqlite"
+        self._reader = None
         self._ddl()
+
+    def _read_conn(self):
+        """SQLite: one connection per thread (WAL lets them read while a load writes). PostgreSQL: one shared reader."""
+        if self.kind == "sqlite":
+            c = getattr(self._local, "conn", None)
+            if c is None:
+                c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)
+            return c
+        if self._reader is None:
+            import psycopg
+            self._reader = psycopg.connect(self.url, autocommit=True)
+        return self._reader
 
     @contextmanager
     def tx(self):
@@ -174,8 +190,14 @@ class MasterDB:
                     yield _Sql(cur, "postgres")
 
     def _q(self, sql: str, args=()) -> list[tuple]:
-        with self.tx() as s:
-            return s.ex(sql, args).fetchall()
+        if self.kind == "sqlite":
+            cur = self._read_conn().cursor()
+            try:
+                return _Sql(cur, "sqlite").ex(sql, args).fetchall()
+            finally:
+                cur.close()
+        with self.read_lock, self._read_conn().cursor() as cur:
+            return _Sql(cur, "postgres").ex(sql, args).fetchall()
 
     def _ddl(self) -> None:
         with self.tx() as s:
@@ -194,6 +216,7 @@ class MasterDB:
                 s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -349,10 +372,10 @@ class MasterDB:
         check("Every key with a CPE price is in the 5 Key master", ["cpe", "five_key"],
               "FROM md_cpe c WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = c.key)", "c.key",
               "CPE prices on unknown keys are never used.")
-        check("Every key with actuals or a CPE price has exchange rates", ["fx_key", "five_key"],
-              "FROM (SELECT key FROM md_actuals UNION SELECT key FROM md_cpe) u "
-              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.key = u.key)", "u.key",
-              "Without rates the key cannot be shown in EUR.")
+        check("Every key with actuals or a CPE price has exchange rates for that cycle", ["fx_key", "five_key"],
+              "FROM (SELECT cycle, key FROM md_actuals UNION SELECT cycle, key FROM md_cpe) u "
+              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.cycle = u.cycle AND f.key = u.key)",
+              "u.cycle || ': ' || u.key", "Without rates for the cycle the key cannot be shown in EUR.")
         check("Every 5 Key has a buyer", ["five_key"],
               "FROM md_five_key k WHERE k.buyer IS NULL OR k.buyer = ''", "k.key",
               "Lines without a buyer do not appear in anyone's cockpit.")

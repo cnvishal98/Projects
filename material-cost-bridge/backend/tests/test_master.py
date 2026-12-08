@@ -206,3 +206,24 @@ def test_load_through_the_api():
     d = c.get("/api/download/master/site?format=xlsx")
     assert d.status_code == 200 and d.content[:2] == b"PK"
     assert c.post("/api/master/import", files=[("files", ("a.csv", b"x"))]).status_code == 400
+
+
+def test_rate_check_is_per_cycle(db, tmp_path):
+    load(db, tmp_path, "5key.xlsx", FIVE_KEY)
+    load(db, tmp_path, "actual.xlsx", ACTUAL, cycle="Oct-26")
+    load(db, tmp_path, "fx.xlsx", FX, cycle="Aug-26")                # rates only for another cycle
+    rate = lambda: next(c for c in db.checks() if "exchange rates" in c["title"])  # noqa: E731
+    assert rate()["status"] == "issue" and rate()["examples"] == [f"Oct-26: {K1}"]
+    load(db, tmp_path, "fx.xlsx", FX, cycle="Oct-26")
+    assert rate()["status"] == "ok"
+
+
+def test_reads_do_not_wait_for_a_load(db, tmp_path):
+    import threading
+    load(db, tmp_path, "5key.xlsx", FIVE_KEY)
+    got = []
+    with db.tx():                                                    # a load holding the write connection
+        t = threading.Thread(target=lambda: got.append(db.page("five_key")["total"]))
+        t.start()
+        t.join(timeout=5)
+    assert got == [2]
