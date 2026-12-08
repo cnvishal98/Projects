@@ -8,7 +8,6 @@ import { type Actor, type WorkspaceInfo } from "./lib/plan";
 import { Ctx, type PlanCtx } from "./lib/planCtx";
 import BridgePage from "./pages/Bridge";
 
-const CyclesPage = lazy(() => import("./pages/Cycles"));
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
 const PriceChecksPage = lazy(() => import("./pages/PriceChecks"));
@@ -17,7 +16,6 @@ const MasterDataPage = lazy(() => import("./pages/MasterData"));
 
 const TABS = [
   { id: "master", label: "Data" },
-  { id: "cycles", label: "Cycles" },
   { id: "input", label: "Buyer input" },
   { id: "prices", label: "Price validation" },
   { id: "bridge", label: "Bridge" },
@@ -30,7 +28,7 @@ const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
   const h = location.hash.replace("#", "").split("-")[0];
-  return ([...TABS, ...HIDDEN].find((t) => t.id === h)?.id ?? (DEMO ? "cycles" : "master")) as Tab;
+  return ([...TABS, ...HIDDEN].find((t) => t.id === h)?.id ?? "master") as Tab;
 };
 // No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {
@@ -118,7 +116,6 @@ export default function App() {
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
                 {tab === "master" && <MasterDataPage />}
-                {tab === "cycles" && <CyclesPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
                 {tab === "prices" && <PriceChecksPage />}

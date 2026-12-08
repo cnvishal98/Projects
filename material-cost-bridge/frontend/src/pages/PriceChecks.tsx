@@ -12,7 +12,7 @@ const pc = (v: number) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`;
  *  validation" switch on they are left out of the bridge; nobody approves them. To bring one back, fix the price
  *  (Buyer input) or the limits (Data). */
 export default function PriceChecksPage() {
-  const { rev, toast, go } = usePlan();
+  const { rev, toast } = usePlan();
   const c = useCycle();
   const [data, setData] = useState<Flags | null>(null);
 
@@ -38,8 +38,7 @@ export default function PriceChecksPage() {
         {data && <span className="text-muted">{flags.length} price{flags.length === 1 ? "" : "s"} outside the limits</span>}
       </div>
       {data && !data.validation_on && <p className="mb-4 rounded-xl bg-surface-2 px-4 py-2.5 text-[13px] text-ink-2">
-        Price validation is switched off for {c.cycle}, so these prices still count in the bridge. The switch is on
-        the <button className="underline" onClick={() => go("cycles")}>Cycles</button> screen.</p>}
+        Price validation is switched off for {c.cycle}, so these prices still count in the bridge.</p>}
 
       <section className="card overflow-x-auto">
         <table className="w-full min-w-[860px] text-[13px]">

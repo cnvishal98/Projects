@@ -2134,7 +2134,7 @@ class Workspace:
         for c in sorted(cycles):
             st = self.cycle_state.get(c, {}).get("state")
             if st is None:
-                raise service.DataError(f"Cycle '{c}' doesn't exist. Start it on the Cycles screen first.")
+                raise service.DataError(f"Cycle '{c}' doesn't exist.")
             if st not in OPEN_FOR[kind]:
                 need = " or ".join(STATE_LABEL[s] for s in STATES if s in OPEN_FOR[kind])
                 raise Denied(f"{TABLES[name]['label']} for {c} can't change now: the cycle is {STATE_LABEL[st]}. "

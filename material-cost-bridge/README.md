@@ -10,7 +10,6 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 | Screen | Who | What |
 |---|---|---|
 | **Data** | Data maintainer | One screen for master data (Site, GLI / FG, 5 Key) and transaction data by cycle (Actuals, CPE, exchange rates at 5 Key level). Load workbooks as a full or an incremental load; transaction data for a chosen cycle; a 5 Key file also adds the sites and GLIs it uses that are missing. Checks before the cycle; search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time. The old model input tables are under 'Calculation inputs' (linked from this screen) until the calculation reads these tables |
-| **Cycles** | FP&A | Open → Locked → Closed (Locked can be unlocked); start a new cycle (copies settings and planning input); data checklist; history |
 | **Data** | Model owner, data integration, analysts | Every input table; load a CSV, see the checks and every added / changed / removed row before accepting; copy or download |
 | **Buyer input** | Buyers | Every 5 Key loaded on the Data screen, with its price per quarter and where it comes from (override, CPE, previous cycle, last actual, previous quarter, missing); lines to review (new / existing, top / tail, QoQ and CoC exceptions, missing prices); filters by buyer, network, PT, PC, site, supplier; override prices typed in the grid or loaded from a file (Excel, CSV, tab-delimited; the download loads back); reason required, audit log (`backend/app/cockpit.py`) |
 | **Price validation** | Everyone (read-only) | Prices outside the cycle-on-cycle % or NMCI limits. With the cycle's switch on they are left out of the bridge, as in Anaplan; fix the price or the limits to bring one back |
@@ -20,8 +19,8 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
 in the audit log.
 
-What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (FP&A can
-unlock); master data any time. Closing a cycle freezes its numbers. Every
+What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked
+master data any time. Closing a cycle freezes its numbers. Every
 accepted change recalculates the model; a change that breaks the calculation is refused and not stored.
 
 There is **no sign-in yet**: pick who you are acting as at the top right (the role is trusted as given). There is

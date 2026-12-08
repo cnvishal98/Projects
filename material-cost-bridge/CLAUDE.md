@@ -21,7 +21,7 @@ Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Ja
 The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
 material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
 
-**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
+**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. The Cycles screen was removed (owner: it gave no information); cycle states stay in the code. Built: cycle workflow (Open → Locked → Closed; no
 approvals, as in Anaplan), file loads with checks and preview, buyer input, read-only price validation list, audit log (`backend/app/workspace.py`, screens in
 `frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, FX at 5 Key per cycle) live in their own
 database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or PostgreSQL), loaded on the Data screen (full or
