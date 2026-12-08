@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss()],
   base: mode === "demo" ? "./" : "/",
+  publicDir: mode === "demo" ? "public-demo" : "public",
   server: { proxy: { "/api": "http://127.0.0.1:8000" } },
   build: { outDir: mode === "demo" ? "dist-demo" : "dist", chunkSizeWarningLimit: 2000 },
 }));

@@ -63,9 +63,12 @@ cd frontend && npm test                             # aggregation + formatting
 
 `npm run build:demo` builds `frontend/dist-demo/`, which needs no server: the backend's own Python (engine, workspace,
 `app/rpc.py`) runs in the browser with Pyodide (loaded from the jsDelivr CDN, about 10–30 s on first open). Until it has
-started, the Bridge shows bundled results; refresh those after engine changes with
-`backend/.venv/bin/python backend/scripts/export_demo.py`. Changes made in the demo are lost on reload.
-Set `VITE_PYODIDE_URL` at build time to load Pyodide from somewhere else.
+started, every screen opens from bundled results (`src/demo/demo-data.json`, `src/demo/plan-snapshot.json`) and a change
+you save waits for it; if it cannot start within 150 s (for example a network that blocks the CDN), a banner says so.
+Refresh the bundled results after engine changes with `backend/.venv/bin/python backend/scripts/export_demo.py`.
+Changes made in the demo are lost on reload. To host Pyodide yourself, build with `VITE_PYODIDE_URL` (core files;
+`node frontend/scripts/fetch-pyodide.mjs` puts them in `public-demo/pyodide`, served as `./pyodide/`) and
+`VITE_PYODIDE_ARCHIVES` (standard library and wheels).
 
 ## Layout
 

@@ -49,8 +49,12 @@ export default function App() {
     addEventListener("hashchange", f);
     return () => removeEventListener("hashchange", f);
   }, []);
-  useEffect(() => { if (DEMO) { startEngine(); return onEngine(setEng); } }, []);
-  const planReady = !DEMO || eng.state === "ready";
+  useEffect(() => {
+    if (!DEMO) return;
+    startEngine();
+    return onEngine((s) => { setEng(s); if (s.state === "ready") setRev((r) => r + 1); });   // reload screens from the live engine
+  }, []);
+  const planReady = true;   // the demo's screens open from a saved snapshot while the engine starts
 
   useEffect(() => {
     if (!planReady) return;
@@ -106,7 +110,7 @@ export default function App() {
 
         {tab === "bridge" ? <BridgePage rev={rev} /> : (
           <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
-            {!planReady || !info ? <PageSkeleton text={DEMO ? "The planning screens open once the engine has started." : "Loading the workspace…"} /> : (
+            {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
                 {tab === "cycles" && <CyclesPage />}
                 {tab === "data" && <DataPage />}
@@ -143,8 +147,8 @@ function EngineBanner({ s }: { s: EngineStatus }) {
       <div className="mx-auto flex max-w-[1440px] items-center gap-2.5 px-4 py-2 text-[13px] sm:px-6">
         {s.state === "failed" ? <Cpu className="size-4 shrink-0" /> : <Loader2 className="size-4 shrink-0 animate-spin" />}
         {s.state === "failed"
-          ? <span>The calculation engine couldn't start in this browser ({s.error}). The bridge still shows the precomputed demo numbers; planning screens need the engine.</span>
-          : <span><b className="font-semibold">Starting the calculation engine in your browser</b> · {s.stage}… This takes 10–30 seconds the first time. The Bridge tab works meanwhile.</span>}
+          ? <span>The calculation engine couldn't start in this browser ({s.error}). You can still look at every screen; saving changes needs the engine.</span>
+          : <span><b className="font-semibold">All screens are open.</b> The calculation engine is starting in your browser ({(s.stage ?? "starting").toLowerCase()}…); a change you save waits until it is ready, usually under a minute the first time.</span>}
       </div>
     </div>
   );

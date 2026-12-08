@@ -1,5 +1,5 @@
 import { engineCall, engineStatus } from "./engine";
-import { browserPlan, httpPlan, type PlanApi } from "./plan";
+import { browserPlan, httpPlan, type PlanApi, type Snapshot } from "./plan";
 import type { Line, Meta, Mode } from "./types";
 
 export interface DataSource {
@@ -52,4 +52,7 @@ export const demoSource: DataSource = {
 };
 
 export const source: DataSource = import.meta.env.MODE === "demo" ? demoSource : apiSource;
-export const plan: PlanApi = import.meta.env.MODE === "demo" ? browserPlan(engineCall) : httpPlan;
+let snap: Promise<Snapshot> | null = null;
+const loadSnap = () => (snap ??= import("../demo/plan-snapshot.json").then((m) => m.default as unknown as Snapshot));
+export const plan: PlanApi = import.meta.env.MODE === "demo"
+  ? browserPlan(engineCall, () => engineStatus().state === "ready", loadSnap) : httpPlan;

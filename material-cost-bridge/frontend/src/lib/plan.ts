@@ -103,24 +103,46 @@ export const httpPlan: PlanApi = {
 
 type Call = (op: string, args?: Record<string, unknown>) => Promise<unknown>;
 
-export function browserPlan(call: Call): PlanApi {
+/** The workspace as it starts (exported by backend/scripts/export_demo.py), so screens open before the engine has. */
+export interface Snapshot {
+  workspace: WorkspaceInfo; tables: TableInfo[]; rows: Record<string, { columns: string[]; rows: string[][] }>;
+  flags: Record<string, Flags>; audit: AuditRec[];
+}
+
+export function browserPlan(call: Call, ready: () => boolean, snapshot: () => Promise<Snapshot>): PlanApi {
   const who = (a: Actor) => ({ user: a.user, role: a.role });
+  const rowsOf = async (name: string, cycle?: string): Promise<TableRows> => {
+    const t = (await snapshot()).rows[name];
+    if (!t) throw new Error(`Unknown table '${name}'.`);
+    const ci = t.columns.indexOf("cycle");
+    const list = t.rows.filter((r) => !cycle || ci < 0 || name === "cycles" || r[ci] === cycle);
+    return { name, columns: t.columns, total: list.length, rows: list.map((r) => Object.fromEntries(t.columns.map((c, i) => [c, r[i]]))) };
+  };
+  const csvCell = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const read = <T,>(live: () => Promise<T>, saved: () => Promise<T>) => (ready() ? live() : saved());
   return {
     kind: "browser",
-    workspace: () => call("workspace") as Promise<WorkspaceInfo>,
-    tables: () => call("tables") as Promise<TableInfo[]>,
-    table: (name, cycle) => call("table", { name, cycle }) as Promise<TableRows>,
-    csv: (name, cycle) => call("csv", { name, cycle }) as Promise<string>,
+    workspace: () => read(() => call("workspace") as Promise<WorkspaceInfo>, async () => (await snapshot()).workspace),
+    tables: () => read(() => call("tables") as Promise<TableInfo[]>, async () => (await snapshot()).tables),
+    table: (name, cycle) => read(() => call("table", { name, cycle }) as Promise<TableRows>, () => rowsOf(name, cycle)),
+    csv: (name, cycle) => read(() => call("csv", { name, cycle }) as Promise<string>, async () => {
+      const t = await rowsOf(name, cycle);
+      return [t.columns.join(","), ...t.rows.map((r) => t.columns.map((c) => csvCell(String(r[c] ?? ""))).join(","))].join("\n") + "\n";
+    }),
     preview: async (name, file, a) => call("preview", { name, filename: file.name, text: await file.text(), ...who(a) }) as Promise<Preview>,
     accept: (id, a) => call("accept", { id, ...who(a) }),
-    discard: (id) => call("discard", { id }),
+    discard: (id) => (ready() ? call("discard", { id }) : Promise.resolve({ ok: true })),
     upsert: (name, rows, reason, a) => call("upsert", { name, rows, reason, ...who(a) }) as Promise<{ changed: number }>,
     remove: (name, row, reason, a) => call("delete", { name, row, reason, ...who(a) }),
-    flags: (cycle) => call("flags", { cycle }) as Promise<Flags>,
+    flags: (cycle) => read(() => call("flags", { cycle }) as Promise<Flags>, async () => {
+      const f = (await snapshot()).flags[cycle];
+      if (!f) throw new Error(`Unknown cycle '${cycle}'.`);
+      return f;
+    }),
     decide: (cycle, key, quarter, decision, comment, a) => call("decide", { cycle, key, quarter, decision, comment, ...who(a) }),
     act: (cycle, action, a, note) => call("act", { cycle, action, note, ...who(a) }),
     newCycle: (body, a) => call("new_cycle", { ...body, ...who(a) }) as Promise<{ copied: Record<string, number> }>,
-    audit: () => call("audit") as Promise<AuditRec[]>,
+    audit: () => read(() => call("audit") as Promise<AuditRec[]>, async () => (await snapshot()).audit),
   };
 }
 
