@@ -23,8 +23,8 @@ interface Row {
   network: string; pt: string; pc: string; uom: string; incoterm_code: string; oc: string; gli_classification: string;
   tier: string; status: string; spend_4q: number; volume_4q: number; latest_actual: number; latest_q: string | null;
   origin: ([string, string | null, string] | null)[];
-  price: number[]; src: string[]; cpe: number[]; prev: number[]; override: (number | null)[]; flags: string[];
-  calc: number[]; vol: number[]; rate: number[]; fc_volume: number; qoq_max: number | null; coc_pct: number | null; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
+  price: (number | null)[]; src: string[]; cpe: (number | null)[]; prev: (number | null)[]; override: (number | null)[]; flags: string[];
+  calc: number[]; vol: (number | null)[]; rate: number[]; fc_volume: number | null; qoq_max: number | null; coc_pct: number | null; fc_spend: number; impact: number; ovr_impact: number; exposure: number; exposure_valued: boolean;
   missing_volume: number; exposure_basis: string; reviewed_by: [string, string] | null;
 }
 interface View {
@@ -58,9 +58,10 @@ const FLAG: Record<string, { label: string; cls: string }> = {
 interface Filt { q: string; exception: string; source: string; tier: string; status: string; sort: string; qoq: string; coc: string; [k: string]: string }
 const EMPTY: Filt = { q: "", exception: "", source: "", tier: "", status: "", sort: "spend", qoq: "10", coc: "10" };
 
+/** A price: "–" when there is no data, 0 when it is a real zero. */
 const fp = (v: number | null | undefined) => {
-  if (v == null || v === 0) return "–";
-  const d = Math.abs(v) < 1 ? 4 : 2;
+  if (v == null) return "–";
+  const d = v !== 0 && Math.abs(v) < 1 ? 4 : 2;
   return v.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d });
 };
 const eurS = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${eur(Math.abs(v))}`;
@@ -399,8 +400,8 @@ function FocusChips({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="mr-1 text-[12px] text-muted">Lines</span>
         {chip("All", k["Total lines"], none, {})}
-        {chip("New", k["New lines"], f.status === "new", { status: "new" })}
-        {chip("Existing", k["Existing lines"], f.status === "existing", { status: "existing" })}
+        {chip("No recent actual volume", k["No recent actual volume"], f.status === "new", { status: "new" })}
+        {chip("Recent actual volume", k["Recent actual volume"], f.status === "existing", { status: "existing" })}
         {chip("Top", k["Top lines"], f.tier === "Top", { tier: "Top" })}
         {chip("Tail", k["Tail lines"], f.tier === "Tail", { tier: "Tail" })}
       </div>
@@ -474,7 +475,7 @@ function Methodology({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
               <input inputMode="decimal" aria-label="QoQ limit %" value={f.qoq} onChange={(e) => pick({ qoq: e.target.value })} className={lim} />% against the quarter before</label>
             <label className="flex items-center gap-1.5"><b className="font-medium">CoC exception</b>: more than
               <input inputMode="decimal" aria-label="CoC limit %" value={f.coc} onChange={(e) => pick({ coc: e.target.value })} className={lim} />% away from {v.previous_cycle ? `${v.previous_cycle}'s price` : "the previous cycle (not loaded)"}</label>
-            <span><b className="font-medium">New</b>: no actual volume in the last four actualised quarters. <b className="font-medium">Spend</b>: actual spend in those quarters.</span>
+            <span><b className="font-medium">No recent actual volume</b>: no actual volume in the last four actualised quarters. <b className="font-medium">–</b> means no data; <b className="font-medium">0</b> is a loaded zero. <b className="font-medium">N/A</b>: nothing to compare with. <b className="font-medium">Spend</b>: actual spend in those quarters.</span>
           </div>
         </div>
       )}
@@ -505,7 +506,7 @@ function Filters({ v, f, qText, setQText, pick, onClear }: { v: View; f: Filt; q
           {f.exception && <Pill onX={() => pick({ exception: "" })}>{FLAG[f.exception]?.label ?? f.exception}{f.exception === "override" ? "s" : ""}</Pill>}
           {f.source && <Pill onX={() => pick({ source: "" })}>Source: {f.source}</Pill>}
           {f.tier && <Pill onX={() => pick({ tier: "" })}>{f.tier} lines</Pill>}
-          {f.status && <Pill onX={() => pick({ status: "" })}>{f.status === "new" ? "New" : "Existing"} lines</Pill>}
+          {f.status && <Pill onX={() => pick({ status: "" })}>{f.status === "new" ? "No recent actual volume" : "Recent actual volume"}</Pill>}
           {FILTERS.filter((x) => f[x.id]).map((x) => <Pill key={x.id} onX={() => pick({ [x.id]: "" })}>{x.label}: {f[x.id]}</Pill>)}
           {f.q && <Pill onX={() => setQText("")}>“{f.q}”</Pill>}
           <button onClick={onClear} className="ml-1 font-medium text-ink underline">Clear all</button>
@@ -607,7 +608,7 @@ function parseEntry(text: string, base: number): { value: number | null } | { er
 // ---------- what the grid shows in a forecast cell, with the draft and the preview ----------
 interface PKey {
   key: string; description: string; oc: string; uom: string; before: number[]; after: number[]; src_before: string[]; src_after: string[];
-  edited: boolean[]; downstream: boolean[]; vol: number[]; spend_q_before: number[]; spend_q_after: number[];
+  edited: boolean[]; downstream: boolean[]; vol: (number | null)[]; spend_q_before: number[]; spend_q_after: number[];
   spend_before: number; spend_after: number; impact_before: number; impact_after: number; ovr_before: number; ovr_after: number; no_volume: boolean;
 }
 interface Preview {
@@ -624,14 +625,15 @@ interface CellV { price: number; src: string; draft?: string; carried: boolean; 
 
 function cellView(r: Row, nh: number, ci: number, q: string, draft: Draft, pk?: PKey): CellV {
   const i = nh + ci, d = draft[`${r.key}|${q}`];
-  let price = r.price[i], src = r.src[i], carried = false;
+  let price = r.price[i] ?? 0, src = r.src[i], carried = false;
   if (pk) { price = pk.after[ci]; src = pk.src_after[ci]; carried = pk.downstream[ci]; }
   if (d !== undefined && d !== "") { price = Number(d); src = "Override"; carried = false; }
   else if (d === "" && !pk) { price = r.calc[i]; src = "Calculated"; }
-  return { price, src, draft: d, carried, saved: r.price[i] };
+  return { price, src, draft: d, carried, saved: r.price[i] ?? 0 };
 }
 
-const rel = (a: number, b: number) => (a && b ? a / b - 1 : null);
+const rel = (a: number | null | undefined, b: number | null | undefined) => (a && b ? a / b - 1 : null);
+const fpf = (v: number | null | undefined) => (v ? fp(v) : "Missing");      // a forecast price: 0 = no price
 const fpct = (x: number) => `${x > 0 ? "+" : x < 0 ? "−" : ""}${Math.abs(x * 100).toFixed(1)}%`;
 
 function Legend({ v }: { v: View }) {
@@ -828,7 +830,7 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrac
                   <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted">
                     <span className="truncate font-mono">{r.key}</span>
                     {r.tier && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">{r.tier}</span>}
-                    {r.status === "New" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">New</span>}
+                    {r.status === "No recent actual volume" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2" title="No actual volume in the last four actualised quarters">No recent vol.</span>}
                     {r.flags.filter((x) => ["missing_demand", "missing_nodemand", "unvalued"].includes(x)).map((x) => (
                       <span key={x} className={cx("shrink-0 rounded px-1 font-medium", FLAG[x].cls)}>
                         {x === "missing_demand" ? `Missing · ${r.exposure_valued ? eur(r.exposure) : "demand"}` : x === "missing_nodemand" ? "Missing · no demand" : FLAG[x].label}
@@ -840,11 +842,11 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrac
                   title={pk ? `With unsaved prices. Saved: ${eur(r.fc_spend)}` : `Actual spend, last 4 quarters: ${eur(r.spend_4q)}`}>{spend ? eur(spend) : "–"}</td>
                 <td style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(frozen, cell, "tnum border-r border-line-strong px-2 py-2 text-right", impact > 0 ? "text-adv-text" : impact < 0 ? "text-fav-text" : "text-muted", pk && "font-semibold")}
                   title={pk ? `With unsaved prices. Saved: ${eurS(r.impact)}` : r.ovr_impact ? `Of which overrides: ${eurS(r.ovr_impact)}` : undefined}>{impact ? eurS(impact) : "–"}</td>
-                <td className={cx(cell, "tnum px-2 py-2 text-right text-ink-2 group-hover:bg-surface-2/50")} title={r.fc_volume ? `${n0(Math.round(r.fc_volume))} ${r.uom}` : "No forecast demand"}>{r.fc_volume ? `${compact(r.fc_volume)} ${r.uom}` : "–"}</td>
-                <td className={cx(cell, "tnum px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.qoq_max, lim.qoq))}>{r.qoq_max == null ? "–" : fpct(r.qoq_max)}</td>
-                <td className={cx(cell, "tnum border-r border-line-strong px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.coc_pct, lim.coc))} title={v.previous_cycle ? `Against ${v.previous_cycle}` : "No previous cycle loaded"}>{r.coc_pct == null ? "–" : fpct(r.coc_pct)}</td>
+                <td className={cx(cell, "tnum px-2 py-2 text-right text-ink-2 group-hover:bg-surface-2/50")} title={r.fc_volume == null ? "No forecast volume loaded" : `${n0(Math.round(r.fc_volume))} ${r.uom}`}>{r.fc_volume == null ? "–" : `${compact(r.fc_volume)} ${r.uom}`}</td>
+                <td className={cx(cell, "tnum px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.qoq_max, lim.qoq))} title={r.qoq_max == null ? "N/A: no two prices to compare" : undefined}>{r.qoq_max == null ? <span className="text-[11px]">N/A</span> : fpct(r.qoq_max)}</td>
+                <td className={cx(cell, "tnum border-r border-line-strong px-2 py-2 text-right group-hover:bg-surface-2/50", pctTone(r.coc_pct, lim.coc))} title={!v.previous_cycle ? "N/A: no previous cycle loaded" : r.coc_pct == null ? `N/A: no ${v.previous_cycle} price for this key` : `Against ${v.previous_cycle}`}>{r.coc_pct == null ? <span className="text-[11px]">N/A</span> : fpct(r.coc_pct)}</td>
                 {v.quarters.map((q, i) => {
-                  if (i < nh) return <td key={q} className={cx(cell, "tnum px-2 py-2 text-right text-muted group-hover:bg-surface-2/50")}>{fp(r.price[i])}</td>;
+                  if (i < nh) return <td key={q} className={cx(cell, "tnum px-2 py-2 text-right text-muted group-hover:bg-surface-2/50")}>{r.price[i] == null ? <span title="No actual in this quarter">–</span> : fp(r.price[i])}</td>;
                   const ci = i - nh, c = m[ri][ci];
                   const before = ci === 0 ? r.latest_actual : m[ri][ci - 1].price;
                   const qoq = rel(c.price, before), coc = rel(c.price, r.prev[i]);
@@ -856,12 +858,12 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrac
                   const editing = edit && edit.p[0] === ri && edit.p[1] === ci;
                   const sub = changed ? <span className="text-muted" title="Saved price">{c.carried && <CornerDownRight className="mr-0.5 inline size-3" />}was <span className="line-through">{c.saved ? fp(c.saved) : "Missing"}</span></span>
                     : mode === "qoq" ? (qoq == null ? null : <span className={cx(pctTone(qoq, lim.qoq), Math.abs(qoq) <= lim.qoq && "opacity-80")}>{fpct(qoq)}</span>)
-                    : mode === "coc" ? (coc == null ? <span className="text-muted">–</span> : <span className={pctTone(coc, lim.coc)}>{fpct(coc)}</span>)
-                    : mode === "vol" ? <span className="text-muted">{vol ? compact(vol) : "no demand"}</span>
-                    : mode === "spend" ? <span className="text-muted">{vol && rate && c.price ? eur(c.price * vol * rate) : "–"}</span> : null;
+                    : mode === "coc" ? (coc == null ? <span className="text-muted" title={!v.previous_cycle ? "No previous cycle loaded" : `No ${v.previous_cycle} price for this quarter`}>N/A</span> : <span className={pctTone(coc, lim.coc)}>{fpct(coc)}</span>)
+                    : mode === "vol" ? <span className="text-muted" title={vol == null ? "No volume loaded" : undefined}>{vol == null ? "–" : compact(vol)}</span>
+                    : mode === "spend" ? <span className="text-muted">{vol == null || !rate || !c.price ? "–" : eur(c.price * vol * rate)}</span> : null;
                   return (
                     <td key={q} data-p={`${ri}:${ci}`} onMouseDown={(e) => down(e, [ri, ci])} onMouseEnter={() => enter([ri, ci])} onDoubleClick={() => startEdit([ri, ci])}
-                      title={`${isDraft ? "Unsaved change" : c.carried ? "Follows an unsaved change" : c.src}: ${fp(c.price)} ${r.oc}${changed ? ` (saved ${fp(c.saved)})` : ""}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${qoq != null ? ` · ${fpct(qoq)} vs quarter before` : ""}${coc != null ? ` · ${fpct(coc)} vs previous cycle` : ""}${vol ? ` · forecast volume ${n0(Math.round(vol))} ${r.uom}` : " · no forecast demand"}${c.src === "Override" && r.calc[i] ? ` · without override ${fp(r.calc[i])}` : ""}`}
+                      title={`${isDraft ? "Unsaved change" : c.carried ? "Follows an unsaved change" : c.src}: ${fpf(c.price)} ${r.oc}${changed ? ` (saved ${fp(c.saved)})` : ""}${r.cpe[i] ? ` · CPE ${fp(r.cpe[i])}` : ""}${r.prev[i] ? ` · previous cycle ${fp(r.prev[i])}` : ""}${qoq != null ? ` · ${fpct(qoq)} vs quarter before` : ""}${coc != null ? ` · ${fpct(coc)} vs previous cycle` : ""}${vol == null ? " · no volume loaded" : ` · forecast volume ${n0(Math.round(vol))} ${r.uom}`}${c.src === "Override" && r.calc[i] ? ` · without override ${fp(r.calc[i])}` : ""}`}
                       className={cx(cell, "relative h-[42px] min-w-[104px] cursor-cell select-none px-2 py-1 text-right", i === nh && nh > 0 && "border-l border-line",
                         !c.price ? (vol ? "bg-adv-soft" : "bg-surface-2/70") : over ? "bg-warn-soft" : "group-hover:bg-surface-2/50",
                         isDraft && "bg-focus/10 shadow-[inset_0_0_0_1px_var(--focus)]",
@@ -1058,11 +1060,11 @@ function KeyDetail({ cycle, k, onClose }: { cycle: string; k: string; onClose: (
             <table className="min-w-full text-[12.5px]">
               <thead><tr className="border-b border-line text-[11.5px] text-muted"><th className="py-1 pr-3 text-left font-medium" />{d.quarters.map((q) => <th key={q} className="px-2 py-1 text-right font-medium">{q}</th>)}</tr></thead>
               <tbody>
-                <tr className="border-b border-line"><td className="py-1 pr-3 font-medium">Price</td>{d.price.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right font-semibold">{fp(p)}</td>)}</tr>
+                <tr className="border-b border-line"><td className="py-1 pr-3 font-medium">Price</td>{d.price.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right font-semibold">{i < d.actualised.length ? fp(p) : fpf(p)}</td>)}</tr>
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Source</td>{d.src.map((s, i) => <td key={i} className="px-2 py-1 text-right text-[11.5px]"><span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full" style={{ background: SOURCE_COLOR[s] }} />{s}</span></td>)}</tr>
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">CPE</td>{d.cpe.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
                 <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Previous cycle</td>{d.prev.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
-                <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Forecast volume ({d.uom})</td>{d.vol.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{i < d.actualised.length ? "" : p ? n0(Math.round(p)) : "–"}</td>)}</tr>
+                <tr className="border-b border-line"><td className="py-1 pr-3 text-muted">Forecast volume ({d.uom})</td>{d.vol.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{i < d.actualised.length ? "" : p == null ? "–" : n0(Math.round(p))}</td>)}</tr>
                 <tr><td className="py-1 pr-3 text-muted">Override</td>{d.override.map((p, i) => <td key={i} className="tnum px-2 py-1 text-right text-ink-2">{fp(p)}</td>)}</tr>
               </tbody>
             </table>
@@ -1104,7 +1106,7 @@ function PriceChart({ d }: { d: Detail }) {
     { name: "CPE", color: SOURCE_COLOR.CPE, vals: d.cpe, width: 1.6 },
     { name: "Previous cycle", color: SOURCE_COLOR["Previous cycle"], vals: d.prev, width: 1.6, dash: "4 3" },
   ];
-  const all = series.flatMap((s) => s.vals).filter((x) => x > 0);
+  const all = series.flatMap((s) => s.vals).filter((x): x is number => x != null && x > 0);
   if (!all.length) return <p className="text-[13px] text-muted">No prices to chart.</p>;
   let lo = Math.min(...all), hi = Math.max(...all);
   const pad = (hi - lo || hi || 1) * 0.12; lo = Math.max(0, lo - pad); hi += pad;
@@ -1119,7 +1121,7 @@ function PriceChart({ d }: { d: Detail }) {
         {ticks.map((t) => <g key={t}><line x1={L} x2={W - R} y1={y(t)} y2={y(t)} stroke="var(--grid)" /><text x={L - 6} y={y(t) + 4} textAnchor="end" fontSize="11" fill="var(--muted)">{fp(t)}</text></g>)}
         {qs.map((q, i) => <text key={q} x={x(i)} y={H - 8} textAnchor="middle" fontSize="11" fill="var(--muted)">{q}</text>)}
         {series.map((s) => {
-          const pts = s.vals.map((val, i) => (val > 0 ? [x(i), y(val)] : null));
+          const pts = s.vals.map((val, i) => (val != null && val > 0 ? [x(i), y(val)] : null));
           const segs: string[] = []; let cur = "";
           pts.forEach((p) => { if (p) cur += `${cur ? "L" : "M"}${p[0]},${p[1]}`; else if (cur) { segs.push(cur); cur = ""; } });
           if (cur) segs.push(cur);
@@ -1428,10 +1430,10 @@ function ChangeTable({ pv }: { pv: Preview }) {
                     <td key={q} className={cx("border-b border-line px-2 py-1.5 text-right", k.edited[i] && "bg-focus/10")}
                       title={k.edited[i] ? "Changed by you" : k.downstream[i] ? "Follows the changed quarter before it" : "No change"}>
                       {moved ? <>
-                        <div className="tnum text-[11px] text-muted line-through">{fp(k.before[i])}</div>
-                        <div className={cx("tnum font-semibold", k.downstream[i] && "italic text-focus")}>{k.downstream[i] && <CornerDownRight className="mr-0.5 inline size-3" />}{fp(k.after[i])}</div>
-                        {k.vol[i] > 0 && <div className="tnum text-[10.5px] text-muted">{eurS(k.spend_q_after[i] - k.spend_q_before[i])}</div>}
-                      </> : <span className="tnum text-muted">{fp(k.after[i])}</span>}
+                        <div className="tnum text-[11px] text-muted line-through">{fpf(k.before[i])}</div>
+                        <div className={cx("tnum font-semibold", k.downstream[i] && "italic text-focus")}>{k.downstream[i] && <CornerDownRight className="mr-0.5 inline size-3" />}{fpf(k.after[i])}</div>
+                        {(k.vol[i] ?? 0) > 0 && <div className="tnum text-[10.5px] text-muted">{eurS(k.spend_q_after[i] - k.spend_q_before[i])}</div>}
+                      </> : <span className="tnum text-muted">{fpf(k.after[i])}</span>}
                     </td>
                   );
                 })}

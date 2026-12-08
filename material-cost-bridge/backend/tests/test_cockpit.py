@@ -55,7 +55,7 @@ def test_exceptions_and_kpis(ck):
     assert "qoq" in r1["flags"]                      # 5 -> 9 is +80 %
     k = {x["name"]: x["lines"] for x in v["kpis"]}
     assert k["Total lines"] == 3 and k["Top lines"] == 2 and k["Tail lines"] == 1
-    assert k["Existing lines"] == 1 and k["New lines"] == 2 and k["Missing price"] == 1
+    assert k["Recent actual volume"] == 1 and k["No recent actual volume"] == 2 and k["Missing price"] == 1
     # FY27-Q1: Aug-26 had 5.0 (carried), Oct-26 has the CPE 9.0: +80 %
     assert "coc" in r1["flags"]
     assert ck.view("Oct-26", coc_limit=0.9)["kpis"][6]["lines"] == 0
@@ -210,7 +210,7 @@ def test_key_level_qoq_coc(ck):
     # forecast 5, 9, 5, 5, 5 after the latest actual 6: largest move 5 -> 9; previous cycle 5 in every quarter
     assert r1["qoq_max"] == pytest.approx(0.8)
     assert r1["coc_pct"] == pytest.approx(29 / 25 - 1)
-    assert r1["rate"][2:] == [1.0] * 5 and r1["fc_volume"] == 0
+    assert r1["rate"][2:] == [1.0] * 5 and r1["fc_volume"] is None
     assert ck.view("Oct-26", sort="qoq")["rows"][0]["key"] == K1
 
 
@@ -282,3 +282,13 @@ def test_template_check_and_error_rows(ck):
         ck.save_overrides("Oct-26", parsed, "file", "Ann")
     # a download of the whole grid is not paged
     assert len(ck.export_rows("Oct-26", sort="key")[1]) == 3
+
+
+def test_missing_data_is_none_and_zero_is_zero(ck):
+    ck.db.write("volume", [("Oct-26", K1, "FY26-Q4", 0), ("Oct-26", K1, "FY27-Q1", 5)], "t", "full", "Oct-26")
+    rows = {r["key"]: r for r in ck.view("Oct-26")["rows"]}
+    r1, r3 = rows[K1], rows[K3]
+    assert r1["vol"][2:4] == [0.0, 5] and r1["vol"][4] is None and r1["fc_volume"] == 5
+    assert r3["fc_volume"] is None and r3["price"][:2] == [None, None] and r3["cpe"][3] is None
+    assert r1["cpe"][3] == 9.0 and r1["status"] == "Recent actual volume" and r3["status"] == "No recent actual volume"
+    assert rows[K3]["coc_pct"] is None

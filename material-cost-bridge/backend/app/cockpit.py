@@ -26,8 +26,11 @@ Exceptions on a key (any forecast quarter):
                       quarter, else at the median latest actual EUR price of the same GLI and unit at other keys),
                       "no demand" otherwise
 
-Lines: Top / Tail from the key's GLI classification; New = no actual volume in the last four actualised quarters,
-otherwise Existing.
+Lines: Top / Tail from the key's GLI classification; "No recent actual volume" = no actual volume in the last four
+actualised quarters, otherwise "Recent actual volume".
+
+Missing data is returned as None (an actual quarter with no actual, a quarter with no volume loaded, no CPE or no
+previous-cycle price), a loaded zero as 0.
 
 Money (EUR), per forecast quarter with forecast volume (table `volume`) and the key's OC -> EUR rate (rates at 5 Key,
 else the ratio of EUR to OC actual spend, else 1 for EUR keys):
@@ -68,6 +71,7 @@ EXCEPTIONS = {"missing": "Missing price", "missing_demand": "Missing price with 
               "missing_nodemand": "Missing price, no forecast demand", "qoq": "QoQ exception", "coc": "CoC exception",
               "override": "Has an override", "pending": "Pending review", "reviewed": "Reviewed", "unvalued": "No exchange rate"}
 REVIEW_FLAGS = {"qoq", "coc", "missing_demand"}
+STATUS = {True: "No recent actual volume", False: "Recent actual volume"}   # no actual volume in the last 4 actualised quarters
 DEFAULT_LIMIT = 0.10
 MAX_FORECAST_QUARTERS = 9
 
@@ -161,8 +165,8 @@ class Cockpit:
             ovr.setdefault(k, {})[q] = p
         vol: dict[str, dict[str, float]] = {}
         for k, q, v in db._q("SELECT key, quarter, volume FROM md_volume WHERE cycle = ?", (cycle,)):
-            if v:
-                vol.setdefault(k, {})[q] = v
+            if v is not None:                    # a loaded zero is kept (shown as 0, not as 'no data')
+                vol.setdefault(k, {})[q] = v or 0.0
         rev = {k: (by, at) for k, by, at in db._q("SELECT key, by_user, at FROM md_bi_review WHERE cycle = ?", (cycle,))}
 
         act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)
@@ -238,7 +242,7 @@ class Cockpit:
         k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]
         ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})
         ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
-        price = [ka.get(q, (0, 0, 0))[1] for q in hist]
+        price = [ka[q][1] if q in ka else None for q in hist]      # None: no actual for that quarter
         src = ["Actual"] * len(hist)
         latest_q = next((q for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), None)
         latest = ka[latest_q][1] if latest_q else 0.0
@@ -337,13 +341,13 @@ class Cockpit:
             "volume_4q": sum(ka.get(q, (0,))[0] for q in hist),
             "latest_actual": latest, "latest_q": latest_q,
             "price": price, "src": src, "origin": [*([None] * len(hist)), *fo],
-            "cpe": [kc.get(q, 0.0) for q in quarters],
-            "prev": [kp.get(q, 0.0) for q in quarters],
+            "cpe": [kc.get(q) for q in quarters],
+            "prev": [kp.get(q) for q in quarters],
             "override": [ko.get(q) for q in quarters],
             "calc": [*([0.0] * len(hist)), *calc],
-            "vol": [*([0.0] * len(hist)), *vols],
+            "vol": [*([None] * len(hist)), *[kv.get(q) for q in fq]],     # None: no volume loaded
             "rate": [*([0.0] * len(hist)), *rate],
-            "fc_volume": sum(vols), "qoq_max": qoq_max, "coc_pct": coc_pct,
+            "fc_volume": sum(vols) if any(q in kv for q in fq) else None, "qoq_max": qoq_max, "coc_pct": coc_pct,
             "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,
             "exposure": exposure, "exposure_valued": bool(ref or ref_eur),
             "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,
@@ -480,7 +484,7 @@ class Cockpit:
         elif sort == "coc":
             shown.sort(key=lambda x: -abs(x[0]["coc_pct"] or 0))
         elif sort == "volume":
-            shown.sort(key=lambda x: -x[0]["fc_volume"])
+            shown.sort(key=lambda x: -(x[0]["fc_volume"] or 0))
         elif sort == "override_impact":
             shown.sort(key=lambda x: -abs(x[0]["ovr_impact"]))
         elif sort == "exposure":
@@ -492,7 +496,7 @@ class Cockpit:
 
     @staticmethod
     def _out(r: dict, f: set[str]) -> dict:
-        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
+        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": STATUS[r["new"]],
                 "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
                 "latest_q": r["latest_q"], "price": r["price"], "src": r["src"], "origin": r["origin"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
                 "calc": r["calc"], "vol": r["vol"], "rate": r["rate"], "fc_volume": r["fc_volume"],
@@ -505,8 +509,8 @@ class Cockpit:
     def _kpis(base: list[tuple[dict, set[str]]]) -> list[dict]:
         groups = [
             ("Total lines", lambda r, f: True),
-            ("New lines", lambda r, f: r["new"]),
-            ("Existing lines", lambda r, f: not r["new"]),
+            (STATUS[True], lambda r, f: r["new"]),
+            (STATUS[False], lambda r, f: not r["new"]),
             ("Top lines", lambda r, f: r["tier"] == "Top"),
             ("Tail lines", lambda r, f: r["tier"] == "Tail"),
             ("QoQ exception", lambda r, f: "qoq" in f),
@@ -680,7 +684,7 @@ class Cockpit:
             moved = [not edited[i] and abs(a["price"][nh + i] - b["price"][nh + i]) > 1e-12 for i in range(len(fq))]
             cells += sum(edited)
             downstream += sum(moved)
-            spend = lambda r: [r["price"][nh + i] * r["vol"][nh + i] * r["rate"][nh + i]  # noqa: E731
+            spend = lambda r: [r["price"][nh + i] * (r["vol"][nh + i] or 0) * r["rate"][nh + i]  # noqa: E731
                                if r["src"][nh + i] != "Missing" else 0.0 for i in range(len(fq))]
             for x, y in (("spend", "fc_spend"), ("impact", "impact"), ("ovr", "ovr_impact")):
                 tot[f"{x}_before"] += b[y]
@@ -692,7 +696,7 @@ class Cockpit:
                          "spend_before": round(b["fc_spend"], 2), "spend_after": round(a["fc_spend"], 2),
                          "impact_before": round(b["impact"], 2), "impact_after": round(a["impact"], 2),
                          "ovr_before": round(b["ovr_impact"], 2), "ovr_after": round(a["ovr_impact"], 2),
-                         "no_volume": not any(b["vol"][nh:])})
+                         "no_volume": not any(x for x in b["vol"][nh:] if x)})
         keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))
         return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,
                 "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},
