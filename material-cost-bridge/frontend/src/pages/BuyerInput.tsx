@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DownloadMenu, fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
 import { plan } from "../lib/data";
+import { takeInputFocus } from "../lib/intent";
 import { usePlan } from "../lib/planCtx";
 
 /** Buyer input at 5 Key level (the Buyer's Cockpit): every key of the loaded 5 Key master, its price per quarter and
@@ -74,8 +75,9 @@ export default function BuyerInputPage() {
   const { actor, toast } = usePlan();
   const [cycles, setCycles] = useState<{ cycle: string; editable: boolean; why: string }[] | null>(null);
   const [cycle, setCycle] = useState("");
-  const [f, setF] = useState<Filt>(EMPTY);
-  const [qText, setQText] = useState("");
+  const [focus] = useState(takeInputFocus);  // handed over from Home
+  const [f, setF] = useState<Filt>(() => ({ ...EMPTY, exception: focus?.exception ?? "", q: focus?.q ?? "" }));
+  const [qText, setQText] = useState(focus?.q ?? "");
   const [offset, setOffset] = useState(0);
   const [v, setV] = useState<View | null>(null);
   const [loading, setLoading] = useState(false);

@@ -12,7 +12,6 @@ import HomePage from "./pages/Home";
 
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
-const ReviewPage = lazy(() => import("./pages/Review"));
 const ClosePage = lazy(() => import("./pages/Close"));
 const AuditPage = lazy(() => import("./pages/Audit"));
 const MasterDataPage = lazy(() => import("./pages/MasterData"));
@@ -21,7 +20,7 @@ const MasterDataPage = lazy(() => import("./pages/MasterData"));
 // until it reads the Data screen's tables) is reachable by link only
 const PAGES = ["home", ...STEPS.map((s) => s.id), "audit", "data"] as const;
 type Tab = (typeof PAGES)[number];
-const ALIAS: Record<string, Tab> = { bridge: "reports", prices: "review", cycles: "close" };
+const ALIAS: Record<string, Tab> = { bridge: "reports", prices: "input", review: "input", cycles: "close" };
 const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
@@ -124,7 +123,6 @@ export default function App() {
                 {tab === "master" && <MasterDataPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
-                {tab === "review" && <ReviewPage />}
                 {tab === "close" && <ClosePage />}
                 {tab === "audit" && <AuditPage />}
               </Suspense>

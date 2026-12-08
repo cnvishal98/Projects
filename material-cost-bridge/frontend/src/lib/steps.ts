@@ -1,5 +1,5 @@
 /** The forecast cycle as a process: the landing page, the step bar and the "next step" links all read this. */
-export type StepId = "master" | "input" | "review" | "reports" | "close";
+export type StepId = "master" | "input" | "reports" | "close";
 
 export interface Step { id: StepId; n: number; title: string; short: string; who: string; what: string; how: string[] }
 
@@ -15,30 +15,22 @@ export const STEPS: Step[] = [
   },
   {
     id: "input", n: 2, title: "Buyer input", short: "Buyer input", who: "Buyers",
-    what: "Correct forecast prices where buyers know better.",
+    what: "Review the lines the app flags (missing prices, big moves) and correct prices.",
     how: [
+      "The app flags missing prices and moves over the QoQ and CoC limits; nobody checks line by line.",
       "Override the forecast price of a 5 Key for a quarter (a new contract, a supplier letter).",
       "Every change needs a reason and is kept in the audit log.",
     ],
   },
   {
-    id: "review", n: 3, title: "Check the forecast", short: "Check", who: "FP&A with buyers",
-    what: "See only what needs attention: prices left out by the limits, missing prices, big jumps.",
-    how: [
-      "The app tests every forecast price against the limits by itself; nobody checks line by line.",
-      "Fix an exception with a buyer override (step 2), then come back.",
-    ],
-  },
-  {
-    id: "reports", n: 4, title: "Reports", short: "Reports", who: "FP&A, procurement leadership",
+    id: "reports", n: 3, title: "Reports", short: "Reports", who: "FP&A, procurement leadership",
     what: "Explain the change in material cost: cycle on cycle, year on year, quarter on quarter.",
     how: [
       "Cost bridge, impact by category / country / supplier, NMCI breakdown, forecast by quarter.",
-      "Drill down to any 5 Key; download any report.",
     ],
   },
   {
-    id: "close", n: 5, title: "Lock and close", short: "Lock & close", who: "FP&A",
+    id: "close", n: 4, title: "Lock and close", short: "Lock & close", who: "FP&A",
     what: "Freeze the numbers once they are agreed.",
     how: [
       "Lock stops all changes (it can be unlocked for a correction).",

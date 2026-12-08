@@ -7,24 +7,21 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 
 ## Screens
 
-The app opens on **Home**, one screen that says what to do and where things stand:
-- **What to do now**: a to-do list built by the app (missing data sets, keys with no price, keys left out by the limits,
-  big price moves, then lock / close), each with a button that opens the right screen already filtered.
-- **Four answers** for the chosen year (the cycle's forecast year by default): total forecast spend (actual and
-  forecast), how much material cost changed against the previous cycle, which materials need attention and why, and
-  what is driving the change (volume, NMCI, FX, unexplained, plus the materials adding most cost).
-- **Where the cycle stands**: the five steps with their status, and the lock / close buttons.
+The app opens on **Home**, the only summary screen:
+- **What to do now**: a to-do list (missing data sets; lines Buyer input flags: missing prices, CoC and QoQ exceptions;
+  then lock / close), each with a button that opens the screen where it is fixed, already filtered.
+- **Four answers** for the chosen year: total forecast spend, how much material cost changed, which materials need
+  attention, and what is driving the change.
+- **Where the cycle stands**: the four steps with their status, and the lock / close buttons.
 
-The same four answers sit at the top of **Reports**, for the comparison, period and filters chosen there. A step bar
-at the top of every screen leads through the five steps.
+Each thing is shown in one place only. A step bar at the top of every screen leads through the four steps.
 
 | Step | Who | What |
 |---|---|---|
 | **1 Data** | Data maintainer | One screen for master data (Site, GLI / FG, 5 Key) and transaction data (Actuals, CPE, forecast volume, exchange rates per currency). Pick the files: the app decides full load or update, and transaction data goes to the current cycle. A 5 Key file also adds the sites and GLIs it uses that are missing. Exchange rates at 5 Key level are calculated (End rate to LC, LC to EUR, OC to EUR, OC to EUR w/o triangulation) from the currency rates and each key's OC and LC (the site's currency, else its country's). Search and download every table. Stored in the database (`backend/.workspace/master.sqlite`, or PostgreSQL), read a page at a time. The old model input tables are under 'Calculation inputs' (the cost model index is loaded there) until the calculation reads these tables |
-| **2 Buyer input** | Buyers | Every 5 Key loaded on the Data screen, with its price per quarter and where it comes from (override, CPE, previous cycle, last actual, previous quarter, missing); lines to review (new / existing, top / tail, QoQ and CoC exceptions, missing prices); filters by buyer, network, PT, PC, site, supplier; override prices typed in the grid or loaded from a file (Excel, CSV, tab-delimited; the download loads back); reason required, audit log (`backend/app/cockpit.py`) |
-| **3 Check** | FP&A with buyers | What needs attention, found by the app (nobody validates prices line by line): prices left out by the limits, keys with volume but no price, big price moves against the base (threshold ±10–50%), change the rules can't allocate. By category / country / supplier, largest first, with the key's detail and a download. Where forecast prices come from |
-| **4 Reports** | FP&A, procurement leadership | Cost bridge (waterfall, movers, by quarter, reconciliation); Summary (cycle on cycle, year on year and quarter on quarter side by side); Impact by category, country, site, supplier or material down to the 5 Key; NMCI breakdown and NMCI parts by category; Forecast by quarter (spend, volume and price by quarter and year against a base cycle, growth on the year before) |
-| **5 Lock & close** | FP&A | Open → Locked → Closed (Locked can be unlocked); history |
+| **2 Buyer input** | Buyers | Where flagged prices are reviewed and fixed. Every 5 Key loaded on the Data screen, with its price per quarter and where it comes from (override, CPE, previous cycle, last actual, previous quarter, missing); lines to review (new / existing, top / tail, QoQ and CoC exceptions, missing prices); filters by buyer, network, PT, PC, site, supplier; override prices typed in the grid or loaded from a file (Excel, CSV, tab-delimited; the download loads back); reason required, audit log (`backend/app/cockpit.py`) |
+| **3 Reports** | FP&A, procurement leadership | Kept simple: one view at a time (cost bridge with the biggest movers; by category, country, supplier down to the 5 Key; NMCI breakdown; forecast by quarter), compare cycle on cycle, year on year or quarter on quarter, three filters, one download |
+| **4 Lock & close** | FP&A | Open → Locked → Closed (Locked can be unlocked); history |
 | **Audit log** | Everyone | Who changed what, from and to, when and why |
 
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
@@ -118,7 +115,7 @@ Changes made in the demo are lost on reload. To host Pyodide yourself, build wit
 ```
 backend/engine/forecast.py  Forecast Engine (04.02)            backend/engine/pipeline.py  inputs -> cycles -> validation
 backend/engine/impacts.py   impact modules (07.01-07.03)       backend/app/   FastAPI, dataset handling, workspace, rpc
-frontend/src/pages/         Home, MasterData, BuyerInput, Review (Check), Bridge (Reports), Close, Audit, Data (calculation inputs)
+frontend/src/pages/         Home, MasterData, BuyerInput, Bridge (Reports), Close, Audit, Data (calculation inputs)
 frontend/src/components/    waterfall, quarter chart, movers, drill-down grid, key drawer, upload, planning UI
 frontend/src/lib/           types, aggregation, formatting, data source and planning client (HTTP or in-browser)
 frontend/src/worker/        in-browser engine (Pyodide) for the demo build

@@ -2181,8 +2181,11 @@ class FileStore(MemoryStore):
             self.logs[p.stem] = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
 
     def clear(self) -> None:
+        # only this store's own files: the folder also holds the Data screen's database (master.sqlite)
         import shutil
-        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.root / "tables", ignore_errors=True)
+        for p in [*self.root.glob("*.json"), *self.root.glob("*.jsonl")]:
+            p.unlink(missing_ok=True)
         self.__init__(self.root)
 
     def write_table(self, name, df):
@@ -2264,13 +2267,15 @@ class Workspace:
             store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
                                      "is_demo": demo, "created": now()})
         self.tables = self._read()
+        # A workspace from an older version: add the new tables and never delete anything (a reset once wiped a user's
+        # loaded data). A demo workspace gets the demo's rows for the new table, an own workspace an empty table.
         missing = [n for n in pipeline.INPUTS if n not in self.tables]
-        if missing and store.read_doc("meta", {}).get("is_demo"):     # a demo workspace from an older version: start again
-            store.clear()
-            return self._seed(None, None, None)
-        for n in missing:                                          # an older own workspace: add the new table, empty
-            store.write_table(n, pd.DataFrame(columns=pipeline.INPUTS[n]))
-            self.tables[n] = pd.DataFrame(columns=pipeline.INPUTS[n])
+        demo = store.read_doc("meta", {}).get("is_demo")
+        for n in missing:
+            f = service.DEMO_DIR / f"{n}.csv"
+            df = _parse(f.read_bytes()) if demo and f.exists() else pd.DataFrame(columns=pipeline.INPUTS[n])
+            store.write_table(n, df)
+            self.tables[n] = df
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
             st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}

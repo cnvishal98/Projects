@@ -36,11 +36,12 @@ JSONB tables, one transaction per action) or files (`backend/.workspace/`). Host
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
 scheduled feeds, exports. Process map: `docs/process_flow.html`.
 
-**Screens (Dec 2026):** the app opens on a Home page that shows the cycle as five steps (1 Data, 2 Buyer input,
-3 Check the forecast, 4 Reports, 5 Lock & close), with a step bar on every screen. The Cycles tab, the price validation
-screen and "start new cycle" are removed (owner: new cycle comes later). Check lists exceptions found by the app instead of
-line-by-line validation. Reports: cost bridge, summary of all three comparisons, impact by dimension, NMCI breakdown,
-forecast by quarter. **Cost models are removed for now** (owner's choice): their result is a transaction input,
+**Screens (Dec 2026):** four steps (1 Data, 2 Buyer input, 3 Reports, 4 Lock & close) plus Home. Owner: each piece of
+information in one place only, and keep Reports as simple as possible (too much information confuses the client). Home is
+the only summary (to-dos, four answers: spend, change, materials needing attention, drivers). Flagged prices are reviewed
+and fixed in Buyer input (the separate Check screen was removed). Reports: cost bridge with movers, by dimension, NMCI
+breakdown, forecast by quarter; three filters; no reconciliation or rule panels. The Cycles tab, the price validation
+screen and "start new cycle" are removed (owner: new cycle comes later). **Cost models are removed for now** (owner's choice): their result is a transaction input,
 `cost_model_index` (cycle × 5 Key × quarter: QoQ index plus optional feedstock / conversion / forex parts); a key with a
 row counts as having a cost model. Still to do (owner's next scope): master / transaction data as a toggle on top
 instead of the side panel, no checks shown before the cycle; buyer input at 5 Key level is in phase 1 (see above).

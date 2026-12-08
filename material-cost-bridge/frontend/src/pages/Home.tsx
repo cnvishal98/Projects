@@ -1,19 +1,17 @@
-import { ArrowRight, BarChart3, CircleCheck, CircleDashed, Database, Lock, PencilLine, SearchCheck, TriangleAlert, type LucideIcon } from "lucide-react";
+import { ArrowRight, BarChart3, CircleCheck, CircleDashed, Database, Lock, PencilLine, TriangleAlert, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Answers } from "../components/Answers";
 import { CycleActions } from "../components/CycleActions";
 import { CyclePicker, StateChip } from "../components/plan-ui";
 import { Segmented, cx } from "../components/ui";
 import { plan } from "../lib/data";
-import { findExceptions, summarise, type ExKind } from "../lib/exceptions";
-import { eur } from "../lib/format";
-import { focusReview } from "../lib/intent";
+import { focusInput, type InputFocus } from "../lib/intent";
 import { useCycle, usePlan } from "../lib/planCtx";
 import { STEPS, type StepId } from "../lib/steps";
 import { DRIVERS, METRIC_HELP, METRIC_LABEL } from "../lib/types";
 import { useCycleLines } from "../lib/useCycleLines";
 
-const ICON: Record<StepId, LucideIcon> = { master: Database, input: PencilLine, review: SearchCheck, reports: BarChart3, close: Lock };
+const ICON: Record<StepId, LucideIcon> = { master: Database, input: PencilLine, reports: BarChart3, close: Lock };
 
 interface Todo { tone: "fix" | "look" | "next" | "done"; title: ReactNode; detail: ReactNode; cta: string; onClick?: () => void }
 
@@ -23,11 +21,20 @@ export default function HomePage() {
   const c = useCycle();
   const { data, error } = useCycleLines(c?.cycle ?? "", rev);
   const [overrides, setOverrides] = useState<number | null>(null);
+  // the lines Buyer input flags for this cycle (when its 5 Key data is loaded): the same counts the buyer sees there
+  const [flags, setFlags] = useState<Record<string, { lines: number; spend_4q: number }> | null>(null);
   const [yearPick, setYearPick] = useState<string | null>(null);
 
   useEffect(() => {
     if (!c) return;
     plan.table("overrides", c.cycle).then((t) => setOverrides(t.total)).catch(() => setOverrides(null));
+    setFlags(null);
+    if (plan.kind !== "api") return;
+    fetch("/api/cockpit").then((r) => (r.ok ? r.json() : null))
+      .then((l: { cycles: { cycle: string }[] } | null) => (l?.cycles.some((x) => x.cycle === c.cycle)
+        ? fetch(`/api/cockpit/${encodeURIComponent(c.cycle)}?limit=1`).then((r) => (r.ok ? r.json() : null)) : null))
+      .then((v: { kpis: { name: string; lines: number; spend_4q: number }[] } | null) =>
+        setFlags(v ? Object.fromEntries(v.kpis.map((k) => [k.name, k])) : null)).catch(() => setFlags(null));
   }, [c?.cycle, rev]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   const years = useMemo(() => (data ? [...new Set(data.lines.map((l) => l.quarter.split("-")[0]))].sort() : []), [data]);
@@ -39,38 +46,35 @@ export default function HomePage() {
   }, [data, years, c?.cycle]);
   const year = yearPick && years.includes(yearPick) ? yearPick : forecastYear;
   const lines = useMemo(() => (data ? data.lines.filter((l) => l.quarter.startsWith(year)) : []), [data, year]);
-  // to-dos cover every quarter of the cycle, as the Check step does; the four answers cover the chosen year
-  const ex = useMemo(() => summarise(findExceptions(data?.lines ?? [])), [data]);
   if (!c) return null;
 
   const missingSets = c.readiness.filter((r) => r.rows === 0);
-  const toReview = (kind?: ExKind, material?: string) => { focusReview({ kind, material }); go("review"); };
-  const keys = (n: number) => `${n} key${n === 1 ? "" : "s"}`;
+  const toInput = (f: InputFocus = {}) => { focusInput(f); go("input"); };
+  const keys = (n: number) => `${n} line${n === 1 ? "" : "s"}`;
+  const flag = (name: string) => flags?.[name]?.lines ?? 0;
 
   // the to-do list, most urgent first
   const todos: Todo[] = [];
   if (missingSets.length) todos.push({ tone: "fix", title: <>Load {missingSets.length} missing data set{missingSets.length === 1 ? "" : "s"}</>,
     detail: missingSets.map((r) => r.label).join(", "), cta: "Load data", onClick: () => go("master") });
-  if (data) {
-    if (ex.missing.count) todos.push({ tone: "fix", title: <>Add a price for {keys(ex.missing.keys)} with no forecast price</>,
-      detail: <>They have forecast volume but no price, so their spend counts as zero. Add an override or a contract price.</>, cta: "Show them", onClick: () => toReview("missing") });
-    if (ex.limits.count) todos.push({ tone: "fix", title: <>Correct {keys(ex.limits.keys)} left out by the price limits</>,
-      detail: <>{ex.limits.count} key-quarters, all years: {eur(ex.limits.amount)} of forecast spend is not in the reports until the price is corrected or the limit changed.</>, cta: "Show them", onClick: () => toReview("limits") });
-    if (ex.jump.count) todos.push({ tone: "look", title: <>Look at {keys(ex.jump.keys)} with a big price move</>,
-      detail: <>Price moved more than 15% against {data.base ?? "the previous quarter"}; within the limits, but worth a look before locking.</>, cta: "Show them", onClick: () => toReview("jump") });
-  }
+  if (flag("Missing price")) todos.push({ tone: "fix", title: <>Add a price for {keys(flag("Missing price"))} with no forecast price</>,
+    detail: "Their spend counts as zero until a buyer adds an override.", cta: "Fix in Buyer input", onClick: () => toInput({ exception: "missing" }) });
+  if (flag("CoC exception")) todos.push({ tone: "fix", title: <>Review {keys(flag("CoC exception"))} whose price moved more than the limit against the previous cycle</>,
+    detail: "Confirm the price or override it.", cta: "Fix in Buyer input", onClick: () => toInput({ exception: "coc" }) });
+  if (flag("QoQ exception")) todos.push({ tone: "look", title: <>Look at {keys(flag("QoQ exception"))} whose price jumps from one quarter to the next</>,
+    detail: "Worth a look before locking.", cta: "Show them", onClick: () => toInput({ exception: "qoq" }) });
   if (c.state === "open") todos.push({ tone: todos.some((t) => t.tone === "fix") ? "look" : "next", title: <>Lock {c.cycle} when the forecast is final</>,
     detail: "Locking stops loads and buyer input; it can be unlocked for a correction.", cta: "Lock & close", onClick: () => go("close") });
   if (c.state === "locked") todos.push({ tone: "next", title: <>Close {c.cycle} to freeze its numbers</>,
     detail: "Closed numbers become the base for the next cycle.", cta: "Lock & close", onClick: () => go("close") });
   if (c.state === "closed") todos.push({ tone: "done", title: <>{c.cycle} is closed</>, detail: "Its numbers are frozen. Nothing left to do in this cycle.", cta: "See the reports", onClick: () => go("reports") });
 
-  const toFix = ex.limits.count + ex.missing.count;
+  const toFix = flag("Missing price") + flag("CoC exception");
   const status: Record<StepId, { tone: "done" | "todo" | "warn"; text: ReactNode }> = {
     master: missingSets.length ? { tone: "todo", text: <>{c.readiness.length - missingSets.length} of {c.readiness.length} data sets in</> }
       : { tone: "done", text: "All data in" },
-    input: { tone: "todo", text: overrides === null ? "…" : overrides ? <>{overrides} override{overrides === 1 ? "" : "s"}</> : "No overrides yet" },
-    review: !data ? { tone: "todo", text: error ? "Not calculated" : "…" } : toFix ? { tone: "warn", text: <>{toFix} to fix</> } : { tone: "done", text: "Nothing to fix" },
+    input: toFix ? { tone: "warn", text: <>{toFix} line{toFix === 1 ? "" : "s"} to fix</> }
+      : { tone: flags ? "done" : "todo", text: overrides ? <>{overrides} override{overrides === 1 ? "" : "s"}, nothing to fix</> : flags ? "Nothing to fix" : "Load 5 Keys on the Data screen" },
     reports: { tone: data ? "done" : "todo", text: data ? "Up to date" : "…" },
     close: { tone: c.state === "open" ? "todo" : "done", text: c.label },
   };
@@ -124,7 +128,7 @@ export default function HomePage() {
       {/* the four answers */}
       {data ? (
         <Answers lines={lines} baseName={`${data.base ?? "previous quarters"} · ${year}`} curName={`${c.cycle} · ${year}`}
-          onMaterial={(m) => toReview(undefined, m)} onAllMaterials={() => toReview()} onDriver={() => go("reports")} attentionLabel="See them all" />
+          onMaterial={(m) => toInput({ q: m.split(" ")[0] })} onAllMaterials={() => toInput()} onDriver={() => go("reports")} attentionLabel="Open Buyer input" />
       ) : !error && <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <div key={i} className="card skeleton h-[220px]" />)}</div>}
 
       {/* where the cycle stands */}
@@ -133,7 +137,7 @@ export default function HomePage() {
           <h2 className="text-[16px] font-semibold">Where {c.cycle} stands</h2>
           <span className="text-[12.5px] text-muted">The cycle runs left to right; click a step to open it</span>
         </div>
-        <ol className="mt-3 grid gap-2 sm:grid-cols-5">
+        <ol className="mt-3 grid gap-2 sm:grid-cols-4">
           {STEPS.map((s) => {
             const I = ICON[s.id];
             const st = status[s.id];
