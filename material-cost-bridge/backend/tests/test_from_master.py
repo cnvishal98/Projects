@@ -104,7 +104,7 @@ def test_workspace_switches_to_the_data_screen(built, tmp_path):
     m = w.dataset().meta()
     assert m["source"] == "Data screen" and not m["is_demo"] and m["cycles"] == ["Feb-26", "Aug-26", "Oct-26"]
     cyc = {c["cycle"]: c for c in w.info()["cycles"]}
-    assert cyc["Oct-26"]["state"] == "open" and cyc["Aug-26"]["state"] == "locked" and cyc["Opening"]["snapshot_only"]
+    assert cyc["Oct-26"]["state"] == "open" and cyc["Aug-26"]["state"] == "open" and cyc["Opening"]["snapshot_only"]
     assert [r["label"] for r in cyc["Oct-26"]["readiness"]] == ["Forecast volume", "Exchange rates", "CPE prices"]
 
 
@@ -138,3 +138,16 @@ def test_lock_and_close_a_data_screen_cycle(built):
     assert w.store.read_doc("cycle_state", {}).get("Oct-26", {}).get("state") == "open"     # the demo's own state
     w._ds = None
     assert abs(w.dataset().agg("coc", "Oct-26", "Aug-26")["rows"][0]["cur_spend"] - before) < 0.01
+
+
+def test_cycles_the_app_locked_open_again(built):
+    """Locking is hidden for now: cycles the app itself locked on first sight are opened again; a chosen lock stays."""
+    from app.workspace import MemoryStore, Workspace
+    db, _ = built
+    st = MemoryStore()
+    sys_lock = {"state": "locked", "history": [{"time": "t", "user": "system", "to": "locked", "note": "from the Data screen"}]}
+    chosen = {"state": "locked", "history": sys_lock["history"] + [{"time": "t", "user": "Ann", "to": "locked"}]}
+    st.write_doc("cycle_state_md", {"Feb-26": chosen, "Aug-26": sys_lock})
+    w = Workspace(st, master=lambda: db)
+    cyc = {c["cycle"]: c["state"] for c in w.info()["cycles"]}
+    assert cyc["Aug-26"] == "open" and cyc["Feb-26"] == "locked" and cyc["Oct-26"] == "open"

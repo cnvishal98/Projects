@@ -80,7 +80,7 @@ export function CyclePicker() {
       <span className="text-muted">Cycle</span>
       <select value={cycle} onChange={(e) => setCycle(e.target.value)} aria-label="Cycle"
         className="h-9 cursor-pointer rounded-[9px] border border-line-strong bg-surface px-2.5 text-[13px] font-medium shadow-card">
-        {(info?.cycles ?? []).filter((c) => !c.snapshot_only).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle} · {c.label}</option>)}
+        {(info?.cycles ?? []).filter((c) => !c.snapshot_only).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle}</option>)}
       </select>
     </label>
   );

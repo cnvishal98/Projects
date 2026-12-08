@@ -50,14 +50,14 @@ JSONB tables, one transaction per action) or files (`backend/.workspace/`). Host
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
 scheduled feeds, exports. Process map: `docs/process_flow.html`.
 
-**Screens (Dec 2026):** four steps (1 Data, 2 Buyer input, 3 Reports, 4 Lock & close) plus Home. Owner: each piece of
+**Screens (Dec 2026):** three steps (1 Data, 2 Buyer input, 3 Reports) reached from a flow on Home, not tabs (owner); each step shows "Home / Step n of 3" with the steps either side, the audit log is in the header. **Locking and closing are hidden for now** (owner): the code, `pages/Close.tsx` and the cycle states stay; Data screen cycles start open. Owner: each piece of
 information in one place only, and keep Reports as simple as possible (too much information confuses the client). Home is
 the only summary (to-dos, four answers: spend, change, materials needing attention, drivers). Flagged prices are reviewed
 and fixed in Buyer input (the separate Check screen was removed). Reports: cost bridge with movers, by dimension, NMCI
 breakdown, forecast by quarter; three filters; no reconciliation or rule panels. The Cycles tab, the price validation
 screen and "start new cycle" are removed (owner: new cycle comes later). **Cost models are removed for now** (owner's choice): their result is a transaction input,
 `cost_model_index` (cycle × 5 Key × quarter: QoQ index plus optional feedstock / conversion / forex parts); a key with a
-row counts as having a cost model. Still to do (owner's next scope): master / transaction data as a toggle on top
+row counts as having a cost model. Agreed for later (owner will say when): speed and memory: profile a 100k-key run, save results (Parquet) and reuse them, recalculate only changed keys, float32 for prices / volumes / rates (money in float64), read Data screen tables straight into frames; DuckDB / Polars after that. Still to do (owner's next scope): master / transaction data as a toggle on top
 instead of the side panel, no checks shown before the cycle; buyer input at 5 Key level is in phase 1 (see above).
 
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the

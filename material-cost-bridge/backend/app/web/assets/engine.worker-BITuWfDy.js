@@ -3124,15 +3124,17 @@ class Workspace:
         return f"{name}_md" if self.on_master else name
 
     def _add_states(self, cycles: list[str]) -> None:
-        """Cycles first seen on the Data screen: the latest is open, earlier ones locked."""
+        """Cycles first seen on the Data screen start open. Locking is hidden for now (owner), so cycles the app itself
+        locked on first sight (earlier versions did that) are opened again; a lock someone chose stays."""
         cs = self.store.read_doc("cycle_state_md", {})
-        new = [c for c in cycles if c not in cs]
-        if not new:
-            return
-        for c in new:
-            st = "open" if c == cycles[-1] else "locked"
-            cs[c] = {"state": st, "history": [{"time": now(), "user": "system", "to": st, "note": "from the Data screen"}]}
-        self.store.write_doc("cycle_state_md", cs)
+        changed = False
+        for c in cycles:
+            h = cs.get(c, {}).get("history", [])
+            if c not in cs or (cs[c].get("state") == "locked" and len(h) == 1 and h[0].get("user") == "system"):
+                cs[c] = {"state": "open", "history": [{"time": now(), "user": "system", "to": "open", "note": "from the Data screen"}]}
+                changed = True
+        if changed:
+            self.store.write_doc("cycle_state_md", cs)
 
     def dataset(self) -> service.Dataset:
         with self._lock:             # one calculation at a time (a large one takes a while and a lot of memory)
