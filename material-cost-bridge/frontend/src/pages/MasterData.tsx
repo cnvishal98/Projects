@@ -161,14 +161,14 @@ export default function MasterDataPage() {
               <div className="text-[12px] text-muted">{cur?.source ? <>Last load: {cur.source}{cur.mode && ` (${cur.mode})`}</> : "Not loaded yet"}</div>
             </div>
             {cur?.by_cycle && (
-              <select aria-label="Cycle" className={cx(inputCls, "w-36")} value={viewCycle} onChange={(e) => { setViewCycle(e.target.value); setOffset(0); }}>
+              <select aria-label="Cycle" className={cx(inputCls.replace("w-full", ""), "w-36")} value={viewCycle} onChange={(e) => { setViewCycle(e.target.value); setOffset(0); }}>
                 <option value="">All cycles</option>
                 {Object.keys(cur.by_cycle).map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             )}
             <form className="relative" onSubmit={(e) => { e.preventDefault(); setOffset(0); setQuery(q.trim()); }}>
               <Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted" />
-              <input aria-label="Search" className={cx(inputCls, "w-64 pl-8")} placeholder={sel === "fx_key" ? "Search by 5 Key" : "Search (any text, e.g. Buyer 3 Thailand)"} value={q} onChange={(e) => setQ(e.target.value)} />
+              <input aria-label="Search" className={cx(inputCls.replace("w-full", ""), "w-64 pl-8")} placeholder={sel === "fx_key" ? "Search by 5 Key" : "Search (any text, e.g. Buyer 3 Thailand)"} value={q} onChange={(e) => setQ(e.target.value)} />
             </form>
             {!!cur?.rows && <DownloadMenu url={`/api/download/master/${sel}${viewCycle ? `?cycle=${encodeURIComponent(viewCycle)}` : ""}`} />}
           </div>
@@ -235,7 +235,7 @@ function LoadDialog({ cycles, onClose, onLoad }: { cycles: string[]; onClose: ()
         </fieldset>
         <label className="block">
           <span className="mb-1.5 block font-medium">Cycle <span className="font-normal text-muted">(for Actuals, CPE and exchange rates)</span></span>
-          <input list="md-cycles" className={cx(inputCls, "w-44")} value={cycle} onChange={(e) => setCycle(e.target.value)} placeholder="e.g. Oct-26" />
+          <input list="md-cycles" className={cx(inputCls.replace("w-full", ""), "w-44")} value={cycle} onChange={(e) => setCycle(e.target.value)} placeholder="e.g. Oct-26" />
           <datalist id="md-cycles">{cycles.map((c) => <option key={c} value={c} />)}</datalist>
           <span className="mt-1 block text-[12px] text-muted">Pick an existing cycle or type a new one (e.g. Dec-26). Master data ignores this. A CPE file must be for this cycle; from an exchange-rate file only this cycle is read.</span>
         </label>
