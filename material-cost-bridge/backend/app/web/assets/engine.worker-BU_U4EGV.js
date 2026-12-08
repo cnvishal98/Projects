@@ -1,4 +1,532 @@
-(function(){var e=`"""PostgreSQL storage for the planning workspace.
+(function(){var e=`"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).
+
+For a cycle, every key in the 5 Key master gets a price for each quarter:
+
+    actualised quarter   the actual OC price of that quarter (read-only)
+    forecast quarter     the first that applies, in this order (PRECEDENCE):
+                         Override        the buyer's override price for that key and quarter
+                         CPE             the CPE price of this cycle (non-zero)
+                         Previous cycle  the forecast price of the previous cycle for the same quarter (when that cycle's
+                                         data is loaded and its price was not Missing)
+                         Last actual     first forecast quarter only: the latest non-zero actual price
+                         Previous quarter later quarters: the price of the quarter before
+                         Missing         none of the above
+
+Actualised quarters are the quarters in the cycle's actuals; forecast quarters run from the next quarter to Q4 of the
+following year. Prices are in the key's original currency (OC).
+
+Exceptions on a key (any forecast quarter):
+    Missing price     the price source is Missing
+    QoQ exception     the price moves more than the QoQ limit against the quarter before (first forecast quarter: the
+                      latest actual price)
+    CoC exception     the price differs more than the CoC limit from the previous cycle's price for that quarter
+
+Lines: Top / Tail from the key's GLI classification; New = no actual volume in the last four actualised quarters,
+otherwise Existing.
+
+Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when
+and why. Results per cycle are cached until the data or an override changes.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import threading
+
+from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter
+
+PRECEDENCE = [
+    ("Override", "The buyer's override price for the key and quarter."),
+    ("CPE", "The CPE price loaded for this cycle (non-zero)."),
+    ("Previous cycle", "The previous cycle's forecast price for the same quarter."),
+    ("Last actual", "First forecast quarter only: the latest non-zero actual price."),
+    ("Previous quarter", "Later quarters: the price of the quarter before."),
+    ("Missing", "No price from any of the above."),
+]
+SOURCES = ["Actual", *[p[0] for p in PRECEDENCE]]
+ATTRS = ["key", "gli_code", "description", "site_code", "site", "country", "supplier", "buyer", "network", "pt", "pc",
+         "uom", "incoterm_code", "oc", "gli_classification"]
+FILTERS = ["buyer", "network", "pt", "pc", "site", "country", "supplier", "gli_classification"]
+EXCEPTIONS = {"missing": "Missing price", "qoq": "QoQ exception", "coc": "CoC exception", "override": "Has an override"}
+DEFAULT_LIMIT = 0.10
+MAX_FORECAST_QUARTERS = 9
+
+
+class InputError(Exception):
+    pass
+
+
+def qlabel(y: int, q: int) -> str:
+    return f"FY{y % 100:02d}-Q{q}"
+
+
+def qnext(qs: str, n: int = 1) -> str:
+    y, q = _qkey(qs)
+    i = y * 4 + (q - 1) + n
+    return qlabel(i // 4, i % 4 + 1)
+
+
+def _num(v) -> float | None:
+    """'1.234,5' / '1,234.5' / '12,5' / 12.5 -> float; '' -> None."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace("\\xa0", "").replace(" ", "")
+    if not s:
+        return None
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".") if s.count(",") == 1 else s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        raise InputError(f"'{v}' is not a number.") from None
+
+
+def _rel(a: float, b: float) -> float | None:
+    return (a / b - 1) if a and b else None
+
+
+class Cockpit:
+    def __init__(self, db: MasterDB):
+        self.db = db
+        self._cache: dict[tuple, dict] = {}
+        self._lock = threading.RLock()
+        with db.tx() as s:
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
+                 "reason text, by_user text, at text)")
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")
+
+    # ----- data -----
+    def _stamp(self) -> tuple:
+        """Changes whenever a table is loaded. Overrides are applied to the cached result as they are saved."""
+        return tuple(self.db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0])
+
+    def cycles(self) -> list[str]:
+        return self.db.cycles()
+
+    def compute(self, cycle: str) -> dict:
+        with self._lock:
+            stamp = self._stamp()
+            if self._cache.get("stamp") != stamp:
+                self._cache = {"stamp": stamp}
+            if cycle not in self._cache:
+                self._cache[cycle] = self._compute(cycle)
+            return self._cache[cycle]
+
+    def _previous_cycle(self, cycle: str) -> str | None:
+        earlier = [c for c in self.db.cycles() if _ckey(c) < _ckey(cycle)]
+        return earlier[-1] if earlier else None
+
+    def _compute(self, cycle: str) -> dict:
+        db = self.db
+        acts: dict[str, dict[str, tuple[float, float, float]]] = {}
+        for k, q, vol, price, spend in db._q(
+                "SELECT key, quarter, volume, oc_price, eur_spend FROM md_actuals WHERE cycle = ?", (cycle,)):
+            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0)
+        cpe: dict[str, dict[str, float]] = {}
+        for k, q, p in db._q("SELECT key, quarter, cpe_price_oc FROM md_cpe WHERE cycle = ?", (cycle,)):
+            if p:
+                cpe.setdefault(k, {})[q] = p
+        ovr: dict[str, dict[str, float]] = {}
+        for k, q, p in db._q("SELECT key, quarter, price_oc FROM md_bi_override WHERE cycle = ?", (cycle,)):
+            ovr.setdefault(k, {})[q] = p
+
+        act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)
+        cpe_q = sorted({q for d in cpe.values() for q in d}, key=_qkey)
+        first = qnext(act_q[-1]) if act_q else cpe_q[0] if cpe_q else None
+        fq: list[str] = []
+        if first:
+            last = qlabel(_qkey(first)[0] + 1, 4)
+            if cpe_q and _qkey(cpe_q[-1]) > _qkey(last):
+                last = cpe_q[-1]
+            q = first
+            while _qkey(q) <= _qkey(last) and len(fq) < MAX_FORECAST_QUARTERS:
+                fq.append(q)
+                q = qnext(q)
+        hist = act_q[-4:]
+
+        prev = self._previous_cycle(cycle)
+        prev_prices: dict[str, dict[str, float]] = {}
+        if prev:
+            pr = self.compute(prev)
+            idx = {q: i for i, q in enumerate(pr["quarters"])}
+            for k, row in pr["rows"].items():
+                d = {q: row["price"][idx[q]] for q in fq if q in idx and row["src"][idx[q]] not in ("Missing", "Actual")
+                     and row["price"][idx[q]]}
+                if d:
+                    prev_prices[k] = d
+
+        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "act_q": act_q, "hist": hist, "fq": fq,
+               "quarters": [*hist, *fq]}
+        rows = {a["key"]: self._row(ctx, a) for a in (dict(zip(ATTRS, rec)) for rec in db._q(
+            f"SELECT {', '.join(ATTRS)} FROM md_five_key"))}
+        return {"cycle": cycle, "previous": prev if prev_prices else None, "previous_cycle": prev,
+                "quarters": ctx["quarters"], "actualised": hist, "forecast": fq, "rows": rows, "ctx": ctx}
+
+    @staticmethod
+    def _row(ctx: dict, a: dict) -> dict:
+        k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]
+        ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})
+        ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
+        price = [ka.get(q, (0, 0, 0))[1] for q in hist]
+        src = ["Actual"] * len(hist)
+        latest = next((ka[q][1] for q in reversed(ctx["act_q"]) if q in ka and ka[q][1]), 0.0)
+        before = latest
+        flags = set()
+        for i, q in enumerate(fq):
+            if q in ko:
+                p, s = ko[q], "Override"
+                flags.add("override")
+            elif kc.get(q):
+                p, s = kc[q], "CPE"
+            elif kp.get(q):
+                p, s = kp[q], "Previous cycle"
+            elif before:
+                p, s = before, ("Last actual" if i == 0 else "Previous quarter")
+            else:
+                p, s = 0.0, "Missing"
+                flags.add("missing")
+            price.append(p)
+            src.append(s)
+            before = p
+        cls = (a["gli_classification"] or "").upper()
+        return {
+            **{c: a[c] for c in ATTRS},
+            "tier": "Top" if "TOP" in cls else "Tail" if "TAIL" in cls else "",
+            "new": not any(ka.get(q, (0,))[0] for q in hist),
+            "spend_4q": sum(ka.get(q, (0, 0, 0))[2] for q in hist),
+            "volume_4q": sum(ka.get(q, (0,))[0] for q in hist),
+            "latest_actual": latest,
+            "price": price, "src": src,
+            "cpe": [kc.get(q, 0.0) for q in quarters],
+            "prev": [kp.get(q, 0.0) for q in quarters],
+            "override": [ko.get(q) for q in quarters],
+            "flags": flags,
+        }
+
+    def _apply_overrides(self, cycle: str, changes: list[dict]) -> None:
+        """Updates the cached result for the changed keys only; later cycles (which read this one) are recalculated."""
+        with self._lock:
+            res = self._cache.get(cycle)
+            if res is None:
+                return
+            ctx = res["ctx"]
+            for c in changes:
+                d = ctx["ovr"].setdefault(c["key"], {})
+                if c["new"] is None:
+                    d.pop(c["quarter"], None)
+                else:
+                    d[c["quarter"]] = c["new"]
+            for k in {c["key"] for c in changes}:
+                res["rows"][k] = self._row(ctx, res["rows"][k])
+            for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:
+                del self._cache[other]
+
+    # ----- exceptions with limits -----
+    @staticmethod
+    def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:
+        f = set(r["flags"])
+        before = r["latest_actual"]
+        for i in range(nh, len(r["price"])):
+            p = r["price"][i]
+            m = _rel(p, before)
+            if m is not None and abs(m) > qoq_lim:
+                f.add("qoq")
+            c = _rel(p, r["prev"][i])
+            if c is not None and abs(c) > coc_lim:
+                f.add("coc")
+            before = p
+        return f
+
+    # ----- the screen -----
+    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
+             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
+             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
+        if cycle not in self.cycles():
+            raise InputError(f"No transaction data is loaded for cycle '{cycle}'.")
+        res = self.compute(cycle)
+        nh = len(res["actualised"])
+        filters = {k: v for k, v in (filters or {}).items() if k in FILTERS and v}
+        terms = [t for t in q.lower().split() if t]
+
+        base = []           # keys that pass the attribute filters (the KPIs count these)
+        for r in res["rows"].values():
+            if any((r[k] or "") != v for k, v in filters.items()):
+                continue
+            if terms:
+                hay = " ".join(str(r[c] or "") for c in ATTRS).lower()
+                if not all(t in hay for t in terms):
+                    continue
+            base.append((r, self._flags(r, nh, qoq_limit, coc_limit)))
+
+        kpi = self._kpis(base)
+        shown = [(r, f) for r, f in base
+                 if (not exception or exception in f)
+                 and (not source or source in r["src"][nh:])
+                 and (not tier or r["tier"] == tier)
+                 and (not status or (status == "new") == r["new"])]
+        if sort == "key":
+            shown.sort(key=lambda x: x[0]["key"])
+        elif sort == "exceptions":
+            shown.sort(key=lambda x: (-len(x[1] - {"override"}), -x[0]["spend_4q"]))
+        else:
+            shown.sort(key=lambda x: -x[0]["spend_4q"])
+        limit = max(1, min(int(limit), 200))
+        page = shown[max(0, offset): offset + limit]
+        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
+        for r, _ in base:
+            for s in r["src"][nh:]:
+                mix[s] += 1
+        return {
+            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
+            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
+            "kpis": kpi, "source_mix": mix, "total": len(shown), "offset": offset,
+            "rows": [self._out(r, f) for r, f in page],
+            "options": self._options_cached(res, filters),
+            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
+            "limits": {"qoq": qoq_limit, "coc": coc_limit},
+        }
+
+    @staticmethod
+    def _out(r: dict, f: set[str]) -> dict:
+        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": "New" if r["new"] else "Existing",
+                "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
+                "price": r["price"], "src": r["src"], "cpe": r["cpe"], "prev": r["prev"], "override": r["override"],
+                "flags": sorted(f)}
+
+    @staticmethod
+    def _kpis(base: list[tuple[dict, set[str]]]) -> list[dict]:
+        groups = [
+            ("Total lines", lambda r, f: True),
+            ("New lines", lambda r, f: r["new"]),
+            ("Existing lines", lambda r, f: not r["new"]),
+            ("Top lines", lambda r, f: r["tier"] == "Top"),
+            ("Tail lines", lambda r, f: r["tier"] == "Tail"),
+            ("QoQ exception", lambda r, f: "qoq" in f),
+            ("CoC exception", lambda r, f: "coc" in f),
+            ("Missing price", lambda r, f: "missing" in f),
+            ("Overridden", lambda r, f: "override" in f),
+        ]
+        out = []
+        for name, test in groups:
+            hit = [r for r, f in base if test(r, f)]
+            out.append({"name": name, "lines": len(hit), "spend_4q": round(sum(r["spend_4q"] for r in hit), 2)})
+        return out
+
+    def _options_cached(self, res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
+        cache = res.setdefault("options", {})
+        k = tuple(sorted(filters.items()))
+        if k not in cache:
+            cache[k] = self._options(res, filters)
+        return cache[k]
+
+    @staticmethod
+    def _options(res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
+        """Values for each filter among keys matching the *other* filters, so the lists narrow as you pick."""
+        out: dict[str, set[str]] = {k: set() for k in FILTERS}
+        for r in res["rows"].values():
+            for k in FILTERS:
+                if all((r[o] or "") == v for o, v in filters.items() if o != k):
+                    if r[k]:
+                        out[k].add(r[k])
+        return {k: sorted(v) for k, v in out.items()}
+
+    def key_detail(self, cycle: str, key: str) -> dict:
+        res = self.compute(cycle)
+        r = res["rows"].get(key)
+        if not r:
+            raise InputError(f"Key '{key}' is not in the 5 Key master.")
+        hist = {q: v for q, v in self.db._q("SELECT quarter, oc_price FROM md_actuals WHERE cycle = ? AND key = ?",
+                                                (cycle, key))}
+        log = [dict(zip(["quarter", "price_oc", "reason", "by", "at"], x)) for x in self.db._q(
+            "SELECT quarter, price_oc, reason, by_user, at FROM md_bi_override WHERE cycle = ? AND key = ?", (cycle, key))]
+        return {**self._out(r, self._flags(r, len(res["actualised"]), DEFAULT_LIMIT, DEFAULT_LIMIT)),
+                "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
+                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log}
+
+    # ----- overrides -----
+    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""
+        if not (reason or "").strip():
+            raise InputError("Write a reason for these changes.")
+        res = self.compute(cycle)
+        fq = set(res["forecast"])
+        changes, errors = [], []
+        for i, r in enumerate(rows, 1):
+            k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())
+            try:
+                p = _num(r.get("price"))
+            except InputError as e:
+                errors.append(f"{k or f'row {i}'} {q}: {e}")
+                continue
+            if k not in res["rows"]:
+                errors.append(f"{k or f'row {i}'}: not in the 5 Key master.")
+                continue
+            if q not in fq:
+                errors.append(f"{k} {q}: not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")
+                continue
+            if p is not None and p <= 0:
+                errors.append(f"{k} {q}: a price must be above zero (leave it empty to remove the override).")
+                continue
+            old = res["rows"][k]["override"][res["quarters"].index(q)]
+            if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
+                continue
+            changes.append({"key": k, "quarter": q, "old": old, "new": p})
+        if errors:
+            more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""
+            raise InputError("Nothing was saved. " + " · ".join(errors[:5]) + more)
+        if changes:
+            at = now()
+            with self.db.tx() as s:
+                for c in changes:
+                    s.ex("DELETE FROM md_bi_override WHERE cycle = ? AND key = ? AND quarter = ?", (cycle, c["key"], c["quarter"]))
+                    if c["new"] is not None:
+                        s.ex("INSERT INTO md_bi_override VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (cycle, c["key"], c["quarter"], c["new"], reason.strip(), user, at))
+            self._apply_overrides(cycle, changes)
+        return changes
+
+    def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:
+        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price)
+        or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or dot."""
+        res = self.compute(cycle)
+        table = _read_table(filename, raw)
+        if not table:
+            raise InputError(f"{filename} is empty.")
+        head = [_norm(h) for h in table[0]]
+        kcol = next((i for i, h in enumerate(head) if h in ("5 key", "key", "5key")), None)
+        if kcol is None:
+            raise InputError(f"{filename}: no '5 Key' column in the first row.")
+        qcol = next((i for i, h in enumerate(head) if h in ("quarter", "time", "period")), None)
+        pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)
+        out = []
+        if qcol is not None and pcol is not None:
+            for r in table[1:]:
+                if len(r) > max(kcol, qcol, pcol) and str(r[kcol] or "").strip():
+                    out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol]).strip(), "price": r[pcol]})
+            return out
+        fq = set(res["forecast"])
+        cols = {}
+        only_ovr = any("override" in h for h in head)       # the download: take the override columns only
+        for i, h in enumerate(table[0]):
+            raw_h = str(h or "").strip()
+            m = re.search(r"(FY\\d{2}-Q[1-4]|Q[1-4]\\s*FY\\d{2})", raw_h, re.I)
+            if only_ovr and "override" not in raw_h.lower():
+                continue
+            if m and i != kcol and not re.search(r"cpe|actual|previous|source|calculated|forecast", raw_h, re.I):
+                q = anaplan_quarter(re.sub(r"\\s+", " ", m.group(1).upper()))
+                if q in fq:
+                    cols[i] = q
+        if not cols:
+            raise InputError(f"{filename}: no override columns. Use the columns 5 Key, Quarter, Override price, or one "
+                             f"column per forecast quarter ({', '.join(res['forecast'])}).")
+        for r in table[1:]:
+            if len(r) <= kcol or not str(r[kcol] or "").strip():
+                continue
+            for i, q in cols.items():
+                v = r[i] if i < len(r) else None
+                if v is not None and str(v).strip() != "":
+                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v})
+        return out
+
+    def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
+        v = self.view(cycle, **{**kw, "offset": 0, "limit": 200})
+        total = v["total"]
+        rows = []
+        off = 0
+        while off < total:
+            rows += self.view(cycle, **{**kw, "offset": off, "limit": 200})["rows"]
+            off += 200
+        qs, nh = v["quarters"], len(v["actualised"])
+        head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",
+                "New / Existing", "Spend last 4 quarters (EUR)", "Exceptions"]
+        head += [f"{q} Actual price" for q in qs[:nh]]
+        head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]
+        head += [f"{q} Override price" for q in qs[nh:]]
+        out = []
+        for r in rows:
+            out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],
+                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"],
+                        ", ".join(EXCEPTIONS[f] for f in r["flags"]),
+                        *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],
+                        *["" if x is None else x for x in r["override"][nh:]]])
+        return head, out
+
+
+def _norm(h) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(h or "").lower()).strip()
+
+
+def _read_table(filename: str, raw: bytes) -> list[list]:
+    if filename.lower().endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+        try:
+            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        except Exception as e:  # noqa: BLE001
+            raise InputError(f"{filename}: could not open as an Excel workbook.") from e
+        found: list[list] = []
+        for ws in wb.worksheets:                 # the sheet with a 5 Key column (a download also has an 'About' sheet)
+            rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            rows = [r for r in rows if any(c not in (None, "") for c in r)]
+            if rows and any(_norm(h) in ("5 key", "key", "5key") for h in rows[0]):
+                found = rows
+                break
+        wb.close()
+        return found
+    text = raw.decode("utf-8-sig", errors="replace")
+    first = text.splitlines()[0] if text else ""
+    delim = "\\t" if "\\t" in first else ";" if first.count(";") > first.count(",") else ","
+    return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+`,t=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the
+Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""
+
+COUNTRY_CURRENCY = {
+    # euro area
+    "austria": "EUR", "belgium": "EUR", "croatia": "EUR", "cyprus": "EUR", "estonia": "EUR", "finland": "EUR",
+    "france": "EUR", "germany": "EUR", "greece": "EUR", "ireland": "EUR", "italy": "EUR", "latvia": "EUR",
+    "lithuania": "EUR", "luxembourg": "EUR", "malta": "EUR", "netherlands": "EUR", "the netherlands": "EUR",
+    "portugal": "EUR", "slovakia": "EUR", "slovenia": "EUR", "spain": "EUR", "montenegro": "EUR", "kosovo": "EUR",
+    # rest of Europe
+    "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "england": "GBP", "switzerland": "CHF",
+    "norway": "NOK", "sweden": "SEK", "denmark": "DKK", "iceland": "ISK", "poland": "PLN", "czech republic": "CZK",
+    "czechia": "CZK", "hungary": "HUF", "romania": "RON", "bulgaria": "BGN", "serbia": "RSD", "bosnia and herzegovina": "BAM",
+    "north macedonia": "MKD", "albania": "ALL", "moldova": "MDL", "ukraine": "UAH", "belarus": "BYN", "russia": "RUB",
+    "russian federation": "RUB", "turkey": "TRY", "turkiye": "TRY", "türkiye": "TRY", "georgia": "GEL",
+    "armenia": "AMD", "azerbaijan": "AZN", "kazakhstan": "KZT", "uzbekistan": "UZS",
+    # Americas
+    "united states": "USD", "united states of america": "USD", "usa": "USD", "us": "USD", "canada": "CAD",
+    "mexico": "MXN", "brazil": "BRL", "argentina": "ARS", "chile": "CLP", "colombia": "COP", "peru": "PEN",
+    "ecuador": "USD", "bolivia": "BOB", "paraguay": "PYG", "uruguay": "UYU", "venezuela": "VES",
+    "guatemala": "GTQ", "costa rica": "CRC", "panama": "PAB", "honduras": "HNL", "nicaragua": "NIO",
+    "el salvador": "USD", "dominican republic": "DOP", "jamaica": "JMD", "trinidad and tobago": "TTD",
+    "puerto rico": "USD", "cuba": "CUP", "haiti": "HTG",
+    # Middle East and Africa
+    "united arab emirates": "AED", "uae": "AED", "saudi arabia": "SAR", "qatar": "QAR", "kuwait": "KWD",
+    "bahrain": "BHD", "oman": "OMR", "jordan": "JOD", "lebanon": "LBP", "israel": "ILS", "iraq": "IQD",
+    "iran": "IRR", "egypt": "EGP", "morocco": "MAD", "algeria": "DZD", "tunisia": "TND", "libya": "LYD",
+    "nigeria": "NGN", "ghana": "GHS", "ivory coast": "XOF", "cote d'ivoire": "XOF", "côte d'ivoire": "XOF",
+    "senegal": "XOF", "mali": "XOF", "burkina faso": "XOF", "benin": "XOF", "togo": "XOF", "niger": "XOF",
+    "cameroon": "XAF", "gabon": "XAF", "congo": "XAF", "chad": "XAF", "democratic republic of the congo": "CDF",
+    "kenya": "KES", "uganda": "UGX", "tanzania": "TZS", "rwanda": "RWF", "ethiopia": "ETB", "south africa": "ZAR",
+    "namibia": "NAD", "botswana": "BWP", "zambia": "ZMW", "zimbabwe": "ZWL", "mozambique": "MZN", "angola": "AOA",
+    "madagascar": "MGA", "mauritius": "MUR", "sudan": "SDG",
+    # Asia Pacific
+    "china": "CNY", "hong kong": "HKD", "taiwan": "TWD", "japan": "JPY", "south korea": "KRW", "korea": "KRW",
+    "india": "INR", "pakistan": "PKR", "bangladesh": "BDT", "sri lanka": "LKR", "nepal": "NPR",
+    "indonesia": "IDR", "malaysia": "MYR", "singapore": "SGD", "thailand": "THB", "vietnam": "VND", "viet nam": "VND",
+    "philippines": "PHP", "myanmar": "MMK", "cambodia": "KHR", "laos": "LAK", "mongolia": "MNT",
+    "australia": "AUD", "new zealand": "NZD", "papua new guinea": "PGK", "fiji": "FJD",
+}
+
+
+def currency_of(country: str | None) -> str | None:
+    return COUNTRY_CURRENCY.get((country or "").strip().lower())
+`,n=`"""PostgreSQL storage for the planning workspace.
 
 Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads
 stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a
@@ -150,7 +678,7 @@ class PostgresStore:
 
     def read_log(self, name: str) -> list[dict]:
         return list(self.logs.get(name, []))
-`,t=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
+`,r=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
 
 Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as
 "0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.
@@ -292,7 +820,7 @@ def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:
     if not out:
         raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")
     return out
-`,n=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
+`,i=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
 
 Tables:
 
@@ -301,7 +829,9 @@ Tables:
     five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
-    fx_key      Exchange rates          cycle, key -> one rate set per rate type
+    volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)
+    fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
+    fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
 
 Loading (\`load_file\`):
@@ -314,8 +844,19 @@ Loading (\`load_file\`):
 - a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing
   master rows are never overwritten by it).
 
-Exchange rates at 5 Key level repeat a few hundred patterns across 100k+ keys, so each pattern is stored once
-(fx_rates) and every key points at its patterns (fx_key).
+Exchange rates at 5 Key level are calculated from the currency rates (\`calc_fx_key\`), per cycle, after every load
+of exchange rates, sites or 5 Keys. A key's local currency (LC) is its site's currency, else the currency of the
+site's country (app/currencies.py), else its order currency (OC):
+
+    End Rate to LC  = 1 if OC = LC, else END EUR[LC] / END EUR[OC]
+    LC to EUR       = 1 / AVG EUR[LC]
+    OC to EUR       = End Rate to LC x LC to EUR
+    OC to EUR (w/o triangulation) = 1 / AVG EUR[OC]
+    (rates are units of currency per 1 EUR; a division by zero gives 0)
+
+They repeat a few hundred patterns across 100k+ keys (one per OC / LC pair), so each pattern is stored once
+(fx_rates) and every key points at its patterns (fx_key). The large exchange-rates-at-5-Key-level file is no longer
+needed and is skipped if loaded.
 
 Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of
 the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....
@@ -337,7 +878,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 2
 SCHEMA = {
-    "site": ("Site master", "master", ["site_code", "name", "country", "bu"]),
+    "site": ("Site master", "master", ["site_code", "name", "country", "bu", "currency"]),
     "gli": ("GLI / FG master", "master",
             ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",
              "interspec_description"]),
@@ -348,16 +889,21 @@ SCHEMA = {
     "actuals": ("Actuals", "transaction",
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
-    "fx_key": ("Exchange rates (5 Key level)", "transaction",
+    "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),
+    "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
+    "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "fx_key": "key"}
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "fx_key": "key",
+      "fx_currency": "currency"}
+RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
 NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
 SKIPPED_SHEETS = {"mapping", "sheet 1"}
-MODES = ("full", "incremental")
+MODES = ("auto", "full", "incremental")
+FULL_SHARE = 0.95   # a file holding at least this share of the stored codes is a full extract
 
 
 class LoadError(Exception):
@@ -444,7 +990,11 @@ class _Sql:
 
 class MasterDB:
     def __init__(self, path: Path | None = None, url: str | None = None):
-        self.lock = threading.RLock()
+        self.decision = ""                     # how the last write was done, for the load log
+        self.lock = threading.RLock()          # writes: one at a time, on self.conn
+        self.read_lock = threading.Lock()      # reads use their own connection, so a long load never blocks the screen
+        self._local = threading.local()
+        self.path, self.url = path, url
         if url:
             import psycopg
             self.conn = psycopg.connect(url, autocommit=True)
@@ -455,7 +1005,20 @@ class MasterDB:
             self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.kind = "sqlite"
+        self._reader = None
         self._ddl()
+
+    def _read_conn(self):
+        """SQLite: one connection per thread (WAL lets them read while a load writes). PostgreSQL: one shared reader."""
+        if self.kind == "sqlite":
+            c = getattr(self._local, "conn", None)
+            if c is None:
+                c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)
+            return c
+        if self._reader is None:
+            import psycopg
+            self._reader = psycopg.connect(self.url, autocommit=True)
+        return self._reader
 
     @contextmanager
     def tx(self):
@@ -468,14 +1031,23 @@ class MasterDB:
                     yield _Sql(cur, "postgres")
 
     def _q(self, sql: str, args=()) -> list[tuple]:
-        with self.tx() as s:
-            return s.ex(sql, args).fetchall()
+        if self.kind == "sqlite":
+            cur = self._read_conn().cursor()
+            try:
+                return _Sql(cur, "sqlite").ex(sql, args).fetchall()
+            finally:
+                cur.close()
+        with self.read_lock, self._read_conn().cursor() as cur:
+            return _Sql(cur, "postgres").ex(sql, args).fetchall()
 
     def _ddl(self) -> None:
         with self.tx() as s:
             s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")
             v = s.ex("SELECT version FROM md_meta").fetchone()
-            if v is not None and v[0] != SCHEMA_VERSION:       # an older layout: start again (data is reloaded from files)
+            # the first layout had no version row: tables without one are old too
+            had_tables = s.ex("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'md_tables'" if self.kind == "sqlite"
+                              else "SELECT 1 FROM information_schema.tables WHERE table_name = 'md_tables'").fetchone()
+            if (v is not None and v[0] != SCHEMA_VERSION) or (v is None and had_tables):   # older layout: start again (files are reloaded)
                 for name in [*SCHEMA, "tables"]:
                     s.ex(f"DROP TABLE IF EXISTS md_{name}")
                 s.ex("DELETE FROM md_meta")
@@ -486,8 +1058,16 @@ class MasterDB:
             for name, (_, _, cols) in SCHEMA.items():
                 coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
                 s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
+                have = ({r[1] for r in s.ex(f"PRAGMA table_info(md_{name})").fetchall()} if self.kind == "sqlite" else
+                        {r[0] for r in s.ex("SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                                            (f"md_{name}",)).fetchall()})
+                for c in cols:   # columns added since the table was made (e.g. the site's currency)
+                    if c not in have:
+                        s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
+                         ("volume", "cycle, key"), ("volume", "key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -500,9 +1080,11 @@ class MasterDB:
         cols = SCHEMA[name][2]
         scoped = "cycle" in cols
         if scoped and not cycle:
-            raise LoadError(f"{SCHEMA[name][0]} is loaded for one cycle: pick the cycle first.")
+            raise LoadError(f"{SCHEMA[name][0]} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
         where, args = (" WHERE cycle = ?", (cycle,)) if scoped else ("", ())
         with self.tx() as s:
+            if mode == "auto":
+                mode, self.decision = self._decide(s, name, rows, where, args)
             if mode == "full":
                 s.ex(f"DELETE FROM md_{name}{where}", args)
             else:
@@ -515,6 +1097,22 @@ class MasterDB:
             s.insert(f"md_{name}", cols, rows)
             self._count(s, name, source, mode)
         return len(rows)
+
+    def _decide(self, s: _Sql, name: str, rows: list[tuple], where: str, args) -> tuple[str, str]:
+        """Full or incremental, worked out from the file: a file that holds (nearly) every stored code is a full
+        extract, so codes missing from it are removed; a smaller file only adds and updates."""
+        k = SCHEMA[name][2].index(NK[name])
+        stored = {r[0] for r in s.ex(f"SELECT DISTINCT {NK[name]} FROM md_{name}{where}", args).fetchall()}
+        if not stored:
+            return "full", "first load"
+        in_file = {r[k] for r in rows}
+        both = len(stored & in_file)
+        if both >= FULL_SHARE * len(stored):
+            gone = len(stored) - both
+            return "full", (f"full load: the file holds {both:,} of the {len(stored):,} stored codes"
+                            + (f"; {gone:,} not in the file were removed" if gone else ""))
+        return "incremental", (f"update: the file holds {len(in_file):,} codes ({len(in_file - stored):,} new); "
+                               f"the other {len(stored) - both:,} stored codes were kept")
 
     def add_missing(self, name: str, rows: list[tuple], source: str) -> int:
         """Adds rows whose code is not in the table yet; never changes an existing row."""
@@ -544,7 +1142,7 @@ class MasterDB:
     # ----- reading -----
     def cycles(self) -> list[str]:
         out: set[str] = set()
-        for t in ("actuals", "cpe", "fx_key"):
+        for t in ("actuals", "cpe", "volume", "fx_currency", "fx_key"):
             out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
         return sorted(out, key=_ckey)
 
@@ -643,10 +1241,10 @@ class MasterDB:
         check("Every key with a CPE price is in the 5 Key master", ["cpe", "five_key"],
               "FROM md_cpe c WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = c.key)", "c.key",
               "CPE prices on unknown keys are never used.")
-        check("Every key with actuals or a CPE price has exchange rates", ["fx_key", "five_key"],
-              "FROM (SELECT key FROM md_actuals UNION SELECT key FROM md_cpe) u "
-              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.key = u.key)", "u.key",
-              "Without rates the key cannot be shown in EUR.")
+        check("Every key with actuals or a CPE price has exchange rates for that cycle", ["fx_key", "five_key"],
+              "FROM (SELECT cycle, key FROM md_actuals UNION SELECT cycle, key FROM md_cpe) u "
+              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.cycle = u.cycle AND f.key = u.key)",
+              "u.cycle || ': ' || u.key", "Without rates for the cycle the key cannot be shown in EUR.")
         check("Every 5 Key has a buyer", ["five_key"],
               "FROM md_five_key k WHERE k.buyer IS NULL OR k.buyer = ''", "k.key",
               "Lines without a buyer do not appear in anyone's cockpit.")
@@ -687,7 +1285,7 @@ class Job:
 
     def start(self, db: MasterDB, files: list[tuple[str, Path]], mode: str, cycle: str | None) -> dict:
         if mode not in MODES:
-            raise LoadError("Pick a full or an incremental load.")
+            raise LoadError(f"Unknown load type '{mode}'.")
         with self.lock:
             if self.state["running"]:
                 raise LoadError("A load is already running. Wait for it to finish.")
@@ -697,8 +1295,11 @@ class Job:
 
     def _run(self, db, files, mode, cycle) -> None:
         try:
+            changed: set[str] = set()
             for name, path in files:
-                load_file(db, name, path, mode, cycle, self.say)
+                changed |= set(load_file(db, name, path, mode, cycle, self.say))
+            if changed & FX_INPUTS:
+                recalc_fx(db, self.say)
             self.say("Done.")
         except Exception as e:  # noqa: BLE001
             with self.lock:
@@ -718,20 +1319,25 @@ def _open(path: Path):
         raise LoadError(f"Could not open as an Excel workbook ({type(e).__name__}).") from e
 
 
-def load_file(db: MasterDB, filename: str, path: Path, mode: str = "full", cycle: str | None = None, say=print) -> list[str]:
+def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle: str | None = None, say=print) -> list[str]:
     """Works out what each sheet is from its headers and loads it. Returns the tables written."""
     cycle = cycle_name(cycle) if cycle else None
     wb = _open(path)
     done: list[str] = []
     sheets = {s.lower(): s for s in wb.sheetnames}
-    how = "full load" if mode == "full" else "incremental load"
+    how = {"full": " (full load)", "incremental": " (update)"}.get(mode, "")
     found = []
     for low, real in sheets.items():
         if low in SKIPPED_SHEETS and "5 key - new" in sheets:
             say(f"{filename}: skipped sheet '{real}' (original codes / code mapping, not needed).")
             continue
         it = wb[real].iter_rows(values_only=True)
-        kind = _detect(low, [next(it, ()) for _ in range(2)])
+        kind = _detect(low, [next(it, ()) for _ in range(2)], filename)
+        if kind == "fx":
+            say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "
+                "not needed. Skipped.")
+            done.append("skipped")
+            continue
         if kind is None:
             say(f"{filename}: sheet '{real}' not recognised, skipped.")
         else:
@@ -740,22 +1346,25 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "full", cycle
     for _, real, kind in sorted(found):
         rows = wb[real].iter_rows(values_only=True)
         head = [next(rows, ()) for _ in range(2)]
-        table = "fx_key" if kind == "fx" else kind
+        table = kind
         scoped = "cycle" in SCHEMA[table][2]
-        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]} ({how}{f', cycle {cycle}' if scoped and cycle else ''})…")
+        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
+        db.decision = ""
         n = READERS[kind](db, head, rows, filename, mode, cycle, say)
-        say(f"{filename}: {n:,} rows {'loaded' if mode == 'full' else 'added or updated'} ({time.time() - t0:.0f} s).")
+        say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")
         done.append(table)
     wb.close()
+    done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
-        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE or Exchange rate file.")
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume or Exchange rate file.")
     return done
 
 
-def _detect(sheet: str, head: list[tuple]) -> str | None:
+def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
     h0 = [_norm(x) for x in head[0]]
     h1 = [_norm(x) for x in head[1]] if len(head) > 1 else []
+    is_q = lambda xs: any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in xs)  # noqa: E731
     if sheet == "5 key - new" or (h0[:1] == ["5 key"] and "gli code" in h0):
         return "five_key"
     if "code" in h0 and "interspec code" in h0:
@@ -766,8 +1375,16 @@ def _detect(sheet: str, head: list[tuple]) -> str | None:
         return "actuals"
     if "oc price" in h0 and "network" in h1:
         return "cpe"
+    if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h0):
+        return "fx_currency"
+    # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns
+    # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume
+    if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
+        return "volume"
+    if is_q(h0) and ("volume" in sheet or "volume" in filename.lower()):
+        return "volume"
     if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h1):
-        return "fx"
+        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
     return None
 
 
@@ -780,7 +1397,7 @@ def _cols(header: tuple) -> dict[str, list[int]]:
 
 def _need_cycle(cycle, what):
     if not cycle:
-        raise LoadError(f"{what} is loaded for one cycle: pick the cycle on the load screen.")
+        raise LoadError(f"{what} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
     return cycle
 
 
@@ -793,7 +1410,8 @@ def _read_site(db, head, rows, src, mode, cycle, say):
         if not code or code in seen or _is_total(r[0]):
             continue
         seen.add(code)
-        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu")))
+        ccy = get(r, "currency") or get(r, "local currency") or get(r, "lc")
+        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu"), ccy.upper()))
     return db.write("site", out, src, mode)
 
 
@@ -843,12 +1461,36 @@ def _read_five_key(db, head, rows, src, mode, cycle, say):
     n = db.write("five_key", out, src, mode)
     # the masters this file implies: add the sites and GLIs that are not there yet
     f = {k: names.index(k) for k in names}
-    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]]) for r in out]
+    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]], "") for r in out]
     glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]
     ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)
     if ns or ng:
         say(f"{src}: added {ns:,} new sites to the Site master and {ng:,} new GLIs to the GLI / FG master.")
     return n
+
+
+def _read_volume(db, head, rows, src, mode, cycle, say):
+    """Forecast volume per 5 Key and quarter (year columns are ignored); zero quarters are not stored."""
+    in_file = cycle_name(head[0][0]) if head[0] and _norm(head[0][0]).endswith("cycle") else None
+    if cycle and in_file and in_file != cycle:
+        raise LoadError(f"{src} holds forecast volume for {in_file}, but the current cycle is {cycle}. Load the {cycle} volume file.")
+    cycle = _need_cycle(cycle or in_file, "Forecast volume")
+    on_h0 = any(re.fullmatch(r"q[1-4] fy\\d\\d", _norm(x)) for x in head[0])
+    qrow = head[0] if on_h0 else head[1]
+    cols = [(i, quarter(q)) for i, q in enumerate(qrow) if i and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
+    out, seen = [], set()
+    for r in ([head[1]] if on_h0 else []) + list(rows):
+        if not r or not _txt(r[0]) or _is_total(r[0]) or _norm(r[0]) in ("5 key", "key"):
+            continue
+        k = _txt(r[0])
+        seen.add(k)
+        for i, q in cols:
+            v = _num(r[i]) if i < len(r) else 0.0
+            if v:
+                out.append((cycle, k, q, v))
+    if mode != "full":   # keys in the file with only zeros still clear their old volume
+        _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})
+    return db.write("volume", out, src, mode, cycle)
 
 
 def _read_actuals(db, head, rows, src, mode, cycle, say):
@@ -877,7 +1519,7 @@ def _read_actuals(db, head, rows, src, mode, cycle, say):
             if d:
                 out.append((cycle, k, q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),
                             d.get("eur_price", 0.0), d.get("eur_spend", 0.0)))
-    if mode == "incremental":   # keys in the file with only zeros still clear their old values
+    if mode != "full":   # keys in the file with only zeros still clear their old values
         _clear_keys(db, "actuals", cycle, seen - {r[1] for r in out})
     return db.write("actuals", out, src, mode, cycle)
 
@@ -895,7 +1537,7 @@ def _clear_keys(db: MasterDB, name: str, cycle: str, keys: set[str]) -> None:
 def _read_cpe(db, head, rows, src, mode, cycle, say):
     in_file = cycle_name(head[0][0]) if head[0] and _txt(head[0][0]) else None
     if cycle and in_file and in_file != cycle:
-        raise LoadError(f"{src} holds CPE prices for the {in_file} cycle, but {cycle} was picked. Pick {in_file}, or load the right file.")
+        raise LoadError(f"{src} holds CPE prices for {in_file}, but the current cycle is {cycle}. Load the {cycle} CPE file.")
     cycle = _need_cycle(cycle or in_file, "CPE")
     cols = [(i, quarter(q)) for i, q in enumerate(head[1]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
     out, seen = [], set()
@@ -907,56 +1549,92 @@ def _read_cpe(db, head, rows, src, mode, cycle, say):
             v = _num(r[i]) if i < len(r) else 0.0
             if v:
                 out.append((cycle, _txt(r[0]), q, v))
-    if mode == "incremental":
+    if mode != "full":
         _clear_keys(db, "cpe", cycle, seen - {r[1] for r in out})
     return db.write("cpe", out, src, mode, cycle)
 
 
-def _read_fx(db, head, rows, src, mode, cycle, say):
-    cyc, cols, found = "", [], []
-    for i, (cl, q) in enumerate(zip(head[0], head[1])):
-        if _txt(cl):
-            cyc = cycle_name(cl)
-            if cyc not in found:
-                found.append(cyc)
-        if i >= 2 and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):
-            cols.append((i, cyc, quarter(q)))
+def _read_fx_currency(db, head, rows, src, mode, cycle, say):
+    """Rates per currency: one row per cycle x currency x rate type (AVG EUR, END EUR, AVG USD, END USD), one column
+    per quarter (year columns are ignored). Only the rows of the cycle being loaded are read."""
+    qcols = [(i, quarter(h)) for i, h in enumerate(head[0]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(h))]
+    found: list[str] = []
+    out = []
+    for r in [head[1], *rows]:
+        if not r or len(r) < 3 or not _txt(r[0]) or not _txt(r[1]):
+            continue
+        c = cycle_name(r[0])
+        if c not in found:
+            found.append(c)
+        rt = RATE_TYPES.get(_norm(r[2]))
+        if rt is None or c != cycle:
+            continue
+        out += [(c, _txt(r[1]).upper(), rt, q, _num(r[i]) if i < len(r) else 0.0) for i, q in qcols]
     if not cycle:
-        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}: pick the cycle to load.")
-    if cycle not in found:
-        raise LoadError(f"{src} has no {cycle} cycle (it holds {', '.join(found)}).")
-    cols = [(i, q) for i, c, q in cols if c == cycle]
-    sets: dict[tuple, str] = {}
-    rates: list[tuple] = []
-    per_key: dict[str, dict[str, str]] = {}
-    for n, r in enumerate(rows, 1):
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        col = FX_TYPES.get(_txt(r[1]))
-        if col is None:
-            continue
-        vec = tuple(_num(r[i]) if i < len(r) else 0.0 for i, _ in cols)
-        sid = sets.get((col, vec))
-        if sid is None:     # the same rates always get the same id, so later loads reuse stored patterns
-            sid = f"{cycle}:{col}:{hashlib.sha1(repr(vec).encode()).hexdigest()[:12]}"
-            sets[(col, vec)] = sid
-            rates += [(sid, col, cycle, q, v) for (_, q), v in zip(cols, vec)]
-        per_key.setdefault(_txt(r[0]), {})[col] = sid
-        if n % 200000 == 0:
-            say(f"{src}: {n:,} rows read…")
-    keys = [(cycle, k, d.get("oc_to_eur", ""), d.get("oc_to_eur_no_triangulation", ""), d.get("lc_to_eur", ""),
-             d.get("end_rate_to_lc", "")) for k, d in per_key.items()]
-    db.add_rate_sets(rates)
-    say(f"{src}: {len(sets)} distinct rate patterns across {len(keys):,} keys for {cycle}.")
-    return db.write("fx_key", keys, src, mode, cycle)
+        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")
+    if not out:
+        raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")
+    return db.write("fx_currency", out, src, "full", cycle)
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "fx"]
+def _div(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
+def calc_fx_key(db: MasterDB, cycle: str) -> int:
+    """Exchange rates at 5 Key for one cycle, from the currency rates and each key's OC and LC (formulas in the
+    module docstring). Replaces the cycle's rates at 5 Key. Returns the number of keys."""
+    from app.currencies import currency_of
+    rates: dict[tuple[str, str], dict[str, float]] = {}
+    for ccy, rt, q, v in db._q("SELECT currency, rate_type, quarter, rate FROM md_fx_currency WHERE cycle = ?", (cycle,)):
+        rates.setdefault((ccy, rt), {})[q] = v or 0.0
+    qs = sorted({q for d in rates.values() for q in d}, key=_qkey)
+    rate = lambda ccy, rt, q: rates.get((ccy, rt), {}).get(q, 0.0)  # noqa: E731
+    keys = db._q("SELECT k.key, k.oc, s.currency, COALESCE(NULLIF(s.country, ''), k.country) "
+                 "FROM md_five_key k LEFT JOIN md_site s ON s.site_code = k.site_code")
+    pairs: dict[tuple[str, str], dict[str, str]] = {}
+    sets: list[tuple] = []
+    rows = []
+    for key, oc, site_ccy, country in keys:
+        oc = (oc or "").upper()
+        lc = (site_ccy or "").upper() or currency_of(country) or oc
+        ids = pairs.get((oc, lc))
+        if ids is None:
+            vecs = {
+                "end_rate_to_lc": [1.0 if oc == lc else _div(rate(lc, "END EUR", q), rate(oc, "END EUR", q)) for q in qs],
+                "lc_to_eur": [_div(1.0, rate(lc, "AVG EUR", q)) for q in qs],
+                "oc_to_eur_no_triangulation": [_div(1.0, rate(oc, "AVG EUR", q)) for q in qs],
+            }
+            vecs["oc_to_eur"] = [a * b for a, b in zip(vecs["end_rate_to_lc"], vecs["lc_to_eur"])]
+            ids = {}
+            for col, vec in vecs.items():
+                sid = f"{cycle}:{col}:{hashlib.sha1(repr(tuple(round(x, 12) for x in vec)).encode()).hexdigest()[:12]}"
+                ids[col] = sid
+                sets += [(sid, col, cycle, q, v) for q, v in zip(qs, vec)]
+            pairs[(oc, lc)] = ids
+        rows.append((cycle, key, ids["oc_to_eur"], ids["oc_to_eur_no_triangulation"], ids["lc_to_eur"], ids["end_rate_to_lc"]))
+    with db.tx() as s:
+        s.ex("DELETE FROM md_fx_rates WHERE cycle = ?", (cycle,))
+    db.add_rate_sets(sets)
+    db.write("fx_key", rows, "calculated from the exchange rates", "full", cycle)
+    return len(rows)
+
+
+def recalc_fx(db: MasterDB, say=print) -> None:
+    """Recalculates the rates at 5 Key for every cycle that has currency rates."""
+    for c in sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}, key=_ckey):
+        t0 = time.time()
+        n = calc_fx_key(db, c)
+        say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
+
+
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "fx": _read_fx}
+           "cpe": _read_cpe, "volume": _read_volume, "fx_currency": _read_fx_currency}
+FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 
-def import_file(db, filename, path, say=print, mode="full", cycle=None):   # older call shape
+def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape
     return load_file(db, filename, path, mode, cycle, say)
 
 
@@ -982,7 +1660,7 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
-`,r=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
+`,a=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
 server. The FastAPI routes in app/main.py call the same Workspace methods."""
 
 from __future__ import annotations
@@ -1048,7 +1726,7 @@ def call(op: str, args_json: str) -> str:
         return json.dumps({"ok": False, "status": 403, "error": str(e)})
     except service.DataError as e:
         return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,i=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
+`,o=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
 
 A dataset is either
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
@@ -1363,7 +2041,7 @@ def template_zip() -> bytes:
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
-`,a=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
+`,s=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
 planner edits, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
@@ -1647,7 +2325,7 @@ class Workspace:
         for c in sorted(cycles):
             st = self.cycle_state.get(c, {}).get("state")
             if st is None:
-                raise service.DataError(f"Cycle '{c}' doesn't exist. Start it on the Cycles screen first.")
+                raise service.DataError(f"Cycle '{c}' doesn't exist.")
             if st not in OPEN_FOR[kind]:
                 need = " or ".join(STATE_LABEL[s] for s in STATES if s in OPEN_FOR[kind])
                 raise Denied(f"{TABLES[name]['label']} for {c} can't change now: the cycle is {STATE_LABEL[st]}. "
@@ -1993,7 +2671,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
         "sample_removed": [key(k) for k in removed[:20]],
     }
-`,o=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
+`,c=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
 
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
@@ -2070,7 +2748,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,s=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
+`,l=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
 
 Replicates the four steps documented in docs/anaplan_logic.md:
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
@@ -2214,7 +2892,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
 
     return pd.concat(out, ignore_index=True)[OUT]
-`,c=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
+`,u=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
 
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
@@ -2259,7 +2937,7 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
 
-`,l=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
+`,d=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
 quarterly, so a quarter's volume counts from its first month.
@@ -2393,7 +3071,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
     return per_key, per_kq
-`,u=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
+`,f=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
 
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
@@ -2641,7 +3319,7 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,d=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,p=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
@@ -2892,7 +3570,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p["conversion"] = -pq * ix["idx_cc"] * vq
     p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
-`,f=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,m=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
@@ -3244,7 +3922,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
         **{c: g[c] for c in IDX_PARTS},
     })
-`,p=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,h=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -3318,7 +3996,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,m=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,g=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -3837,7 +4515,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,h=`cycle,key,quarter,index,feedstock,conversion,forex\r
+`,_=`cycle,key,quarter,index,feedstock,conversion,forex\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
@@ -6114,7 +6792,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
-`,g=`cycle,key,quarter,cpe_price_oc\r
+`,v=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -6233,21 +6911,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,_=`currency,eu_segment\r
+`,y=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,v=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,b=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,y=`category,min_dev,max_dev\r
+`,x=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,b=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,S=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -7400,7 +8078,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,x=`cycle,key,quarter,forecast_volume\r
+`,C=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -9585,7 +10263,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,S=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,w=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -9874,12 +10552,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,C=`category,percentage\r
+`,T=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,w=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,E=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -9958,12 +10636,12 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,T=`cycle,key,quarter,override_price_oc\r
+`,D=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,E=`key,quarter,price_oc,volume,source,gli_type\r
+`,O=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -10900,7 +11578,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,D=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,k=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -10931,10 +11609,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let O=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,k=O,A=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/db.py":e,"../../../backend/app/excel.py":t,"../../../backend/app/master.py":n,"../../../backend/app/rpc.py":r,"../../../backend/app/service.py":i,"../../../backend/app/workspace.py":a,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":o,"../../../backend/engine/forecast.py":s,"../../../backend/engine/fx.py":c,"../../../backend/engine/gli.py":l,"../../../backend/engine/impacts.py":u,"../../../backend/engine/nmci_breakdown.py":d,"../../../backend/engine/pipeline.py":f,"../../../backend/engine/wap.py":p}),j=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":m,"../../../samples/beverages/cost_model_index.csv":h,"../../../samples/beverages/cpe_prices.csv":g,"../../../samples/beverages/currencies.csv":_,"../../../samples/beverages/cycles.csv":v,"../../../samples/beverages/deviation_bands.csv":y,"../../../samples/beverages/embedded_exposure.csv":b,"../../../samples/beverages/forecast_volume.csv":x,"../../../samples/beverages/fx.csv":S,"../../../samples/beverages/gli_parameters.csv":C,"../../../samples/beverages/keys.csv":w,"../../../samples/beverages/overrides.csv":T,"../../../samples/beverages/snapshot_first_cycle.csv":E,"../../../samples/beverages/validation_limits.csv":D}),M=e=>self.postMessage(e),N=null,P=async()=>{M({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let A=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,j=A,M=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/master.py":i,"../../../backend/app/rpc.py":a,"../../../backend/app/service.py":o,"../../../backend/app/workspace.py":s,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":c,"../../../backend/engine/forecast.py":l,"../../../backend/engine/fx.py":u,"../../../backend/engine/gli.py":d,"../../../backend/engine/impacts.py":f,"../../../backend/engine/nmci_breakdown.py":p,"../../../backend/engine/pipeline.py":m,"../../../backend/engine/wap.py":h}),N=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":g,"../../../samples/beverages/cost_model_index.csv":_,"../../../samples/beverages/cpe_prices.csv":v,"../../../samples/beverages/currencies.csv":y,"../../../samples/beverages/cycles.csv":b,"../../../samples/beverages/deviation_bands.csv":x,"../../../samples/beverages/embedded_exposure.csv":S,"../../../samples/beverages/forecast_volume.csv":C,"../../../samples/beverages/fx.csv":w,"../../../samples/beverages/gli_parameters.csv":T,"../../../samples/beverages/keys.csv":E,"../../../samples/beverages/overrides.csv":D,"../../../samples/beverages/snapshot_first_cycle.csv":O,"../../../samples/beverages/validation_limits.csv":k}),P=e=>self.postMessage(e),F=null,I=async()=>{P({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${k}pyodide.mjs`)).loadPyodide({indexURL:k,stdLibURL:`${O}python_stdlib.zip`,packageBaseUrl:O});M({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),M({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(A).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(A).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(j,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${j}pyodide.mjs`)).loadPyodide({indexURL:j,stdLibURL:`${A}python_stdlib.zip`,packageBaseUrl:A});P({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),P({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(M).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(M).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(N,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),N=e.globals.get(`_call`),M({type:`ready`})},F=(()=>{try{return new URL(O).host}catch{return O}})(),I=Promise.race([P(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${F}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw M({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${F}`:t}),e});self.addEventListener(`error`,e=>M({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await I;let e=performance.now(),i=JSON.parse(N(n,JSON.stringify(r??{})));M({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){M({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),F=e.globals.get(`_call`),P({type:`ready`})},L=(()=>{try{return new URL(A).host}catch{return A}})(),R=Promise.race([I(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${L}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw P({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${L}`:t}),e});self.addEventListener(`error`,e=>P({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await R;let e=performance.now(),i=JSON.parse(F(n,JSON.stringify(r??{})));P({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){P({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
@@ -363,8 +363,15 @@ def _master_open(m):
 def master_tables():
     db, job = master()
     planning = [c["cycle"] for c in ws().info()["cycles"]]
-    return {"tables": db.tables(), "job": job.status(), "checks": db.checks(), "summary": db.summary(),
+    return {"tables": db.tables(), "job": job.status(), "summary": db.summary(), "current_cycle": current_cycle(),
             "cycles": sorted(set(planning) | set(db.cycles()), key=__import__("app.master", fromlist=["_ckey"])._ckey)}
+
+
+def current_cycle() -> str | None:
+    """The cycle transaction data is loaded into: the latest one that is not closed."""
+    cs = [c for c in ws().info()["cycles"] if not c.get("snapshot_only")]
+    live = [c for c in cs if c["state"] != "closed"]
+    return live[-1]["cycle"] if live else None
 
 
 @app.get("/api/master/job")
@@ -373,9 +380,10 @@ def master_job():
 
 
 @app.post("/api/master/import")
-async def master_import(files: list[UploadFile] = File(...), mode: str = Form("full"), cycle: str = Form("")):
-    """Workbooks (.xlsx); `mode` full or incremental, `cycle` for transaction data. Saved to temporary files, then read
-    in the background; poll /api/master/job."""
+async def master_import(files: list[UploadFile] = File(...), mode: str = Form("auto"), cycle: str = Form("")):
+    """Workbooks (.xlsx). The app works out full or incremental per table (`mode` can force one), and transaction data
+    goes to the current cycle unless `cycle` names another. Saved to temporary files, then read in the background;
+    poll /api/master/job."""
     import tempfile
     from app import master as m
     db, job = master()
@@ -394,7 +402,7 @@ async def master_import(files: list[UploadFile] = File(...), mode: str = Form("f
                         raise HTTPException(413, f"{name} is larger than 400 MB.")
                     out.write(chunk)
             saved.append((name, Path(tmp)))
-        return job.start(db, saved, mode, cycle.strip() or None)
+        return job.start(db, saved, mode, cycle.strip() or current_cycle())
     except (HTTPException, m.ImportError_) as e:
         for _, p in saved:
             p.unlink(missing_ok=True)
@@ -424,6 +432,114 @@ def master_download(name: str, format: Literal["xlsx", "csv"] = "csv", cycle: st
                     headers={"Content-Disposition": f'attachment; filename="{name}{"-" + cycle if cycle else ""}.xlsx"'})
 
 
+# ---------- buyer input (Buyer's Cockpit) at 5 Key level, on the database tables above ----------
+def cockpit():
+    from app.cockpit import Cockpit
+    db = master()[0]
+    with _md_lock:
+        if _md.get("cockpit_db") is not db:
+            _md["cockpit"], _md["cockpit_db"] = Cockpit(db), db
+        return _md["cockpit"]
+
+
+def _cockpit_args(f: dict) -> dict:
+    from app.cockpit import FILTERS
+    return {"filters": {k: f.get(k, "") for k in FILTERS}, "q": f.get("q", ""), "exception": f.get("exception", ""),
+            "source": f.get("source", ""), "tier": f.get("tier", ""), "status": f.get("status", ""),
+            "sort": f.get("sort", "spend"), "qoq_limit": float(f.get("qoq_limit") or 0.10),
+            "coc_limit": float(f.get("coc_limit") or 0.10)}
+
+
+def _cycle_editable(cycle: str) -> tuple[bool, str]:
+    st = ws().cycle_state.get(cycle, {}).get("state")
+    if st and st != "open":
+        return False, f"{cycle} is {st}: override prices can change only while a cycle is open."
+    return True, ""
+
+
+@app.get("/api/cockpit")
+def cockpit_cycles():
+    c = cockpit()
+    cyc = c.cycles()
+    return {"cycles": [{"cycle": x, "editable": _cycle_editable(x)[0], "why": _cycle_editable(x)[1]} for x in cyc],
+            "keys": master()[0].summary().get("keys", 0)}
+
+
+@app.get("/api/cockpit/{cycle}")
+def cockpit_view(cycle: str, request: Request, offset: int = 0, limit: int = 50):
+    from app.cockpit import InputError
+    try:
+        out = cockpit().view(cycle, **_cockpit_args(dict(request.query_params)), offset=offset, limit=limit)
+    except InputError as e:
+        raise HTTPException(404, str(e)) from e
+    out["editable"], out["why"] = _cycle_editable(cycle)
+    return out
+
+
+@app.get("/api/cockpit/{cycle}/key")
+def cockpit_key(cycle: str, key: str):
+    from app.cockpit import InputError
+    try:
+        return cockpit().key_detail(cycle, key)
+    except InputError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+def _save_overrides(cycle: str, rows: list[dict], reason: str, user: str) -> dict:
+    from app.cockpit import InputError
+    ok, why = _cycle_editable(cycle)
+    if not ok:
+        raise HTTPException(403, why)
+    try:
+        changes = cockpit().save_overrides(cycle, rows, reason, user)
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
+    for ch in changes:
+        ws()._audit(user, "admin", "edit" if ch["old"] is not None and ch["new"] is not None else
+                    "add_row" if ch["new"] is not None else "delete_row",
+                    table="override_price", cycle=cycle, row={"key": ch["key"], "quarter": ch["quarter"]},
+                    changes={"override_price_oc": {"old": ch["old"], "new": ch["new"]}}, reason=reason.strip())
+    return {"ok": True, "changed": len(changes)}
+
+
+@app.post("/api/cockpit/{cycle}/overrides")
+def cockpit_save(cycle: str, body: dict = Body(...), x_user: str = Header("unknown")):
+    return _save_overrides(cycle, body.get("rows") or [], body.get("reason", ""), x_user)
+
+
+@app.post("/api/cockpit/{cycle}/upload")
+async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str = Form(""), x_user: str = Header("unknown")):
+    from app.cockpit import InputError
+    raw = await file.read()
+    if len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(413, "The file is larger than 50 MB.")
+    try:
+        rows = cockpit().parse_upload(cycle, file.filename or "upload.csv", raw)
+    except InputError as e:
+        raise HTTPException(400, str(e)) from e
+    if not rows:
+        raise HTTPException(400, "The file has no override prices.")
+    out = _save_overrides(cycle, rows, reason, x_user)
+    return {**out, "read": len(rows)}
+
+
+@app.get("/api/download/cockpit/{cycle}")
+def cockpit_download(cycle: str, request: Request, format: Fmt = "xlsx"):
+    import pandas as pd
+    from app.cockpit import InputError
+    args = {k: v for k, v in dict(request.query_params).items() if k != "format"}
+    try:
+        head, rows = cockpit().export_rows(cycle, **_cockpit_args(args))
+    except InputError as e:
+        raise HTTPException(404, str(e)) from e
+    from app.workspace import now
+    notes = [("Contents", f"Buyer input, cycle {cycle}: forecast price, source and override price by 5 Key and quarter"),
+             ("Downloaded", now()),
+             ("Loading overrides", "Fill the 'Override price' columns (empty = no override) and load this file with "
+                                   "'Upload overrides' on the Buyer input screen. Keep the 5 Key column and headers.")]
+    return _send({"Buyer input": pd.DataFrame(rows, columns=head)}, f"buyer-input-{cycle}", format, notes)
+
+
 @app.get("/api/download/audit")
 def download_audit(format: Fmt = "xlsx", table: str | None = None, cycle: str | None = None):
     import pandas as pd
@@ -451,5 +567,16 @@ WEB = Path(__file__).resolve().parent / "web"
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("font/woff2", ".woff2")
+class _Web(StaticFiles):
+    """The page itself is always re-checked, so the browser shows a new version as soon as the app is updated
+    (the scripts it loads have a new name on every build, so they can be cached)."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        if r.headers.get("content-type", "").startswith("text/html"):
+            r.headers["Cache-Control"] = "no-cache"
+        return r
+
+
 if (WEB / "index.html").exists():  # mounted last, so every /api route above wins
-    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
+    app.mount("/", _Web(directory=WEB, html=True), name="web")

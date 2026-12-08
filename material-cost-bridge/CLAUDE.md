@@ -21,11 +21,16 @@ Key = Material Code · Site Code · UOM · Payment Term · Org Currency. FY = Ja
 The engine was checked against the owner's Anaplan blueprint export (line items + formulas); the export itself is client
 material and is not stored in the repo. Findings and open decisions: `docs/anaplan_logic.md`.
 
-**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. Built: cycle workflow (Open → Locked → Closed; no
+**Planning (Dec 2026):** the owner wants an end-to-end Anaplan replacement. The Cycles screen was removed (owner: it gave no information); cycle states stay in the code. Built: cycle workflow (Open → Locked → Closed; no
 approvals, as in Anaplan), file loads with checks and preview, buyer input, audit log (`backend/app/workspace.py`, screens in
-`frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, FX at 5 Key per cycle) live in their own
-database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or PostgreSQL), loaded on the Data screen (full or
-incremental; transaction data per cycle; a 5 Key load adds missing sites and GLIs). The owner wants no Anaplan wording
+`frontend/src/pages/`). Master and transaction data at 5 Key level (Site, GLI, 5 Key; actuals, CPE, forecast volume, FX per cycle) live in their own
+database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or PostgreSQL), loaded on the Data screen (the app decides full or
+incremental; transaction data goes to the current cycle; a 5 Key load adds missing sites and GLIs; exchange rates at 5 Key
+are calculated from the per-currency rate file, not loaded; "w/o triangulation" = 1 / AVG EUR[OC] is an assumption to confirm).
+Buyer input (Buyer's Cockpit, `app/cockpit.py`) reads those tables: price per 5 Key and quarter by precedence Override → CPE →
+Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (not yet
+read by the calculation or Bridge). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
+are to be removed). The owner wants no Anaplan wording
 or module numbers on screen; the calculations do not use them yet (they still run on the demo inputs). Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
 JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in and no roles for now (owner's choice): everyone may do everything; a name box labels audit entries. Role rules stay in the code behind `ENFORCE_ROLES` for when sign-in arrives. The demo build runs the backend's Python in the browser
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
@@ -38,7 +43,7 @@ line-by-line validation. Reports: cost bridge, summary of all three comparisons,
 forecast by quarter. **Cost models are removed for now** (owner's choice): their result is a transaction input,
 `cost_model_index` (cycle × 5 Key × quarter: QoQ index plus optional feedstock / conversion / forex parts); a key with a
 row counts as having a cost model. Still to do (owner's next scope): master / transaction data as a toggle on top
-instead of the side panel, no checks shown before the cycle, buyer input at 5 Key level like the Anaplan screen.
+instead of the side panel, no checks shown before the cycle; buyer input at 5 Key level is in phase 1 (see above).
 
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
 agreed bridge logic (`agg()` and `bridge()` functions), a waterfall chart, a drill-down table and CSV

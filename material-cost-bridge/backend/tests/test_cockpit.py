@@ -1,0 +1,140 @@
+"""Buyer input at 5 Key level: price precedence, exceptions, overrides and file uploads (made-up values only)."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from app import master as m
+from app.cockpit import Cockpit, InputError
+
+K1, K2, K3 = "G1-S1-KG-DDP-EUR", "G2-S1-KG-FCA-USD", "G3-S2-PC-FCA-EUR"
+
+
+def key(k, buyer, cls):
+    g, s, u, inc, oc = k.split("-")
+    return (k, g, s, u, inc, oc, f"desc {g}", "Net A", "PT A", "PC A", inc, buyer, "", "", "BU", "Country A",
+            f"Site {s}", "Supplier 1", cls)
+
+
+@pytest.fixture
+def ck(tmp_path):
+    db = m.MasterDB(path=tmp_path / "master.sqlite")
+    db.write("five_key", [key(K1, "Buyer 1", "TOP GLI"), key(K2, "Buyer 2", "TAIL GLI"), key(K3, "Buyer 1", "TOP GLI")],
+             "t", "full")
+    # Aug-26: actuals to FY26-Q2; Oct-26: actuals to FY26-Q3
+    db.write("actuals", [("Aug-26", K1, "FY26-Q2", 10, 5.0, 50, 5.0, 50)], "t", "full", "Aug-26")
+    db.write("cpe", [("Aug-26", K2, "FY26-Q4", 2.0)], "t", "full", "Aug-26")
+    db.write("actuals", [("Oct-26", K1, "FY26-Q2", 10, 5.0, 50, 5.0, 50),
+                         ("Oct-26", K1, "FY26-Q3", 10, 6.0, 60, 6.0, 60)], "t", "full", "Oct-26")
+    db.write("cpe", [("Oct-26", K1, "FY27-Q1", 9.0)], "t", "full", "Oct-26")
+    return Cockpit(db)
+
+
+def test_quarters_and_precedence(ck):
+    v = ck.view("Oct-26")
+    assert v["actualised"] == ["FY26-Q2", "FY26-Q3"]
+    assert v["forecast"] == ["FY26-Q4", "FY27-Q1", "FY27-Q2", "FY27-Q3", "FY27-Q4"]
+    rows = {r["key"]: r for r in v["rows"]}
+    r1 = rows[K1]
+    # Aug-26 forecast FY26-Q4 at 5.0 (its last actual); the previous cycle's price comes before the last actual
+    assert r1["src"] == ["Actual", "Actual", "Previous cycle", "CPE", "Previous cycle", "Previous cycle", "Previous cycle"]
+    assert r1["price"] == [5.0, 6.0, 5.0, 9.0, 5.0, 5.0, 5.0]
+    # K2 has no actuals in Oct-26; the Aug-26 CPE for FY26-Q4 carries over as the previous cycle's price
+    r2 = rows[K2]
+    assert r2["src"][2] == "Previous cycle" and r2["price"][2] == 2.0
+    assert r2["src"][3:] == ["Previous cycle"] * 4
+    assert rows[K3]["src"][2:] == ["Missing"] * 5 and "missing" in rows[K3]["flags"]
+    assert v["previous_cycle"] == "Aug-26"
+
+
+def test_exceptions_and_kpis(ck):
+    v = ck.view("Oct-26", qoq_limit=0.2)
+    r1 = next(r for r in v["rows"] if r["key"] == K1)
+    assert "qoq" in r1["flags"]                      # 5 -> 9 is +80 %
+    k = {x["name"]: x["lines"] for x in v["kpis"]}
+    assert k["Total lines"] == 3 and k["Top lines"] == 2 and k["Tail lines"] == 1
+    assert k["Existing lines"] == 1 and k["New lines"] == 2 and k["Missing price"] == 1
+    # FY27-Q1: Aug-26 had 5.0 (carried), Oct-26 has the CPE 9.0: +80 %
+    assert "coc" in r1["flags"]
+    assert ck.view("Oct-26", coc_limit=0.9)["kpis"][6]["lines"] == 0
+
+
+def test_filters_and_paging(ck):
+    v = ck.view("Oct-26", filters={"buyer": "Buyer 1"})
+    assert v["total"] == 2 and {r["key"] for r in v["rows"]} == {K1, K3}
+    assert v["options"]["buyer"] == ["Buyer 1", "Buyer 2"]
+    assert ck.view("Oct-26", exception="missing")["total"] == 1
+    assert ck.view("Oct-26", source="CPE")["total"] == 1
+    assert ck.view("Oct-26", q="g2")["rows"][0]["key"] == K2
+    assert len(ck.view("Oct-26", limit=1)["rows"]) == 1
+
+
+def test_overrides_win_and_can_be_removed(ck):
+    ch = ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": "1,5"}], "supplier letter", "Ann")
+    assert ch == [{"key": K3, "quarter": "FY27-Q2", "old": None, "new": 1.5}]
+    r3 = next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K3)
+    assert r3["src"][2:] == ["Missing", "Missing", "Override", "Previous quarter", "Previous quarter"]
+    assert r3["price"][4:] == [1.5, 1.5, 1.5] and "override" in r3["flags"]
+    # same value again: nothing changes; empty: removed
+    assert ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": 1.5}], "x", "Ann") == []
+    ck.save_overrides("Oct-26", [{"key": K3, "quarter": "FY27-Q2", "price": ""}], "back", "Ann")
+    assert "override" not in next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K3)["flags"]
+
+
+def test_override_errors(ck):
+    with pytest.raises(InputError, match="reason"):
+        ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q1", "price": 1}], " ", "Ann")
+    with pytest.raises(InputError, match="not a forecast quarter"):
+        ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY26-Q3", "price": 1}], "r", "Ann")
+    with pytest.raises(InputError, match="not in the 5 Key master"):
+        ck.save_overrides("Oct-26", [{"key": "nope", "quarter": "FY27-Q1", "price": 1}], "r", "Ann")
+    with pytest.raises(InputError, match="above zero"):
+        ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q1", "price": -1}], "r", "Ann")
+
+
+def test_upload_long_and_wide(ck):
+    long = f"5 Key\tQuarter\tOverride price\n{K1}\tQ2 FY27\t7,25\n".encode()
+    assert ck.parse_upload("Oct-26", "o.txt", long) == [{"key": K1, "quarter": "Q2 FY27", "price": "7,25"}]
+    ck.save_overrides("Oct-26", ck.parse_upload("Oct-26", "o.txt", long), "file", "Ann")
+    assert next(r for r in ck.view("Oct-26")["rows"] if r["key"] == K1)["price"][4] == 7.25
+    head, rows = ck.export_rows("Oct-26")
+    assert "FY27-Q2 Override price" in head and len(rows) == 3
+    wide = ("5 Key,FY27-Q3 Forecast price,FY27-Q3 Override price\n" f"{K2},2,3.5\n").encode()
+    assert ck.parse_upload("Oct-26", "w.csv", wide) == [{"key": K2, "quarter": "FY27-Q3", "price": "3.5"}]
+
+
+def test_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("MCB_STORE", "memory")
+    from fastapi.testclient import TestClient
+    from app import main
+    main._md.clear()
+    db, _ = main.master()
+    db.write("five_key", [key(K1, "Buyer 1", "TOP GLI")], "t", "full")
+    db.write("actuals", [("Zzz-30", K1, "FY30-Q1", 1, 4.0, 4, 4.0, 4)], "t", "full", "Zzz-30")
+    c = TestClient(main.app)
+    assert c.get("/api/cockpit").json()["cycles"][0]["cycle"] == "Zzz-30"
+    v = c.get("/api/cockpit/Zzz-30?buyer=Buyer%201").json()
+    assert v["total"] == 1 and v["editable"]
+    r = c.post("/api/cockpit/Zzz-30/overrides", json={"rows": [{"key": K1, "quarter": "FY30-Q2", "price": 5}],
+                                                       "reason": "test"}, headers={"X-User": "Ann"})
+    assert r.json()["changed"] == 1
+    assert c.get("/api/audit").json()[0]["table"] == "override_price"
+    assert c.get("/api/download/cockpit/Zzz-30?format=csv").status_code == 200
+    up = c.post("/api/cockpit/Zzz-30/upload", files={"file": ("o.csv", f"5 Key,Quarter,Override price\n{K1},FY30-Q3,6\n")},
+                data={"reason": "file"})
+    assert up.json()["changed"] == 1
+    assert c.get(f"/api/cockpit/Zzz-30/key?key={K1}").json()["overrides"][0]["by"] == "Ann"
+    # the Excel download loads straight back (it has an 'About' sheet before the data)
+    import io
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(c.get("/api/download/cockpit/Zzz-30?format=xlsx").content))
+    ws = wb["Buyer input"]
+    col = [x.value for x in ws[1]].index("FY30-Q4 Override price") + 1
+    ws.cell(row=2, column=col, value="8,5")
+    buf = io.BytesIO()
+    wb.save(buf)
+    up = c.post("/api/cockpit/Zzz-30/upload", files={"file": ("b.xlsx", buf.getvalue())}, data={"reason": "file"})
+    assert up.json() == {"ok": True, "changed": 1, "read": 3}
+    main._md.clear()
