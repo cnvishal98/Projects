@@ -97,6 +97,15 @@ def test_site_actuals_cpe(db, tmp_path):
         ("Oct-26", K1, "FY26-Q4", 11.5), ("Oct-26", K2, "FY27-Q1", 3.25)}
     t = {x["name"]: x["rows"] for x in db.tables()}
     assert t["site"] == 2 and t["actuals"] == 1 and t["cpe"] == 2
+    # next cycle's CPE file adds that cycle; reloading a cycle replaces only that cycle
+    load(db, tmp_path, "cpe-dec.xlsx", book({"Sheet 1": [
+        ["Dec 26 Cycle", "OC Price", None, None, None, None, None, None],
+        ["", "Network", "PT", "PC", "Description", "Country", "Q1 FY27", "Q2 FY27"],
+        [K1, "Dairy", "Milk", "Skim - EU", "skim powder", "Country A", 12.0, 12.5]]}))
+    assert {x["name"]: x["rows"] for x in db.tables()}["cpe"] == 4
+    load(db, tmp_path, "cpe2.xlsx", CPE)
+    cyc = [x["cycle"] for x in db.page("cpe")["rows"]]
+    assert sorted(cyc) == ["Dec-26", "Dec-26", "Oct-26", "Oct-26"]
 
 
 def test_fx_stores_each_rate_pattern_once(db, tmp_path):

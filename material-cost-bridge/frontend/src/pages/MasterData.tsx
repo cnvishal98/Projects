@@ -81,7 +81,7 @@ export default function MasterDataPage() {
   return (
     <>
       <PageTitle title="Master data"
-        sub="Site, GLI / FG and 5 Key masters, actuals, CPE and exchange rates, as exported from your Anaplan pages. Load the exports before a cycle; the checks below show what is missing or does not match."
+        sub="Site, GLI / FG and 5 Key masters, actuals, CPE and exchange rates, as exported from your Anaplan pages. Everything is saved, so load a file again only when it changes in Anaplan: it replaces that table (CPE replaces only its own cycle). The checks below show what is missing or does not match."
         right={<>
           <input ref={file} type="file" multiple accept=".xlsx,.xlsm" className="hidden" onChange={(e) => upload(e.target.files)} />
           <Button variant="primary" icon={ov?.job.running ? <Loader2 className="size-4 animate-spin" /> : <FileUp className="size-4" />}

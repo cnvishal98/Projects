@@ -130,23 +130,28 @@ class MasterDB:
             if self.kind == "sqlite":
                 self.conn.commit()
 
-    def replace(self, name: str, rows: list[tuple], source: str) -> int:
+    def replace(self, name: str, rows: list[tuple], source: str, cycle: str | None = None) -> int:
+        """Replaces the table, or with `cycle` only that cycle's rows (CPE is loaded one cycle at a time)."""
         cols = SCHEMA[name][2]
+        where, args = (" WHERE cycle = ?", (cycle,)) if cycle else ("", ())
         with self.lock:
             if self.kind == "sqlite":
                 with self.conn:
-                    self.conn.execute(f"DELETE FROM md_{name}")
+                    self.conn.execute(f"DELETE FROM md_{name}{where}", args)
                     self.conn.executemany(f"INSERT INTO md_{name} VALUES ({', '.join('?' * len(cols))})", rows)
-                    self.conn.execute("INSERT OR REPLACE INTO md_tables VALUES (?, ?, ?, ?)", (name, len(rows), source, now()))
+                    total = self.conn.execute(f"SELECT COUNT(*) FROM md_{name}").fetchone()[0]
+                    self.conn.execute("INSERT OR REPLACE INTO md_tables VALUES (?, ?, ?, ?)", (name, total, source, now()))
             else:
                 with self.conn.transaction(), self.conn.cursor() as cur:
-                    cur.execute(f"DELETE FROM md_{name}")
+                    cur.execute(f"DELETE FROM md_{name}{where.replace('?', '%s')}", args)
                     with cur.copy(f"COPY md_{name} ({', '.join(cols)}) FROM STDIN") as cp:
                         for r in rows:
                             cp.write_row(r)
+                    cur.execute(f"SELECT COUNT(*) FROM md_{name}")
+                    total = cur.fetchone()[0]
                     cur.execute("""INSERT INTO md_tables VALUES (%s, %s, %s, %s) ON CONFLICT (name) DO UPDATE
                                    SET rows = EXCLUDED.rows, source = EXCLUDED.source, loaded_at = EXCLUDED.loaded_at""",
-                                (name, len(rows), source, now()))
+                                (name, total, source, now()))
         return len(rows)
 
     def tables(self) -> list[dict]:
@@ -497,8 +502,9 @@ def _read_cpe(db, head, rows, src, say):
             v = _num(r[i]) if i < len(r) else 0.0
             if v:
                 out.append((cyc, _txt(r[0]), q, v))
-    say(f"{src}: CPE prices for the {cyc} cycle.")
-    return db.replace("cpe", out, src)
+    say(f"{src}: CPE prices for the {cyc} cycle (other cycles' CPE prices are kept).")
+    db.replace("cpe", out, src, cycle=cyc)
+    return len(out)
 
 
 def _read_fx(db, head, rows, src, say):
