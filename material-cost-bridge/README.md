@@ -19,7 +19,7 @@ See `docs/anaplan_logic.md` for the logic and the open decisions, and `docs/proc
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
 in the audit log.
 
-What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked
+What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked;
 master data any time. Closing a cycle freezes its numbers. Every
 accepted change recalculates the model; a change that breaks the calculation is refused and not stored.
 
