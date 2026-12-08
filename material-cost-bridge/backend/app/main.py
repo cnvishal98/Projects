@@ -5,8 +5,8 @@
 It also serves the built screens from backend/app/web/ (npm run build:local in frontend/), so start.bat /
 start.command at the project root run the whole app on one address, http://127.0.0.1:8000.
 
-The workspace is kept in backend/.workspace/ (files, git-ignored) until the database is set up; set
-MCB_STORE=memory to keep it in memory only (tests). Who is acting comes from the X-User and X-Role headers:
+The workspace is kept in PostgreSQL when MCB_DATABASE_URL is set (in the environment or backend/.env), otherwise in
+backend/.workspace/ (files, git-ignored); MCB_STORE=memory keeps it in memory only (tests). Who is acting comes from the X-User and X-Role headers:
 there is no sign-in yet, so the role is trusted as given.
 """
 
@@ -52,8 +52,25 @@ MAX_UPLOAD = 50 * 1024 * 1024
 ROOT = Path(os.environ.get("MCB_WORKSPACE", Path(__file__).resolve().parents[1] / ".workspace"))
 
 
+def _env_file() -> None:
+    """Reads backend/.env (KEY=value lines, git-ignored) into the environment, without overriding what is set."""
+    p = Path(__file__).resolve().parents[1] / ".env"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
 def _store():
-    return MemoryStore() if os.environ.get("MCB_STORE") == "memory" else FileStore(ROOT)
+    """PostgreSQL when MCB_DATABASE_URL is set; else files in backend/.workspace/ (or memory, for tests)."""
+    _env_file()
+    if os.environ.get("MCB_STORE") == "memory":
+        return MemoryStore()
+    if os.environ.get("MCB_DATABASE_URL"):
+        from app.db import PostgresStore
+        return PostgresStore(os.environ["MCB_DATABASE_URL"])
+    return FileStore(ROOT)
 
 
 state: dict[str, Any] = {"ws": Workspace(_store()), "report": None}

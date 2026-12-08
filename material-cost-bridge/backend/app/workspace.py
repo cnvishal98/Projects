@@ -10,7 +10,10 @@ Who is acting comes in as (user, role). There is no sign-in yet, so the role is 
 from __future__ import annotations
 
 import io
+import functools
 import json
+import threading
+from contextlib import contextmanager
 import re
 import uuid
 from datetime import datetime
@@ -108,6 +111,10 @@ class MemoryStore:
     def clear(self) -> None:
         self.__init__()
 
+    @contextmanager
+    def atomic(self):
+        yield
+
     def read_tables(self) -> dict[str, pd.DataFrame]:
         return {n: _parse(t) for n, t in self.tables.items()}
 
@@ -178,6 +185,24 @@ def _same(a: str, b: str) -> bool:
 
 # ---------- the workspace ----------
 
+def _action(fn):
+    """A change to the workspace: one at a time (several people may save at once), and saved all-or-nothing."""
+    @functools.wraps(fn)
+    def run(self, *a, **kw):
+        with self._lock:
+            try:
+                with self.store.atomic():
+                    return fn(self, *a, **kw)
+            except (Denied, service.DataError):
+                raise
+            except Exception:
+                # an unexpected failure (for example the database went away): drop what is in memory, re-read storage
+                self.tables = self._read()
+                self._ds = None
+                raise
+    return run
+
+
 class Workspace:
     def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,
                  seed_state: dict | None = None):
@@ -185,6 +210,18 @@ class Workspace:
         self.store = store
         self.pending: dict[str, dict] = {}
         self._ds: service.Dataset | None = None
+        self._lock = threading.RLock()
+        with store.atomic():
+            self._seed(seed_files, source, seed_state)
+
+    def _read(self) -> dict[str, pd.DataFrame]:
+        t = self.store.read_tables()
+        for n, cols in pipeline.OPTIONAL.items():
+            t.setdefault(n, pd.DataFrame(columns=cols))
+        return t
+
+    def _seed(self, seed_files, source, seed_state) -> None:
+        store = self.store
         if not store.tables:
             demo = seed_files is None
             files = seed_files if seed_files is not None else {p.stem: p.read_bytes() for p in service.DEMO_DIR.glob("*.csv")}
@@ -194,9 +231,7 @@ class Workspace:
                     store.write_table(n, _parse(raw))
             store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
                                      "is_demo": demo, "created": now()})
-        self.tables = store.read_tables()
-        for n, cols in pipeline.OPTIONAL.items():
-            self.tables.setdefault(n, pd.DataFrame(columns=cols))
+        self.tables = self._read()
         if not store.read_doc("cycle_state", {}):
             cyc = list(self.tables["cycles"]["cycle"])
             st = seed_state or {c: ("buyer_input" if c == cyc[-1] else "closed") for c in cyc}
@@ -393,6 +428,7 @@ class Workspace:
             flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")
         return errs
 
+    @_action
     def accept(self, pid: str, user: str, role: str) -> dict:
         p = self.pending.pop(pid, None)
         if p is None:
@@ -430,6 +466,7 @@ class Workspace:
     def upsert(self, name: str, row: dict, reason: str, user: str, role: str) -> dict:
         return self.upsert_many(name, [row], reason, user, role)
 
+    @_action
     def upsert_many(self, name: str, rows: list[dict], reason: str, user: str, role: str) -> dict:
         """Add or change rows (matched on the table's natural key); one recalculation for the whole batch."""
         df = self._table(name)
@@ -474,6 +511,7 @@ class Workspace:
             self._audit(user, role, **rec)
         return {"ok": True, "changed": len(logs)}
 
+    @_action
     def delete_row(self, name: str, match: dict, reason: str, user: str, role: str) -> dict:
         df = self._table(name)
         self._check_role(role, TABLES[name]["owners"])
@@ -524,6 +562,7 @@ class Workspace:
             })
         return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}
 
+    @_action
     def decide(self, cycle: str, key: str, quarter: str, decision: str, comment: str, user: str, role: str) -> dict:
         self._check_role(role, TABLES["approvals"]["owners"])
         self._check_open("approvals", {cycle})
@@ -550,6 +589,7 @@ class Workspace:
         return {"ok": True}
 
     # ----- cycle actions -----
+    @_action
     def act(self, cycle: str, action: str, user: str, role: str, note: str = "") -> dict:
         if action not in ACTIONS:
             raise service.DataError(f"Unknown action '{action}'.")
@@ -583,6 +623,7 @@ class Workspace:
                     reason=note or None)
         return {"ok": True, "state": to}
 
+    @_action
     def new_cycle(self, cycle: str, cycle_month: str, actualised_quarters: int, copy_from: str | None,
                   user: str, role: str) -> dict:
         self._check_role(role, {"fpa"})
@@ -613,6 +654,7 @@ class Workspace:
                     + ", ".join(f"{TABLES[n]['label'].lower()} ({k})" for n, k in copied.items()))
         return {"ok": True, "copied": copied}
 
+    @_action
     def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:
         row = {"cycle": cycle, **settings}
         return self.upsert("cycles", row, reason, user, role)

@@ -67,6 +67,15 @@ embedded currency factors, weighted-average prices, the Forecast Engine, code ch
 COC / YOY / QOQ impacts with the NMCI breakdown (actualisation, baseline, feedstock, conversion, forex, others).
 Nothing is taken from Anaplan. See `docs/anaplan_logic.md`.
 
+## Database (PostgreSQL)
+
+Set `MCB_DATABASE_URL` (in the environment or `backend/.env`, see `backend/.env.example`) and the app keeps the
+whole planning workspace in PostgreSQL instead of files; install the driver with `pip install "psycopg[binary]"`.
+Tables are created on first start (`backend/app/db.py`): `mcb_table` / `mcb_row` (input tables, one JSONB object per
+row), `mcb_doc` (cycle stages, reviews, frozen results) and `mcb_log` (the audit log, append-only). Each action is
+saved in one transaction, and actions run one at a time. An empty database is seeded with the demo data.
+`backend/tests/test_db.py` runs against a throw-away database given in `MCB_TEST_DATABASE_URL`.
+
 ## Tests
 
 ```bash
