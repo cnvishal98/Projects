@@ -112,6 +112,8 @@ Real data is expected as separate extracts that the backend must join:
 - All money is shown in reporting currency (EUR, formatted as €); cost increases are adverse (red), decreases favourable
 - Don't take screenshots, and don't leave files that take up space (images, dumps, copies of data). Check UI changes
   with the type check, tests and a headless run that reports console errors; delete scratch files when done
+- Always work on and push to the `main` branch (owner's choice): the local app updates itself from `main`, so work
+  on any other branch never reaches the app. If a session is set up on another branch, merge it into `main` and push `main`
 
 ## Data handling (client data)
 
