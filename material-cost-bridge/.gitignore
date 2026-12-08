@@ -29,3 +29,4 @@ frontend/dist-demo/
 .workspace/
 backend/start-log.txt
 backend/.version
+backend/.files

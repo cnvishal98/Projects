@@ -30,7 +30,8 @@ ROOT = HERE.parent                              # material-cost-bridge/
 URL = "http://127.0.0.1:8000"
 REPO, BRANCH, FOLDER = "cnvishal98/Projects", "main", "material-cost-bridge"
 VERSION_FILE = HERE / ".version"
-KEEP = {"backend/.venv", "backend/.workspace", "backend/.version", "backend/start-log.txt"}
+MANIFEST = HERE / ".files"                      # files the last update wrote, so files removed upstream are removed here
+KEEP = {"backend/.venv", "backend/.workspace", "backend/.version", "backend/.files", "backend/start-log.txt"}
 EVERY_S = int(os.environ.get("MCB_UPDATE_EVERY", "90"))
 LOG = open(HERE / "start-log.txt", "a", encoding="utf-8")
 
@@ -73,6 +74,14 @@ def apply_update(sha: str) -> bool:
         src = Path(tmp) / top / FOLDER
         # the built screens are replaced whole, so old files do not pile up
         shutil.rmtree(HERE / "app" / "web", ignore_errors=True)
+        new_files = sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file())
+        try:
+            old_files = MANIFEST.read_text(encoding="utf-8").split("\n")
+        except OSError:
+            old_files = []
+        for rel in set(old_files) - set(new_files):
+            if rel and not any(rel == k or rel.startswith(k + "/") for k in KEEP):
+                (ROOT / rel).unlink(missing_ok=True)
         for p in src.rglob("*"):
             rel = p.relative_to(src).as_posix()
             if any(rel == k or rel.startswith(k + "/") for k in KEEP):
@@ -83,6 +92,7 @@ def apply_update(sha: str) -> bool:
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(p, dest)
+    MANIFEST.write_text("\n".join(new_files), encoding="utf-8")
     VERSION_FILE.write_text(sha, encoding="utf-8")
     return (HERE / "pyproject.toml").read_bytes() != old_deps
 
