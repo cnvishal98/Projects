@@ -1,3 +1,5 @@
+import { engineCall, engineStatus } from "./engine";
+import { browserPlan, httpPlan, type PlanApi } from "./plan";
 import type { Line, Meta, Mode } from "./types";
 
 export interface DataSource {
@@ -35,11 +37,13 @@ interface DemoBundle { meta: Meta; sets: Record<string, { cols: string[]; rows: 
 let bundle: Promise<DemoBundle> | null = null;
 const loadBundle = () => (bundle ??= import("../demo/demo-data.json").then((m) => m.default as unknown as DemoBundle));
 
-/** Static demo: engine results precomputed by the Python backend (backend/scripts/export_demo.py). */
+/** Static demo: results precomputed by the Python backend (backend/scripts/export_demo.py) are shown at once;
+ *  once the in-browser engine has started, everything comes from it, so planning changes show in the bridge. */
 export const demoSource: DataSource = {
   kind: "demo",
-  meta: () => loadBundle().then((b) => b.meta),
+  meta: () => engineStatus().state === "ready" ? engineCall("meta") as Promise<Meta> : loadBundle().then((b) => b.meta),
   lines: async (mode, current, base) => {
+    if (engineStatus().state === "ready") return engineCall("lines", { mode, current, base: mode === "coc" ? base : null }) as Promise<Line[]>;
     const b = await loadBundle();
     const set = b.sets[`${mode}|${current}|${mode === "coc" ? base : ""}`];
     if (!set) throw new Error("This comparison isn't included in the demo data. Pick an earlier base cycle.");
@@ -48,3 +52,4 @@ export const demoSource: DataSource = {
 };
 
 export const source: DataSource = import.meta.env.MODE === "demo" ? demoSource : apiSource;
+export const plan: PlanApi = import.meta.env.MODE === "demo" ? browserPlan(engineCall) : httpPlan;

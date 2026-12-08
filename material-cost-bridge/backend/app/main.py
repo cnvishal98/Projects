@@ -159,7 +159,8 @@ def discard(pid: str):
 
 @app.put("/api/tables/{name}/row")
 def upsert(name: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
-    return guard(ws().upsert, name, body.get("row", {}), body.get("reason", ""), x_user, x_role)
+    rows = body.get("rows") or [body.get("row", {})]
+    return guard(ws().upsert_many, name, rows, body.get("reason", ""), x_user, x_role)
 
 
 @app.post("/api/tables/{name}/delete")

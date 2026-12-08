@@ -428,43 +428,51 @@ class Workspace:
 
     # ----- planner edits -----
     def upsert(self, name: str, row: dict, reason: str, user: str, role: str) -> dict:
+        return self.upsert_many(name, [row], reason, user, role)
+
+    def upsert_many(self, name: str, rows: list[dict], reason: str, user: str, role: str) -> dict:
+        """Add or change rows (matched on the table's natural key); one recalculation for the whole batch."""
         df = self._table(name)
         self._check_role(role, TABLES[name]["owners"])
         if not reason.strip():
             raise service.DataError("Give a reason for the change.")
         nk = TABLES[name]["nk"]
-        row = {k: str(v).strip() for k, v in row.items() if k in df.columns or k in COLUMNS[name]}
-        miss = [k for k in nk if not row.get(k)]
-        if miss:
-            raise service.DataError(f"Missing {', '.join(miss)}.")
-        one = pd.DataFrame([{c: row.get(c, "") for c in df.columns}])
-        errs = self._row_errors(name, one)
-        if errs:
-            raise service.DataError(errs[0].replace("Row 2: ", "").replace(" (1 row)", ""))
-        if "cycle" in nk:
-            self._check_open(name, {row["cycle"]})
-        hit = (df[nk] == pd.Series({k: row[k] for k in nk})).all(axis=1)
-        old = df[hit].iloc[0].to_dict() if hit.any() else None
-        if old and all(_same(str(old.get(c, "")), row.get(c, str(old.get(c, "")))) for c in df.columns):
-            return {"ok": True, "unchanged": True}
-        new = df.copy()
-        if old:
-            for c, v in row.items():
-                new.loc[hit, c] = v
-        else:
-            new = pd.concat([new, one], ignore_index=True)
-        before = df
+        new, logs = df.copy(), []
+        for row in rows:
+            row = {k: str(v).strip() for k, v in row.items() if k in df.columns or k in COLUMNS[name]}
+            miss = [k for k in nk if not row.get(k)]
+            if miss:
+                raise service.DataError(f"Missing {', '.join(miss)}.")
+            one = pd.DataFrame([{c: row.get(c, "") for c in new.columns}])
+            errs = self._row_errors(name, one)
+            if errs:
+                raise service.DataError(f"{' · '.join(row[k] for k in nk)}: " + errs[0].replace("Row 2: ", "").replace(" (1 row)", ""))
+            if "cycle" in nk:
+                self._check_open(name, {row["cycle"]})
+            hit = (new[nk] == pd.Series({k: row[k] for k in nk})).all(axis=1)
+            old = new[hit].iloc[0].to_dict() if hit.any() else None
+            if old:
+                changes = {c: {"old": old.get(c), "new": row[c]} for c in row if c not in nk and not _same(str(old.get(c, "")), row[c])}
+                if not changes:
+                    continue
+                for c, v in row.items():
+                    new.loc[hit, c] = v
+            else:
+                changes = {c: {"old": None, "new": row[c]} for c in row if c not in nk}
+                new = pd.concat([new, one], ignore_index=True)
+            logs.append(dict(action="edit" if old else "add_row", table=name, cycle=row.get("cycle"),
+                             row={k: row[k] for k in nk}, changes=changes, reason=reason.strip()))
+        if not logs:
+            return {"ok": True, "changed": 0}
         self._save(name, new)
         try:
             self._recalc_check()
         except service.DataError:
-            self._save(name, before)
+            self._save(name, df)
             raise
-        changed = {c: {"old": old.get(c), "new": row[c]} for c in row if c not in nk and old and not _same(str(old.get(c, "")), row[c])} if old \
-            else {c: {"old": None, "new": row[c]} for c in row if c not in nk}
-        self._audit(user, role, "edit" if old else "add_row", table=name, cycle=row.get("cycle"),
-                    row={k: row[k] for k in nk}, changes=changed, reason=reason.strip())
-        return {"ok": True}
+        for rec in logs:
+            self._audit(user, role, **rec)
+        return {"ok": True, "changed": len(logs)}
 
     def delete_row(self, name: str, match: dict, reason: str, user: str, role: str) -> dict:
         df = self._table(name)
@@ -495,8 +503,10 @@ class Workspace:
         on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
         out = []
         for _, x in f.sort_values(["category", "key", "quarter"]).iterrows():
-            grp = x.get("market", "") if x["category"] == "Retail" else x["category"]
-            L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)]
+            fp = x["category"] == "Finished Products"            # limits by market (03.12), else by category (03.11)
+            grp, tbl = (x.get("market", ""), "03.12") if fp else (x["category"], "03.11")
+            L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)
+                    & (lim["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v)) == tbl)]
             l0 = L.iloc[0] if len(L) else None
             rv = reviews.get((x["key"], x["quarter"]))
             status = "approved" if x["approved"] else (rv["status"] if rv else "open")
