@@ -204,11 +204,6 @@ export default function BuyerInputPage() {
               className="h-9 cursor-pointer rounded-[9px] border border-line-strong bg-surface px-2.5 text-[13px] font-medium shadow-card">
               {(cycles ?? []).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle}{c.editable ? "" : " · locked"}</option>)}
             </select></label>
-          {v && <CockpitDownload cycle={cycle} f={f} shown={v.total} />}
-          {plan.kind === "api" && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
-            title="Open the keys in the current filters in Excel. Each time you save there, the changed override prices come into your draft here.">
-            {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
-          <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
         </div>
       </div>
 
@@ -232,6 +227,14 @@ export default function BuyerInputPage() {
           <MissingPanel v={v} f={f} pick={pick} />
           <FocusChips v={v} f={f} pick={pick} />
           <Methodology v={v} f={f} pick={pick} />
+          <div className="mb-2 flex flex-wrap items-center justify-end gap-2">
+            <span className="mr-1 text-[12.5px] text-muted">Excel · Download and Edit in Excel take the {n0(v.total)} key{v.total === 1 ? "" : "s"} in the filters below</span>
+            <CockpitDownload cycle={cycle} f={f} shown={v.total} />
+            {plan.kind === "api" && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
+              title="Open the keys in the current filters in Excel. Each time you save there, the changed override prices come into your draft here.">
+              {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
+            <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
+          </div>
           <Filters v={v} f={f} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
           <section className="card overflow-hidden">
