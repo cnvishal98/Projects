@@ -189,7 +189,7 @@ def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0) if c in df.columns else 0.0
     for c in TRACE_BOOL:
         df[c] = _to_bool(df[c]) if c in df.columns else False
-    return df
+    return _compact_frame(df)      # the other yes / no columns (blank on snapshot rows) as categories: memory
 
 
 @dataclass
@@ -244,6 +244,7 @@ class Dataset:
         if k[2:] not in used:
             used.append(k[2:])
         if k in _cache:
+            _cache[k] = _cache.pop(k)                      # most recently used last
             return _cache[k]
         with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once
             if k not in _cache:
@@ -253,20 +254,39 @@ class Dataset:
                     df = _run(self, mode, current, base)
                     if fp and saved:
                         saved.save_frame(fp, k[2:], df)
-                if len(_cache) > 16:
-                    _cache.clear()
-                    _frame_locks.clear()
+                while len(_cache) >= KEEP_FRAMES:          # memory: only the latest few (older ones come back from saved results)
+                    old = next(iter(_cache))
+                    del _cache[old]
+                    _frame_locks.pop(old, None)
                 _cache[k] = df
         return _cache[k]
 
     def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
-        return self.frame(mode, current, base).replace({np.nan: None}).to_dict(orient="records")
+        return _records(self.frame(mode, current, base))
 
     def agg(self, mode: str, current: str, base: str | None, **kw) -> dict:
         return aggregate(self.frame(mode, current, base), **kw)
 
 
 _cache: dict[tuple, pd.DataFrame] = {}
+KEEP_FRAMES = 4      # comparisons kept in memory (the background recalculation redoes the last 4 the screens used)
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    """Rows for JSON: categories back to plain values, missing values as None."""
+    return _plain(df).replace({np.nan: None}).to_dict(orient="records")
+
+
+def _compact_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """A comparison kept in memory: repeated text and yes / no columns (with blanks) as categories, numbers stay numbers."""
+    for c in df.columns:
+        s = df[c]
+        if isinstance(s.dtype, pd.CategoricalDtype) or pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            continue
+        vals = s.dropna()
+        if pd.api.types.is_string_dtype(s) or vals.map(type).isin([str, bool]).all():
+            df[c] = s.astype("category")
+    return df
 _frame_locks: dict[tuple, threading.Lock] = {}
 
 # ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
@@ -309,7 +329,7 @@ def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[
     L = L[m]
     if {"key", "quarter"} <= set(by):          # one row per line already: the lines themselves, with all their detail
         rows = L if not cap else L.head(cap)
-        return {"rows": rows.replace({np.nan: None}).to_dict(orient="records"), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}
+        return {"rows": _records(rows), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}
     omitted = False
     if cap and "key" in by and L.groupby([b for b in by if b != "quarter"] or ["key"], observed=True).ngroups > cap:
         by, omitted = [b for b in by if b != "key"], True
@@ -349,7 +369,7 @@ def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[
         out["quarter"] = ""
     out = out.drop(columns=["_all"], errors="ignore")
     out["ex_jump_move"] = out["ex_jump_move"].astype(float)
-    return {"rows": out.replace({np.nan: None}).to_dict(orient="records"), "total": total, "keys_omitted": omitted, "by": by}
+    return {"rows": _records(out), "total": total, "keys_omitted": omitted, "by": by}
 
 
 def _causes(out: pd.DataFrame) -> list[str | None]:
@@ -410,7 +430,7 @@ def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame
     out = out.drop(columns=["price_validation", "churn_coc", "churn_yoy"])
     num = out.select_dtypes("number").columns
     out[num] = out[num].round(6)
-    return out.replace({np.nan: None})
+    return _compact_frame(out)
 
 
 def load_demo() -> Dataset:

@@ -198,17 +198,24 @@ def agg(body: dict = Body(...)):
 
 @app.get("/api/lines")
 def lines(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = Query(default=None)):
-    # Kept, already encoded, until the next recalculation makes a new dataset: the Bridge asks for the same
-    # comparisons again and again, and building plus encoding one takes about half a second on a laptop.
+    # The last 2 answers kept, already encoded, until the next recalculation makes a new dataset: the Bridge asks for
+    # the same comparison again and again, and building plus encoding one takes about half a second on a laptop.
+    # Only 2: each is about as big as the comparison itself (memory).
     d, base = ds(), (base if mode == "coc" else None)
     cache = state.setdefault("lines_cache", {})
     if cache.get("ds") is not d:
         cache.clear()
         cache["ds"] = d
     k = (mode, current, base)
-    if k not in cache:
+    if k in cache:
+        cache[k] = cache.pop(k)                      # most recently used last
+    else:
         body = guard(lambda: {"mode": mode, "current": current, "base": base, "lines": d.lines(mode, current, base)})
-        cache[k] = json.dumps(body, default=str, allow_nan=False).encode()
+        encoded = json.dumps(body, default=str, allow_nan=False).encode()
+        del body
+        while len(cache) > 2:                        # "ds" plus the 2 latest answers
+            del cache[next(k2 for k2 in cache if k2 != "ds")]
+        cache[k] = encoded
     return Response(cache[k], media_type="application/json")
 
 
