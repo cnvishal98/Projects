@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, Filter, ChevronDown, FileSpreadsheet, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
 import { plan } from "../lib/data";
@@ -814,27 +815,37 @@ function FilterBtn({ v, f, pick, fixedBuyer }: { v: View; f: Filt; pick: Pick; f
   const [dim, setDim] = useState(dims[0]?.id ?? "network");
   const [q, setQ] = useState("");
   const pop = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   const n = dims.filter((x) => f[x.id]).length;
+  const place = () => { const b = btn.current?.getBoundingClientRect(); return b ? { x: b.left, y: b.bottom + 4 } : null; };
   useEffect(() => {
     if (!at) return;
-    const close = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setAt(null); };
+    const close = (e: Event) => { if (!pop.current?.contains(e.target as Node) && !btn.current?.contains(e.target as Node)) setAt(null); };
+    // stays under the button when the page or the grid scrolls; closes once the button is out of view
+    const follow = (e: Event) => {
+      if (pop.current?.contains(e.target as Node)) return;
+      const b = btn.current?.getBoundingClientRect();
+      if (!b || b.bottom < 0 || b.top > window.innerHeight) setAt(null); else setAt({ x: b.left, y: b.bottom + 4 });
+    };
+    window.addEventListener("scroll", follow, true);
     const key = (e: KeyboardEvent) => { if (e.key === "Escape") setAt(null); };
     const away = () => setAt(null);
     document.addEventListener("mousedown", close); document.addEventListener("keydown", key); window.addEventListener("resize", away);
-    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", key); window.removeEventListener("resize", away); };
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", key); window.removeEventListener("resize", away); window.removeEventListener("scroll", follow, true); };
   }, [at]);
   const opts = (v.options[dim] ?? []).filter((o) => !q || o.toLowerCase().includes(q.toLowerCase()));
   return (
     <>
-      <button type="button" onClick={(e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); setQ(""); setAt(at ? null : { x: b.left, y: b.bottom + 4 }); }}
+      <button ref={btn} type="button" onClick={(e) => { e.stopPropagation(); setQ(""); setAt(at ? null : place()); }}
         title={n ? `Filtered on ${dims.filter((x) => f[x.id]).map((x) => `${x.label}: ${f[x.id]}`).join(", ")}` : "Filter the keys by Buyer, Network, PT, PC, Site, Supplier or GLI"}
         aria-label="Filter keys" aria-expanded={!!at}
         className={cx("relative grid size-5 shrink-0 place-items-center rounded transition-colors", n ? "bg-fav-soft text-fav-text" : "text-muted/70 hover:bg-surface-3 hover:text-ink")}>
         <Filter className="size-3.5" />
         {n > 0 && <span className="absolute -right-1 -top-1 grid size-3.5 place-items-center rounded-full bg-fav text-[9px] font-semibold text-white">{n}</span>}
       </button>
-      {at && (
-        <div ref={pop} style={{ left: at.x, top: at.y }} onMouseDown={(e) => e.stopPropagation()}
+      {at && createPortal(
+        <div ref={pop} style={{ left: Math.max(8, Math.min(at.x, window.innerWidth - 448)), top: at.y }} onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()} onCopy={(e) => e.stopPropagation()} onPaste={(e) => e.stopPropagation()}
           className="anim-pop fixed z-50 flex w-[440px] overflow-hidden rounded-xl border border-line bg-surface text-[12.5px] font-normal text-ink shadow-pop">
           <div className="w-[150px] shrink-0 border-r border-line bg-surface-2 py-1">
             {dims.map((x) => (
@@ -858,7 +869,8 @@ function FilterBtn({ v, f, pick, fixedBuyer }: { v: View; f: Filt; pick: Pick; f
             </div>
             {n > 0 && <button type="button" onClick={() => pick(Object.fromEntries(dims.map((x) => [x.id, ""])))} className="border-t border-line px-3 py-2 text-left font-medium underline">Clear these filters</button>}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
