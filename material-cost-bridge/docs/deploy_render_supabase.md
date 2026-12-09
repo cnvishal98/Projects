@@ -19,6 +19,11 @@ made-up data. Real client data needs company-approved hosting (see CLAUDE.md).
 
 The app creates its own tables on the first start; there is nothing to set up in Supabase.
 
+6. Turn off the **Data API** (Integrations → Data API → Settings → Exposed schemas: untick every schema, Save; the Overview
+   then says "No schemas can be queried"). The app talks to the database directly and never uses it, and with Row Level
+   Security off, the Data API would let anyone holding the project's public key read and change the tables. Done on the
+   project in use (Dec 2026). Supabase Auth (for sign-in later) is separate and keeps working.
+
 ## 2. Render: create the app (about 10 minutes, the first build takes a few minutes)
 
 1. Go to render.com, sign in with GitHub and allow access to the `Projects` repository.
