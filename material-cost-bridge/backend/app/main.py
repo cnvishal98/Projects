@@ -22,10 +22,10 @@ from typing import Any, Literal
 from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import excel, service
+from app import auth, excel, service
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
 app = FastAPI(title="Material Cost Bridge API", version="0.2.0")
@@ -46,6 +46,19 @@ async def time_requests(request, call_next):
     if took > 0.5:
         print(f"slow: {request.method} {request.url.path} took {took:.1f} s", flush=True)
     return response
+
+
+@app.middleware("http")
+async def require_sign_in(request, call_next):
+    """With sign-in on (app/auth.py), every /api call but health, version and sign-in itself needs the session cookie;
+    the signed-in email then labels the audit log in place of the name box."""
+    if auth.enabled() and not auth.is_open(request.url.path) and request.method != "OPTIONS":
+        email = auth.read(request.cookies.get(auth.COOKIE))
+        if not email:
+            return JSONResponse({"detail": "Please sign in."}, status_code=401)
+        request.scope["headers"] = [(k, v) for k, v in request.scope["headers"] if k != b"x-user"] + \
+            [(b"x-user", email.encode())]
+    return await call_next(request)
 
 
 MAX_UPLOAD = 50 * 1024 * 1024
@@ -121,6 +134,41 @@ async def read_upload(file: UploadFile) -> bytes:
 @app.get("/api/health")
 def health():
     return {"ok": True}
+
+
+# ---------- sign-in (app/auth.py; on only when SUPABASE_URL is set) ----------
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    if not auth.enabled():
+        return {"enabled": False, "email": None}
+    return {"enabled": True, "email": auth.read(request.cookies.get(auth.COOKIE))}   # None: not signed in (no 401: no console error on every visit)
+
+
+@app.post("/api/auth/login")
+def auth_login(request: Request, body: dict = Body(...)):
+    if not auth.enabled():
+        return {"enabled": False, "email": None}
+    email, password = str(body.get("email", "")).strip(), str(body.get("password", ""))
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="Enter your email and password.")
+    try:
+        email = auth.check_password(email, password)
+    except auth.WrongPassword as e:
+        raise HTTPException(status_code=401, detail=str(e)) from None
+    except OSError as e:
+        raise HTTPException(status_code=503, detail="The sign-in service could not be reached. Try again.") from e
+    r = JSONResponse({"enabled": True, "email": email})
+    r.set_cookie(auth.COOKIE, auth.sign(email), max_age=auth.HOURS * 3600, httponly=True, samesite="lax",
+                 secure=request.url.scheme == "https", path="/")
+    return r
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    r = JSONResponse({"ok": True})
+    r.delete_cookie(auth.COOKIE, path="/")
+    return r
 
 
 # ---------- bridge report ----------

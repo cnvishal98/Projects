@@ -1,4 +1,87 @@
-(function(){var e=`"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).\r
+(function(){var e=`"""Sign-in: email and password checked by Supabase Auth, then the app's own signed cookie.\r
+\r
+On only when SUPABASE_URL and SUPABASE_ANON_KEY are set (the hosted app); the local app and the tests run without it.\r
+Supabase holds the users (added in its dashboard, sign-ups turned off); the app never stores a password. After a\r
+successful check the browser gets an HttpOnly cookie "email|expiry|signature" (HMAC-SHA256 with MCB_SESSION_SECRET),\r
+sent with every request, so the screens, downloads and uploads need no changes. Roles are not enforced (owner's choice).\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import base64\r
+import hashlib\r
+import hmac\r
+import json\r
+import os\r
+import secrets\r
+import time\r
+import urllib.error\r
+import urllib.request\r
+\r
+COOKIE = "mcb_session"\r
+HOURS = 12\r
+OPEN = ("/api/health", "/api/version", "/api/auth/")   # reachable without signing in\r
+\r
+_fallback = secrets.token_hex(32)   # if MCB_SESSION_SECRET is missing: sessions end when the app restarts\r
+\r
+\r
+class WrongPassword(Exception):\r
+    pass\r
+\r
+\r
+def enabled() -> bool:\r
+    return bool(os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_ANON_KEY"))\r
+\r
+\r
+def _secret() -> bytes:\r
+    return (os.environ.get("MCB_SESSION_SECRET") or _fallback).encode()\r
+\r
+\r
+def _mac(text: str) -> str:\r
+    return hmac.new(_secret(), text.encode(), hashlib.sha256).hexdigest()\r
+\r
+\r
+def sign(email: str, now: float | None = None) -> str:\r
+    """The cookie value for a signed-in email, valid for HOURS."""\r
+    until = int((now or time.time()) + HOURS * 3600)\r
+    body = base64.urlsafe_b64encode(email.encode()).decode().rstrip("=") + f".{until}"\r
+    return f"{body}.{_mac(body)}"\r
+\r
+\r
+def read(value: str | None, now: float | None = None) -> str | None:\r
+    """The email in a valid, unexpired cookie; None otherwise."""\r
+    if not value or value.count(".") != 2:\r
+        return None\r
+    b64, until, mac = value.split(".")\r
+    if not hmac.compare_digest(mac, _mac(f"{b64}.{until}")):\r
+        return None\r
+    try:\r
+        if int(until) < (now or time.time()):\r
+            return None\r
+        return base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()\r
+    except (ValueError, UnicodeDecodeError):\r
+        return None\r
+\r
+\r
+def check_password(email: str, password: str) -> str:\r
+    """Asks Supabase Auth; returns the user's email, or raises WrongPassword."""\r
+    url = os.environ["SUPABASE_URL"].rstrip("/") + "/auth/v1/token?grant_type=password"\r
+    key = os.environ["SUPABASE_ANON_KEY"]\r
+    req = urllib.request.Request(url, data=json.dumps({"email": email, "password": password}).encode(),\r
+                                 headers={"apikey": key, "Content-Type": "application/json"}, method="POST")\r
+    try:\r
+        with urllib.request.urlopen(req, timeout=15) as r:\r
+            user = json.loads(r.read()).get("user") or {}\r
+    except urllib.error.HTTPError as e:\r
+        if e.code in (400, 401, 422):\r
+            raise WrongPassword("Wrong email or password.") from None\r
+        raise\r
+    return str(user.get("email") or email).lower()\r
+\r
+\r
+def is_open(path: str) -> bool:\r
+    return not path.startswith("/api/") or any(path == p or (p.endswith("/") and path.startswith(p)) for p in OPEN)\r
+`,t=`"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).\r
 \r
 For a cycle, every key in the 5 Key master gets a price for each quarter:\r
 \r
@@ -1007,7 +1090,7 @@ def snapshot_sample(cp: "Cockpit", cycle: str) -> tuple[str, bytes]:\r
     wb.save(buf)\r
     assert cycle_name(snap) == snap\r
     return snap, buf.getvalue()\r
-`,t=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the\r
+`,n=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the\r
 Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""\r
 \r
 COUNTRY_CURRENCY = {\r
@@ -1051,7 +1134,7 @@ COUNTRY_CURRENCY = {\r
 \r
 def currency_of(country: str | None) -> str | None:\r
     return COUNTRY_CURRENCY.get((country or "").strip().lower())\r
-`,n=`"""PostgreSQL storage for the planning workspace.\r
+`,r=`"""PostgreSQL storage for the planning workspace.\r
 \r
 Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads\r
 stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a\r
@@ -1212,7 +1295,7 @@ class PostgresStore:\r
 \r
     def read_log(self, name: str) -> list[dict]:\r
         return list(self.logs.get(name, []))\r
-`,r=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.\r
+`,i=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.\r
 \r
 Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as\r
 "0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.\r
@@ -1354,7 +1437,7 @@ def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:\r
     if not out:\r
         raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")\r
     return out\r
-`,i=`"""Edit in Excel: the Buyer input grid is saved as a workbook on this computer and opened in Excel; each time the buyer\r
+`,a=`"""Edit in Excel: the Buyer input grid is saved as a workbook on this computer and opened in Excel; each time the buyer\r
 saves it there, the changed override prices are picked up (the screen polls \`changes\`) and go into the on-screen draft.\r
 \r
 Only for the app running on the buyer's own computer (start.bat): a hosted app cannot open or watch a local file, and\r
@@ -1466,7 +1549,7 @@ def _snap(rows: list[dict]) -> dict[tuple[str, str], tuple[str, int]]:\r
         t = "" if v == "" else (repr(float(v)) if isinstance(v, (int, float)) else str(v).strip())\r
         out[(r["key"], r["quarter"])] = (t, r.get("_row", 0))\r
     return out\r
-`,a=`"""The calculation's inputs built from the Data screen's tables (app/master.py), so every screen runs on loaded data.\r
+`,o=`"""The calculation's inputs built from the Data screen's tables (app/master.py), so every screen runs on loaded data.\r
 \r
 Mapping (Data screen -> calculation input):\r
 \r
@@ -1669,7 +1752,7 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
             df = df[df["key"].isin(known)]\r
         out[n] = df.reset_index(drop=True)\r
     return out\r
-`,o=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).\r
+`,s=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).\r
 \r
 Tables:\r
 \r
@@ -2565,7 +2648,7 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:\r
     buf = io.BytesIO()\r
     wb.save(buf)\r
     return buf.getvalue()\r
-`,s=`"""Keeps the big calculation from slowing the app, and from being repeated after every restart.\r
+`,c=`"""Keeps the big calculation from slowing the app, and from being repeated after every restart.\r
 \r
 - The calculation runs in a separate worker process (\`calculate\`): Python runs one thing at a time inside a process, so a\r
   calculation of several minutes in the app's own process made every screen wait behind it. The worker is started once and\r
@@ -2710,7 +2793,7 @@ class Saved:\r
         old = sorted(self.dir.glob("frame-*.pkl"), key=lambda f: f.stat().st_mtime)[:-KEEP_FRAMES]\r
         for f in old:\r
             f.unlink(missing_ok=True)\r
-`,c=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP\r
+`,l=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP\r
 server. The FastAPI routes in app/main.py call the same Workspace methods."""\r
 \r
 from __future__ import annotations\r
@@ -2779,7 +2862,7 @@ def call(op: str, args_json: str) -> str:\r
         return json.dumps({"ok": False, "status": 403, "error": str(e)})\r
     except service.DataError as e:\r
         return json.dumps({"ok": False, "status": 400, "error": str(e)})\r
-`,l=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.\r
+`,u=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.\r
 \r
 A dataset is either\r
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine\r
@@ -3229,7 +3312,7 @@ def template_zip() -> bytes:\r
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only\r
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")\r
     return buf.getvalue()\r
-`,u=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,\r
+`,d=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,\r
 planner edits, and an audit log.\r
 \r
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching\r
@@ -4013,7 +4096,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:\r
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],\r
         "sample_removed": [key(k) for k in removed[:20]],\r
     }\r
-`,d=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.\r
+`,f=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.\r
 \r
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With\r
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]\r
@@ -4090,7 +4173,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)\r
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)\r
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]\r
-`,f=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.\r
+`,p=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.\r
 \r
 Replicates the four steps documented in docs/anaplan_logic.md:\r
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)\r
@@ -4234,7 +4317,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:\r
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])\r
 \r
     return pd.concat(out, ignore_index=True)[OUT]\r
-`,p=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).\r
+`,m=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).\r
 \r
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per\r
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:\r
@@ -4279,7 +4362,7 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:\r
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)\r
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]\r
 \r
-`,m=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.\r
+`,h=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.\r
 \r
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are\r
 quarterly, so a quarter's volume counts from its first month.\r
@@ -4413,7 +4496,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")\r
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]\r
     return per_key, per_kq\r
-`,h=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.\r
+`,g=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.\r
 \r
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),\r
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the\r
@@ -4671,7 +4754,7 @@ def summarise(lines: pd.DataFrame) -> dict:\r
         {"step": "Current", "value": t["cur_spend"], "total": True},\r
     ]\r
     return {"totals": t, "steps": steps}\r
-`,g=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'\r
+`,_=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'\r
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them\r
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).\r
 \r
@@ -4926,7 +5009,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:\r
     p["conversion"] = -pq * ix["idx_cc"] * vq\r
     p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]\r
     return _finish(G, L, gate, p, lines)\r
-`,_=`"""Full model run from raw data only: nothing is taken from Anaplan.\r
+`,v=`"""Full model run from raw data only: nothing is taken from Anaplan.\r
 \r
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):\r
     00.05 exchange rates        engine/fx.py\r
@@ -5304,7 +5387,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],\r
         **{c: g[c] for c in IDX_PARTS},\r
     })\r
-`,v=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.\r
+`,y=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.\r
 \r
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new\r
 material code inherits the price history of the code it replaces (code churn).\r
@@ -5378,7 +5461,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:\r
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()\r
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))\r
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]\r
-`,y=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,b=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -5897,7 +5980,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,b=`cycle,key,quarter,index,feedstock,conversion,forex\r
+`,x=`cycle,key,quarter,index,feedstock,conversion,forex\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
@@ -8174,7 +8257,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
-`,x=`cycle,key,quarter,cpe_price_oc\r
+`,S=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -8293,21 +8376,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,S=`currency,eu_segment\r
+`,C=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,C=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,w=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,w=`category,min_dev,max_dev\r
+`,T=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,T=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,E=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -9460,7 +9543,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,E=`cycle,key,quarter,forecast_volume\r
+`,D=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -11645,7 +11728,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,D=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,O=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -11934,12 +12017,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,O=`category,percentage\r
+`,k=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,A=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -12018,12 +12101,12 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,A=`cycle,key,quarter,override_price_oc\r
+`,j=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,j=`key,quarter,price_oc,volume,source,gli_type\r
+`,M=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -12960,7 +13043,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,M=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,N=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -12991,10 +13074,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let N=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,P=N,F=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/excel_link.py":i,"../../../backend/app/from_master.py":a,"../../../backend/app/master.py":o,"../../../backend/app/results.py":s,"../../../backend/app/rpc.py":c,"../../../backend/app/service.py":l,"../../../backend/app/workspace.py":u,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":d,"../../../backend/engine/forecast.py":f,"../../../backend/engine/fx.py":p,"../../../backend/engine/gli.py":m,"../../../backend/engine/impacts.py":h,"../../../backend/engine/nmci_breakdown.py":g,"../../../backend/engine/pipeline.py":_,"../../../backend/engine/wap.py":v}),I=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":y,"../../../samples/beverages/cost_model_index.csv":b,"../../../samples/beverages/cpe_prices.csv":x,"../../../samples/beverages/currencies.csv":S,"../../../samples/beverages/cycles.csv":C,"../../../samples/beverages/deviation_bands.csv":w,"../../../samples/beverages/embedded_exposure.csv":T,"../../../samples/beverages/forecast_volume.csv":E,"../../../samples/beverages/fx.csv":D,"../../../samples/beverages/gli_parameters.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/overrides.csv":A,"../../../samples/beverages/snapshot_first_cycle.csv":j,"../../../samples/beverages/validation_limits.csv":M}),L=e=>self.postMessage(e),R=null,z=async()=>{L({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let P=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,F=P,I=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/auth.py":e,"../../../backend/app/cockpit.py":t,"../../../backend/app/currencies.py":n,"../../../backend/app/db.py":r,"../../../backend/app/excel.py":i,"../../../backend/app/excel_link.py":a,"../../../backend/app/from_master.py":o,"../../../backend/app/master.py":s,"../../../backend/app/results.py":c,"../../../backend/app/rpc.py":l,"../../../backend/app/service.py":u,"../../../backend/app/workspace.py":d,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":f,"../../../backend/engine/forecast.py":p,"../../../backend/engine/fx.py":m,"../../../backend/engine/gli.py":h,"../../../backend/engine/impacts.py":g,"../../../backend/engine/nmci_breakdown.py":_,"../../../backend/engine/pipeline.py":v,"../../../backend/engine/wap.py":y}),L=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":b,"../../../samples/beverages/cost_model_index.csv":x,"../../../samples/beverages/cpe_prices.csv":S,"../../../samples/beverages/currencies.csv":C,"../../../samples/beverages/cycles.csv":w,"../../../samples/beverages/deviation_bands.csv":T,"../../../samples/beverages/embedded_exposure.csv":E,"../../../samples/beverages/forecast_volume.csv":D,"../../../samples/beverages/fx.csv":O,"../../../samples/beverages/gli_parameters.csv":k,"../../../samples/beverages/keys.csv":A,"../../../samples/beverages/overrides.csv":j,"../../../samples/beverages/snapshot_first_cycle.csv":M,"../../../samples/beverages/validation_limits.csv":N}),R=e=>self.postMessage(e),z=null,B=async()=>{R({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${P}pyodide.mjs`)).loadPyodide({indexURL:P,stdLibURL:`${N}python_stdlib.zip`,packageBaseUrl:N});L({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),L({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(F).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(F).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(I,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${F}pyodide.mjs`)).loadPyodide({indexURL:F,stdLibURL:`${P}python_stdlib.zip`,packageBaseUrl:P});R({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),R({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(I).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(I).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(L,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),R=e.globals.get(`_call`),L({type:`ready`})},B=(()=>{try{return new URL(N).host}catch{return N}})(),V=Promise.race([z(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${B}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw L({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${B}`:t}),e});self.addEventListener(`error`,e=>L({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await V;let e=performance.now(),i=JSON.parse(R(n,JSON.stringify(r??{})));L({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){L({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),z=e.globals.get(`_call`),R({type:`ready`})},V=(()=>{try{return new URL(P).host}catch{return P}})(),H=Promise.race([B(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${V}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw R({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${V}`:t}),e});self.addEventListener(`error`,e=>R({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await H;let e=performance.now(),i=JSON.parse(z(n,JSON.stringify(r??{})));R({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){R({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

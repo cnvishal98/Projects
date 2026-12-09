@@ -17,3 +17,10 @@ services:
         sync: false            # Render asks for it: the Supabase "Session pooler" connection string
       - key: MCB_CALC_PROCESS
         value: "0"             # free plan (0.5 GB): calculate in the same process to save memory
+      # sign-in (backend/app/auth.py): on once SUPABASE_URL and SUPABASE_ANON_KEY are both set
+      - key: SUPABASE_URL
+        value: https://yunyohrmwkyqucoozrba.supabase.co
+      - key: SUPABASE_ANON_KEY
+        sync: false            # paste in Render: Supabase → Project Settings → API Keys → the publishable (anon) key
+      - key: MCB_SESSION_SECRET
+        generateValue: true    # Render makes a random secret that signs the sign-in cookie

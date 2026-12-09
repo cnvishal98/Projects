@@ -29,8 +29,8 @@ Home and Reports run on the Data screen's tables (and saved buyer overrides) onc
 
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
 in the audit log. **Working as** (top right): pick your buyer to see and change only your keys on Buyer input, Home and Reports, or
-"Super user" (FP&A, data loading, other teams) to see everything, with a Buyer filter on Reports. There is no sign-in yet,
-so this is a convenience, not a security setting. Starting a new cycle is not in the app for now.
+"Super user" (FP&A, data loading, other teams) to see everything, with a Buyer filter on Reports. Roles are not enforced
+(the hosted app has a sign-in, but everyone signed in may do everything), so this is a convenience, not a security setting. Starting a new cycle is not in the app for now.
 
 What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (it can be
 unlocked); master data any time. Closing a cycle freezes its numbers. Every accepted change recalculates the model; a
@@ -99,7 +99,8 @@ saved in one transaction, and actions run one at a time. An empty database is se
 ## Put it online (Render + Supabase)
 
 See [docs/deploy_render_supabase.md](docs/deploy_render_supabase.md): the app runs on Render from the `Dockerfile`,
-the data is kept in a Supabase PostgreSQL database. No sign-in yet, so only load made-up data there.
+the data is kept in a Supabase PostgreSQL database. Sign-in: one email and password per user, held by Supabase Auth
+(`backend/app/auth.py`, on when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are set; the local app never asks).
 
 ## Tests
 

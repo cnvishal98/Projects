@@ -1,4 +1,4 @@
-import { ArrowRight, ChevronLeft, Cpu, Database, History, Loader2, Monitor, Moon, Sun, UserRound } from "lucide-react";
+import { ArrowRight, ChevronLeft, Cpu, Database, History, Loader2, LogOut, Monitor, Moon, Sun, UserRound } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Button, cx } from "./components/ui";
 import { Toasts, type Toast } from "./components/plan-ui";
@@ -9,6 +9,7 @@ import { Ctx, type PlanCtx } from "./lib/planCtx";
 import { nextStep, prevStep, stepOf, STEPS } from "./lib/steps";
 import BridgePage from "./pages/Bridge";
 import HomePage from "./pages/Home";
+import SignIn from "./pages/SignIn";
 
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
@@ -38,7 +39,33 @@ const loadActor = (): Actor => {
   return { user, role: "admin", buyer };
 };
 
+type Auth = { state: "checking" | "in" | "out"; email: string | null };
+
+/** Sign-in gate (hosted app only, backend app/auth.py): asks /api/auth/me; 401 → the sign-in screen. Sign-in off (the
+ *  local app, the demo) → straight in. A 401 from any later call (session expired) brings the sign-in screen back. */
 export default function App() {
+  const [auth, setAuth] = useState<Auth>({ state: DEMO ? "in" : "checking", email: null });
+  useEffect(() => {
+    if (DEMO) return;
+    fetch("/api/auth/me")
+      .then(async (r) => {
+        if (r.status === 401) return setAuth({ state: "out", email: null });
+        const j = r.ok ? await r.json().catch(() => ({})) : {};
+        if (j.enabled && !j.email) return setAuth({ state: "out", email: null });
+        setAuth({ state: "in", email: j.enabled ? j.email : null });
+      })
+      .catch(() => setAuth({ state: "in", email: null }));   // cannot tell: the screens' own calls will say
+    const out = () => setAuth({ state: "out", email: null });
+    addEventListener("mcb-signed-out", out);
+    return () => removeEventListener("mcb-signed-out", out);
+  }, []);
+  if (auth.state === "checking") return <PageSkeleton text="Starting the app… (after a quiet spell this can take a minute)" />;
+  if (auth.state === "out") return <SignIn logo={<Logo />} onSignedIn={(email) => setAuth({ state: "in", email })} />;
+  const signOut = () => { fetch("/api/auth/logout", { method: "POST" }).finally(() => setAuth({ state: "out", email: null })); };
+  return <PlanApp email={auth.email} onSignOut={signOut} />;
+}
+
+function PlanApp({ email, onSignOut }: { email: string | null; onSignOut: () => void }) {
   const [tab, setTab] = useState<Tab>(tabFromHash);
   const [actor, setActorState] = useState<Actor>(loadActor);
   const [info, setInfo] = useState<WorkspaceInfo | null>(null);
@@ -111,7 +138,7 @@ export default function App() {
                 className={cx("inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium", tab === "audit" ? "text-ink" : "text-muted hover:text-ink")}>
                 <History className="size-4" /><span className="hidden sm:inline">Audit log</span>
               </button>
-              <ActorPicker actor={actor} onChange={setActor} />
+              <ActorPicker actor={actor} onChange={setActor} email={email} onSignOut={onSignOut} />
               <ThemeToggle />
             </div>
           </div>
@@ -163,8 +190,8 @@ function Crumbs({ tab, onGo }: { tab: string; onGo: (t: string) => void }) {
 
 /** Your name (labels your changes in the audit log) and who you work as: one buyer (Buyer input, Home and Reports
  *  show only that buyer's keys) or super user (FP&A, data loading, other teams: everything, with a buyer filter).
- *  There is no sign-in yet, so this is a convenience, not a security setting. */
-function ActorPicker({ actor, onChange }: { actor: Actor; onChange: (a: Actor) => void }) {
+ *  Signed in (hosted app): the email replaces the name box. "Working as" is a convenience, not a security setting (roles are not enforced). */
+function ActorPicker({ actor, onChange, email, onSignOut }: { actor: Actor; onChange: (a: Actor) => void; email: string | null; onSignOut: () => void }) {
   const [name, setName] = useState(actor.user);
   const [buyers, setBuyers] = useState<string[]>([]);
   useEffect(() => {
@@ -186,14 +213,24 @@ function ActorPicker({ actor, onChange }: { actor: Actor; onChange: (a: Actor) =
           </select>
         </label>
       )}
+      {email ? (
+        <span className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-1 shadow-card" title="Signed in. Your email is saved with each change in the audit log.">
+          <UserRound className="size-4 text-muted" />
+          <span className="max-w-[180px] truncate text-[13px] font-medium text-ink">{email}</span>
+          <button onClick={onSignOut} className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-medium text-muted hover:bg-surface-2 hover:text-ink" title="Sign out">
+            <LogOut className="size-3.5" /><span className="hidden sm:inline">Sign out</span>
+          </button>
+        </span>
+      ) : (
       <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-2 shadow-card"
-        title="There is no sign-in yet. Your name is saved with each change in the audit log.">
+        title="There is no sign-in here. Your name is saved with each change in the audit log.">
         <UserRound className="size-4 text-muted" />
         <span className="hidden text-[12px] text-muted sm:inline">Your name</span>
         <input aria-label="Your name" value={name} onChange={(e) => setName(e.target.value)} onBlur={save}
           onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
           className="h-7 w-28 rounded-md bg-transparent text-[13px] font-medium text-ink outline-none" />
       </label>
+      )}
     </div>
   );
 }
