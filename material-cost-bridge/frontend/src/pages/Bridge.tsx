@@ -8,9 +8,10 @@ import { Outlook } from "../components/Outlook";
 import { DownloadMenu } from "../components/plan-ui";
 import { Button, CardHeader, Field, MultiSelect, Segmented, Select, cx } from "../components/ui";
 import { Waterfall } from "../components/Waterfall";
-import { baseLabel, matches, movers, periodOptions, sum } from "../lib/aggregate";
+import type { AggReq, AggResult } from "../lib/agg";
+import { baseLabel, movers, periodOptions, sum } from "../lib/aggregate";
 import { source } from "../lib/data";
-import { DIM_LABEL, METRIC_LABEL, MODE_LABEL, NO_FILTERS, type Dim, type Filters, type Line, type Meta, type Metric, type Mode } from "../lib/types";
+import { DIM_LABEL, METRIC_LABEL, MODE_LABEL, NO_FILTERS, type Dim, type Filters, type Meta, type Metric, type Mode } from "../lib/types";
 
 /** Step 3: the reports. Kept simple on purpose: one view at a time, a few filters, cost increase shown as +. */
 type Report = "bridge" | "impact" | "nmci" | "outlook";
@@ -23,9 +24,25 @@ const REPORTS: { id: Report; title: string }[] = [
 const SIGN = "spend" as const;
 const FILTER_DIMS: Dim[] = ["category", "country", "supplier"];
 
-interface UiState { mode: Mode; current: string; base: string; period: string; filters: Filters; focus: Metric; moverDim: Dim | "key"; grouping: string; report: Report }
-const DEFAULT: UiState = { mode: "coc", current: "", base: "", period: "", filters: NO_FILTERS, focus: "change", moverDim: "material", grouping: GROUPINGS[0].id, report: "bridge" };
+interface UiState { mode: Mode; current: string; period: string; filters: Filters; focus: Metric; moverDim: Dim | "key"; grouping: string; report: Report }
+const DEFAULT: UiState = { mode: "coc", current: "", period: "", filters: NO_FILTERS, focus: "change", moverDim: "material", grouping: GROUPINGS[0].id, report: "bridge" };
 const STORE = "mcb-reports-v3";
+const KEY_CAP = 5000;   // the 5 Keys are listed in "By category, country, supplier" up to this many
+
+/** Totals from the server for one request; null while loading or when there is nothing to ask. */
+function useAgg(req: (AggReq & { rev?: number }) | null, onError: (m: string) => void): AggResult | null {
+  const [res, setRes] = useState<{ k: string; r: AggResult } | null>(null);
+  const k = req ? JSON.stringify(req) : "";
+  useEffect(() => {
+    if (!req) return;
+    let live = true;
+    const { rev: _rev, ...body } = req;   // rev only asks again after a change
+    void _rev;
+    source.agg(body).then((r) => live && setRes({ k, r })).catch((e: Error) => live && onError(e.message));
+    return () => { live = false; };
+  }, [k]);  // eslint-disable-line react-hooks/exhaustive-deps
+  return res && res.k === k ? res.r : null;
+}
 
 function load(): UiState {
   try { return { ...DEFAULT, ...JSON.parse(localStorage.getItem(STORE) ?? "{}") }; } catch { return DEFAULT; }
@@ -35,9 +52,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   const [st, setSt] = useState<UiState>(load);
   const set = useCallback((p: Partial<UiState>) => setSt((s) => ({ ...s, ...p })), []);
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [lines, setLines] = useState<Line[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -47,19 +62,10 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   // keep selections valid for the loaded dataset
   const cycles = meta?.cycles ?? [];
   const current = cycles.includes(st.current) ? st.current : cycles.at(-1) ?? "";
-  const baseOptions = cycles.slice(0, Math.max(0, cycles.indexOf(current)));
-  const base = baseOptions.includes(st.base) ? st.base : baseOptions.at(-1) ?? "";
+  // cycle on cycle is always against the previous cycle (owner): no choice of base
+  const base = cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "";
   const cocUnavailable = st.mode === "coc" && !base;
   const report: Report = REPORTS.some((r) => r.id === st.report) ? st.report : "bridge";
-
-  useEffect(() => {
-    if (!meta || !current || cocUnavailable) { setLines(null); return; }
-    let live = true;
-    setLoading(true); setError(null);
-    source.lines(st.mode, current, st.mode === "coc" ? base : null)
-      .then((l) => live && setLines(l)).catch((e: Error) => live && setError(e.message)).finally(() => live && setLoading(false));
-    return () => { live = false; };
-  }, [meta, st.mode, current, base, cocUnavailable]);
 
   const periods = useMemo(() => periodOptions(meta?.quarters ?? [], st.mode), [meta, st.mode]);
   const period = useMemo(() => {
@@ -71,29 +77,31 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
     return fys.find((p) => p.quarters.some((q) => !act.has(q))) ?? fys.at(-1);
   }, [periods, st.period, meta, current]);
   const selectedQ = useMemo(() => new Set(period?.quarters ?? []), [period]);
-
-  const periodLines = useMemo(() => (lines ?? []).filter((l) => selectedQ.has(l.quarter) && matches(l, st.filters)), [lines, st.filters, selectedQ]);
-  const sums = useMemo(() => sum(periodLines), [periodLines]);
-  const moverItems = useMemo(() => movers(periodLines, st.moverDim, st.focus).slice(0, 8), [periodLines, st.moverDim, st.focus]);
   const actualisedQ = useMemo(() => new Set(meta?.actualised[current] ?? []), [meta, current]);
+
+  // everything is added up on the server: only the totals each view shows come to the browser
+  const ok = !!meta && !!current && !cocUnavailable && !!period;
+  const cmp = { mode: st.mode, current, base: st.mode === "coc" ? base : null, filters: st.filters, rev };
+  const dims = GROUPINGS.find((g) => g.id === st.grouping)?.dims ?? [];
+  const onErr = setError;
+  const total = useAgg(ok && report !== "outlook" ? { ...cmp, quarters: period!.quarters } : null, onErr);
+  const moversRes = useAgg(ok && report === "bridge" ? { ...cmp, quarters: period!.quarters, by: [st.moverDim], metric: st.focus, top: 8 } : null, onErr);
+  const impact = useAgg(ok && report === "impact" ? { ...cmp, quarters: period!.quarters, by: [...dims, "key"], cap: KEY_CAP } : null, onErr);
+  const keyRows = useAgg(ok && openKey ? { ...cmp, by: ["key", "quarter"], filters: { key: [openKey] } } : null, onErr);
+  // Forecast by quarter always compares two cycles
+  const outlookBase = st.mode === "coc" ? base : (cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "");
+  const outlook = useAgg(meta && current && outlookBase && report === "outlook"
+    ? { mode: "coc", current, base: outlookBase, filters: st.filters, by: ["quarter"], rev } : null, onErr);
+
+  const sums = useMemo(() => sum(total?.rows ?? []), [total]);
+  const moverItems = useMemo(() => (moversRes ? movers(moversRes.rows, st.moverDim, st.focus).slice(0, 8) : []), [moversRes, st.moverDim, st.focus]);
+  const loading = ok && !total && report !== "outlook";
 
   const baseName = baseLabel(st.mode, current, base, period);
   const curName = period ? `${current} · ${period.label.replace(" full year", "")}` : current;
-  const ready = !!meta && !!lines && !!period;
+  const ready = ok && !!total;
   const setFilter = (d: Dim, v: string[]) => set({ filters: { ...st.filters, [d]: v } });
   const anyFilter = FILTER_DIMS.some((d) => st.filters[d].length);
-
-  // Forecast by quarter always compares two cycles
-  const [cocLines, setCocLines] = useState<Line[] | null>(null);
-  const outlookBase = st.mode === "coc" ? base : (cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "");
-  useEffect(() => {
-    if (report !== "outlook" || !current || !outlookBase) { setCocLines(null); return; }
-    if (st.mode === "coc" && lines) { setCocLines(lines); return; }
-    let live = true;
-    source.lines("coc", current, outlookBase).then((l) => live && setCocLines(l)).catch((e: Error) => live && setError(e.message));
-    return () => { live = false; };
-  }, [report, current, outlookBase, st.mode, lines]);
-  const outlookLines = useMemo(() => (cocLines ?? []).filter((l) => matches(l, st.filters)), [cocLines, st.filters]);
 
   return (
     <div className="min-h-full">
@@ -109,7 +117,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
           </Field>
           {st.mode === "coc" && (
             <Field label="Against">
-              <Select ariaLabel="Base cycle" value={base} onChange={(v) => set({ base: v })} options={baseOptions.map((c) => ({ value: c, label: c }))} disabled={!baseOptions.length} />
+              <span className="flex h-9 items-center text-[13px] text-ink-2">{base ? <>Previous cycle, <b className="ml-1 font-medium text-ink">{base}</b></> : "No previous cycle"}</span>
             </Field>
           )}
           {report !== "outlook" && (
@@ -165,7 +173,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
                 right={<Select ariaLabel="Movers by" value={st.moverDim} onChange={(v) => set({ moverDim: v as Dim | "key" })}
                   options={(["material", "category", "country", "supplier", "key"] as const).map((d) => ({ value: d, label: `By ${DIM_LABEL[d].toLowerCase()}` }))} />} />
               <div className="flex-1 px-3 pb-3 pt-3">
-                {ready ? <Movers items={moverItems} sign={SIGN} active={[]}
+                {ready && moversRes ? <Movers items={moverItems} sign={SIGN} active={[]}
                   onPick={(label) => (st.moverDim === "key" ? setOpenKey(label) : set({ report: "impact" }))} />
                   : <div className="space-y-2 px-2">{Array.from({ length: 8 }, (_, i) => <div key={i} className="skeleton h-7" />)}</div>}
               </div>
@@ -174,8 +182,9 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
         )}
 
         {!error && !cocUnavailable && report === "impact" && (
-          ready ? <DrillGrid lines={periodLines} grouping={st.grouping} onGrouping={(grouping) => set({ grouping })} sign={SIGN}
-            onOpenKey={setOpenKey} subtitle={`${baseName} → ${curName} · click a row to open it`} />
+          ready && impact ? <DrillGrid lines={impact.rows} grouping={st.grouping} onGrouping={(grouping) => set({ grouping })} sign={SIGN}
+            onOpenKey={setOpenKey} keyLevel={!impact.keys_omitted}
+            subtitle={`${baseName} → ${curName} · ${impact.keys_omitted ? "too many 5 Keys to list: filter by category, country or supplier to see them" : "click a key to open it"}`} />
             : <div className="card skeleton h-[600px]" />
         )}
 
@@ -183,18 +192,18 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
           <section className="card overflow-hidden">
             <CardHeader title="What drives NMCI" subtitle={ready ? `${baseName} → ${curName}` : " "} />
             <div className="px-3 pb-5 pt-3 sm:px-5">
-              {ready ? <NmciBreakdown lines={periodLines} mode={st.mode} sign={SIGN} baseSpend={sums.base_spend} /> : <div className="skeleton h-[300px]" />}
+              {ready ? <NmciBreakdown lines={total!.rows} mode={st.mode} sign={SIGN} baseSpend={sums.base_spend} /> : <div className="skeleton h-[300px]" />}
             </div>
           </section>
         )}
 
         {!error && report === "outlook" && (
-          outlookBase ? (cocLines ? <Outlook lines={outlookLines} current={current} base={outlookBase} actualised={actualisedQ} /> : <div className="card skeleton h-[500px]" />)
+          outlookBase ? (outlook ? <Outlook lines={outlook.rows} current={current} base={outlookBase} actualised={actualisedQ} /> : <div className="card skeleton h-[500px]" />)
             : <div className="card px-6 py-10 text-center text-[14px] text-muted"><b className="text-ink">{current}</b> is the first cycle, so there is no earlier cycle to show it against.</div>
         )}
       </main>
 
-      {openKey && lines && <KeyDrawer keyId={openKey} lines={lines} selected={selectedQ} mode={st.mode} sign={SIGN} onClose={() => setOpenKey(null)} />}
+      {openKey && keyRows && <KeyDrawer keyId={openKey} lines={keyRows.rows} selected={selectedQ} mode={st.mode} sign={SIGN} onClose={() => setOpenKey(null)} />}
     </div>
   );
 }

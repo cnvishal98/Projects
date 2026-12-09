@@ -158,10 +158,22 @@ def parse_rows(raw: bytes) -> pd.DataFrame:
     return df
 
 
+def _plain(df: pd.DataFrame) -> pd.DataFrame:
+    """Category columns back to plain text, for the calculations that compare and merge them."""
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
+    return df.astype({c: object for c in cat}) if cat else df
+
+
 def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
-    df = rows.copy()
+    df = rows.copy(deep=False)
     for c in ATTRS:
-        df[c] = df[c].fillna("Unassigned").astype(str) if c in df.columns else "Unassigned"
+        if c not in df.columns:
+            df[c] = "Unassigned"
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):      # kept compact (see engine/pipeline._compact)
+            col = df[c].cat.rename_categories(lambda v: v if v not in ("", "nan") else "Unassigned") if df[c].cat.categories.isin(["", "nan"]).any() and "Unassigned" not in df[c].cat.categories else df[c]
+            df[c] = col.cat.add_categories("Unassigned").fillna("Unassigned") if col.isna().any() and "Unassigned" not in col.cat.categories else col.fillna("Unassigned") if col.isna().any() else col
+        else:
+            df[c] = df[c].fillna("Unassigned").astype(str)
     for c in TRACE_STR:
         df[c] = df[c].fillna("").astype(str) if c in df.columns else ""
     for c in TRACE_NUM:
@@ -207,16 +219,105 @@ class Dataset:
                            for c in self.cycles},
         }
 
-    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
+    def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
+        """The comparison's lines (key x quarter) as a table, kept until the data changes."""
         k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
         if k not in _cache:
-            if len(_cache) > 64:
+            if len(_cache) > 16:
                 _cache.clear()
-            _cache[k] = _run(self, mode, current, base).to_dict(orient="records")
+            _cache[k] = _run(self, mode, current, base)
         return _cache[k]
 
+    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
+        return self.frame(mode, current, base).replace({np.nan: None}).to_dict(orient="records")
 
-_cache: dict[tuple, list[dict]] = {}
+    def agg(self, mode: str, current: str, base: str | None, **kw) -> dict:
+        return aggregate(self.frame(mode, current, base), **kw)
+
+
+_cache: dict[tuple, pd.DataFrame] = {}
+
+# ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
+SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",
+        "base_volume", "cur_volume", *nmci_breakdown.COLS]
+EX_KINDS = ["limits", "missing", "jump", "unexplained"]
+GROUP_BY = {*ATTRS, "key", "quarter"}
+JUMP = 0.15
+
+
+def _exceptions(L: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """What needs attention on each line (as the Home page shows it): the kind, its amount and the price move."""
+    bp, cp = L["base_price"].astype(float), L["cur_price"].astype(float)
+    move = pd.Series(np.divide(cp, bp, out=np.full(len(L), np.nan), where=bp.to_numpy() != 0) - 1, index=L.index)
+    act = L["actualised"].fillna(False).astype(bool)
+    lim = L["validation"] == 1
+    miss = ~lim & ~act & (L["price_source"] == "Missing Price") & (L["cur_volume"] > 0)
+    jump = ~lim & ~miss & ~act & move.notna() & (L["cur_spend"] > 0) & (move.abs() > JUMP)
+    unex = ~lim & ~miss & ~jump & L["cause"].notna() & (L["unexplained"].abs() >= 0.5)
+    kind = pd.Series(np.select([lim, miss, jump, unex], EX_KINDS, ""), index=L.index)
+    amt = np.select([lim, miss, jump, unex], [L["excluded_spend"], -L["base_spend"], -L["price"], -L["unexplained"]], 0.0)
+    return kind, pd.Series(np.abs(amt), index=L.index), move
+
+
+def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[str, list[str]] | None = None,
+              by: list[str] | None = None, metric: str | None = None, top: int | None = None,
+              cap: int | None = None) -> dict:
+    """Lines added up by `by` (attributes, key, quarter), for the chosen quarters and filters. Rows look like lines:
+    the grouped attributes are filled, the others blank; money and volumes are sums, prices EUR per unit. Each row
+    also counts what needs attention (ex_<kind>_keys, ex_<kind>_amt, ex_jump_move). `top` keeps the largest rows
+    by |metric| (change or a driver, as an effect on spend). With `cap`, a grouping by key that would give more rows
+    falls back to the other attributes (keys_omitted)."""
+    by = [b for b in (by or []) if b in GROUP_BY]
+    m = pd.Series(True, index=L.index)
+    if quarters:
+        m &= L["quarter"].isin(quarters)
+    for d, vals in (filters or {}).items():
+        if vals and d in GROUP_BY:
+            m &= L[d].isin(vals)
+    L = L[m]
+    if {"key", "quarter"} <= set(by):          # one row per line already: the lines themselves, with all their detail
+        rows = L if not cap else L.head(cap)
+        return {"rows": rows.replace({np.nan: None}).to_dict(orient="records"), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}
+    omitted = False
+    if cap and "key" in by and L.groupby([b for b in by if b != "quarter"] or ["key"], observed=True).ngroups > cap:
+        by, omitted = [b for b in by if b != "key"], True
+    sums = [c for c in SUMS if c in L.columns]
+    kind, amt, move = _exceptions(L)
+    W = L[list(dict.fromkeys([*by, "key", *sums]))].copy()
+    W["n"] = 1
+    W["flagged"] = L["cause"].notna().astype(int)
+    W["actual_spend"] = L["cur_spend"].where(L["actualised"].fillna(False).astype(bool), 0.0)
+    for k in EX_KINDS:
+        W[f"ex_{k}_amt"] = amt.where(kind == k, 0.0)
+    W["_kind"], W["_move"] = kind, move.where(kind == "jump")
+    keys = by or ["_all"]
+    if not by:
+        W["_all"] = ""
+    g = W.groupby(keys, sort=False, observed=True)
+    out = g[[*sums, "n", "flagged", "actual_spend", *[f"ex_{k}_amt" for k in EX_KINDS]]].sum()
+    for k in EX_KINDS:
+        hit = W[W["_kind"] == k]
+        out[f"ex_{k}_keys"] = (hit.groupby(keys, sort=False, observed=True)["key"].nunique().reindex(out.index).fillna(0).astype(int)
+                               if len(hit) else 0)
+    jm = W.dropna(subset=["_move"])
+    out["ex_jump_move"] = jm.loc[jm.groupby(keys, sort=False, observed=True)["_move"].apply(lambda s: s.abs().idxmax())].set_index(keys)["_move"] if len(jm) else np.nan
+    out = out.reset_index()
+    total = len(out)
+    if metric and top:
+        eff = out["cur_spend"] - out["base_spend"] if metric == "change" else -out[metric]
+        out = out.loc[eff.abs().sort_values(ascending=False).index[:top]]
+    out["base_price"] = np.divide(out["base_spend"], out["base_volume"], out=np.zeros(len(out)), where=out["base_volume"].to_numpy() != 0)
+    out["cur_price"] = np.divide(out["cur_spend"], out["cur_volume"], out=np.zeros(len(out)), where=out["cur_volume"].to_numpy() != 0)
+    for d in ATTRS:
+        if d not in by:
+            out[d] = ""
+    if "key" not in by:
+        out["key"] = out[by].astype(str).agg(" · ".join, axis=1) if by else "Total"
+    if "quarter" not in by:
+        out["quarter"] = ""
+    out = out.drop(columns=["_all"], errors="ignore")
+    out["ex_jump_move"] = out["ex_jump_move"].astype(float)
+    return {"rows": out.replace({np.nan: None}).to_dict(orient="records"), "total": total, "keys_omitted": omitted, "by": by}
 
 
 def _causes(out: pd.DataFrame) -> list[str | None]:
@@ -244,7 +345,7 @@ def _breakdown(ds: Dataset, mode: str, cur: pd.DataFrame, base: str | None, line
     if not need <= set(cur.columns):
         return lines[["key", "quarter"]].assign(**{c: 0.0 for c in nmci_breakdown.COLS}, nmci_others=lines["nmci"])
     if mode == "coc":
-        return nmci_breakdown.coc(lines, cur, ds.rows[ds.rows.cycle == base])
+        return nmci_breakdown.coc(lines, cur, _plain(ds.rows[ds.rows.cycle == base]))
     return (nmci_breakdown.yoy if mode == "yoy" else nmci_breakdown.qoq)(lines, cur)
 
 
@@ -254,13 +355,13 @@ def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame
     cycles = ds.cycles
     if current not in cycles:
         raise DataError(f"Unknown cycle '{current}'.")
-    cur = ds.rows[ds.rows.cycle == current]
+    cur = _plain(ds.rows[ds.rows.cycle == current])
     if mode == "coc":
         if not base or base not in cycles:
             raise DataError("Cycle on cycle needs a base cycle.")
         if base == current:
             raise DataError("Base cycle must differ from the current cycle.")
-        out = impacts.coc(cur, ds.rows[ds.rows.cycle == base])
+        out = impacts.coc(cur, _plain(ds.rows[ds.rows.cycle == base]))
     elif mode == "yoy":
         out = impacts.yoy(cur)
     else:

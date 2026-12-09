@@ -49,8 +49,10 @@ function sortTree(nodes: Node[], f: Field | null, dir: "asc" | "desc" | null, si
   return rec(nodes);
 }
 
-export function DrillGrid({ lines, grouping, onGrouping, sign, onOpenKey, subtitle }: {
+export function DrillGrid({ lines, grouping, onGrouping, sign, onOpenKey, subtitle, keyLevel = true }: {
   lines: Line[]; grouping: string; onGrouping: (g: string) => void; sign: SignMode; onOpenKey: (key: string) => void; subtitle: string;
+  /** false when the rows are totals without the 5 Keys (too many to list) */
+  keyLevel?: boolean;
 }) {
   const api = useRef<GridApi | null>(null);
   const [unit, setUnit] = useState<Unit>("eur");
@@ -64,7 +66,7 @@ export function DrillGrid({ lines, grouping, onGrouping, sign, onOpenKey, subtit
     if (!s) return lines;
     return lines.filter((l) => [l.key, l.material, l.category, l.site, l.country, l.supplier, l.payment_term].some((v) => v.toLowerCase().includes(s)));
   }, [lines, q]);
-  const nodes = useMemo(() => sortTree(tree(filtered, dims), sort.f, sort.dir, sign), [filtered, dims, sort, sign]);
+  const nodes = useMemo(() => sortTree(tree(filtered, dims, keyLevel), sort.f, sort.dir, sign), [filtered, dims, sort, sign, keyLevel]);
   const effExpanded = useMemo(() => (q.trim() ? new Set(allGroupIds(nodes)) : expanded), [q, nodes, expanded]);
   const rows = useMemo(() => flatten(nodes, effExpanded), [nodes, effExpanded]);
   const total = useMemo(() => sum(filtered), [filtered]);

@@ -73,7 +73,11 @@ def _store():
     return FileStore(ROOT)
 
 
-state: dict[str, Any] = {"ws": Workspace(_store()), "report": None}
+def _md_db():
+    return master()[0]   # the Data screen's database: the calculation runs on it once a cycle there is complete
+
+
+state: dict[str, Any] = {"ws": Workspace(_store(), master=_md_db), "report": None}
 
 
 def ws() -> Workspace:
@@ -112,6 +116,15 @@ def meta():
     return guard(lambda: ds().meta())
 
 
+@app.post("/api/agg")
+def agg(body: dict = Body(...)):
+    """Totals for a screen: lines added up by the attributes it shows (see service.aggregate)."""
+    mode = body.get("mode", "coc")
+    base = body.get("base") if mode == "coc" else None
+    kw = {k: body.get(k) for k in ("quarters", "filters", "by", "metric", "top", "cap")}
+    return guard(lambda: ds().agg(mode, body["current"], base, **kw))
+
+
 @app.get("/api/lines")
 def lines(mode: Literal["coc", "yoy", "qoq"], current: str, base: str | None = Query(default=None)):
     # Kept, already encoded, until the next recalculation makes a new dataset: the Bridge asks for the same
@@ -141,7 +154,7 @@ async def upload(file: UploadFile = File(...)):
             files = guard(excel.workbook_tables, raw, set(TABLES))
         store = _store()
         store.clear()
-        new = guard(Workspace, store, files, file.filename)
+        new = guard(Workspace, store, files, file.filename, master=_md_db)
         guard(new.dataset)
         state["ws"], state["report"] = new, None
     else:
@@ -153,7 +166,7 @@ async def upload(file: UploadFile = File(...)):
 def reset():
     store = _store()
     store.clear()
-    state["ws"], state["report"] = Workspace(store), None
+    state["ws"], state["report"] = Workspace(store, master=_md_db), None
     return ds().meta()
 
 
@@ -471,6 +484,13 @@ def _warm_cockpit():
                 c.compute(cyc[-1])
         except Exception as e:  # noqa: BLE001 - only a head start; the screen calculates on demand anyway
             print(f"buyer input warm-up skipped: {e}", flush=True)
+        try:   # then Home and Reports: the calculation and the latest cycle against the one before (one after the other: memory)
+            d = ds()
+            cyc = d.cycles
+            if len(cyc) > 1:
+                d.frame("coc", cyc[-1], cyc[-2])
+        except Exception as e:  # noqa: BLE001
+            print(f"reports warm-up skipped: {e}", flush=True)
     threading.Thread(target=run, daemon=True, name="cockpit-warm-up").start()
 
 

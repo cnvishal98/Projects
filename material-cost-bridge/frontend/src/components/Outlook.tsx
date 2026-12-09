@@ -69,7 +69,7 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
             <th className="px-2 py-2.5 font-medium">Spend {base}</th>
             <th className="px-2 py-2.5 font-medium">Change</th>
             <th className="px-2 py-2.5 font-medium">Change %</th>
-            <th className="px-2 py-2.5 font-medium" title="Average price per unit, this cycle against the base cycle">Avg price</th>
+            <th className="px-2 py-2.5 font-medium" title="Average price per unit, this cycle against the previous cycle">Avg price</th>
             <th className="px-4 py-2.5 font-medium" title="This cycle's spend against the same period a year earlier">vs year before</th>
           </tr></thead>
           <tbody>
@@ -88,7 +88,7 @@ export function Outlook({ lines, current, base, actualised }: { lines: Line[]; c
             })}
           </tbody>
         </table>
-        <p className="border-t border-line px-4 py-2 text-[12px] text-muted">All values in EUR. Change is this cycle minus the base cycle: a cost increase is +. Volume is in each key's own unit, summed.
+        <p className="border-t border-line px-4 py-2 text-[12px] text-muted">All values in EUR. Change is this cycle minus the previous cycle: a cost increase is +. Volume is in each key's own unit, summed.
           {left >= 0.5 && <> Forecast spend of {eur(left)} is left out by the price limits (see Check the forecast).</>}</p>
       </section>
     </div>

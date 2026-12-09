@@ -1,5 +1,5 @@
 /** The forecast cycle as a process: the landing page, the step bar and the "next step" links all read this. */
-export type StepId = "master" | "input" | "reports" | "close";
+export type StepId = "master" | "input" | "reports";  // locking and closing a cycle are hidden for now (owner)
 
 export interface Step { id: StepId; n: number; title: string; short: string; who: string; what: string; how: string[] }
 
@@ -29,15 +29,8 @@ export const STEPS: Step[] = [
       "Cost bridge, impact by category / country / supplier, NMCI breakdown, forecast by quarter.",
     ],
   },
-  {
-    id: "close", n: 4, title: "Lock and close", short: "Lock & close", who: "FP&A",
-    what: "Freeze the numbers once they are agreed.",
-    how: [
-      "Lock stops all changes (it can be unlocked for a correction).",
-      "Close freezes the cycle; it becomes the base for the next cycle on cycle.",
-    ],
-  },
 ];
 
 export const stepOf = (id: string) => STEPS.find((s) => s.id === id);
 export const nextStep = (id: string) => { const i = STEPS.findIndex((s) => s.id === id); return i >= 0 ? STEPS[i + 1] : undefined; };
+export const prevStep = (id: string) => { const i = STEPS.findIndex((s) => s.id === id); return i > 0 ? STEPS[i - 1] : undefined; };

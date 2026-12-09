@@ -21,6 +21,7 @@ export const zero = (): Sums => ({ base_spend: 0, cur_spend: 0, price: 0, volume
 export function add(s: Sums, l: Line | Sums): Sums {
   for (const f of F) s[f] += l[f];
   if ("lines" in l) { s.lines += l.lines; s.flagged += l.flagged; }
+  else if ("n" in l) { const a = l as Line & { n: number; flagged: number }; s.lines += a.n; s.flagged += a.flagged; }   // totals from the server
   else { s.lines += 1; if (l.cause) s.flagged += 1; }
   return s;
 }
@@ -96,13 +97,13 @@ export interface Node {
   causes: Record<string, number>;
 }
 
-export function tree(lines: Line[], groupBy: Dim[]): Node[] {
+export function tree(lines: Line[], groupBy: Dim[], keyLevel = true): Node[] {
   const root: Node = { id: "", label: "", level: -1, dim: "key", sums: zero(), children: [], causes: {} };
   const index = new Map<string, Node>();
   for (const l of lines) {
     let parent = root;
     let path = "";
-    const levels: (Dim | "key")[] = [...groupBy, "key"];
+    const levels: (Dim | "key")[] = keyLevel || !groupBy.length ? [...groupBy, "key"] : groupBy;
     levels.forEach((d, i) => {
       const val = d === "key" ? l.key : l[d];
       path += `/${d}:${val}`;

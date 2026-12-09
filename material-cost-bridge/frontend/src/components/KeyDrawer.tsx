@@ -5,7 +5,7 @@ import { eur, pct, price as fmtPrice, vol } from "../lib/format";
 import { DRIVERS, METRIC_HELP, METRIC_LABEL, NMCI_HELP, NMCI_LABEL, NMCI_PARTS, nmciPart, type Line, type Mode, type SignMode } from "../lib/types";
 import { ChartTooltip, TipRow, cx, useSize } from "./ui";
 
-const BASE_WORD: Record<Mode, string> = { coc: "Base cycle", yoy: "Prior year", qoq: "Prior quarter" };
+const BASE_WORD: Record<Mode, string> = { coc: "Previous cycle", yoy: "Prior year", qoq: "Prior quarter" };
 
 export function KeyDrawer({ keyId, lines, selected, mode, sign, onClose }: {
   keyId: string; lines: Line[]; selected: Set<string>; mode: Mode; sign: SignMode; onClose: () => void;

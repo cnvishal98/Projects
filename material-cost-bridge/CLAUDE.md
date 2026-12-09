@@ -28,8 +28,7 @@ database tables (`app/master.py`: SQLite at `.workspace/master.sqlite`, or Postg
 incremental; transaction data goes to the current cycle; a 5 Key load adds missing sites and GLIs; exchange rates at 5 Key
 are calculated from the per-currency rate file, not loaded; "w/o triangulation" = 1 / AVG EUR[OC] is an assumption to confirm).
 Buyer input (Buyer's Cockpit, `app/cockpit.py`) reads those tables: price per 5 Key and quarter by precedence Override → CPE →
-Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (not yet
-read by the calculation or Bridge; every change also in `md_bi_override_log`), review marks in `md_bi_review`. Overrides are typed into a
+Previous cycle → Last actual / Previous quarter → Missing (no cost model), exceptions, override prices in `md_bi_override` (read by the calculation; every change also in `md_bi_override_log`), review marks in `md_bi_review`. Overrides are typed into a
 browser draft (autosaved in localStorage, undo / redo, paste, bulk change) and previewed (`POST .../preview`: before / after,
 later quarters that follow, money) before a save with a reason. Each forecast price carries its origin (source, quarter, cycle; traced through carried
 quarters and the previous cycle) for the price trace panel. Uploads: `POST .../upload/check` (nothing saved) then draft or save;
@@ -40,19 +39,25 @@ keys (`_changed`); GC is paused while building and the result frozen; the latest
 volume × OC→EUR at 5 Key), price coverage (quarters with demand that have a price), price impact vs the latest actual price, override
 impact, reviewed / pending. Missing prices split by forecast demand; exposure ranked (own price, else same GLI's median EUR price). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
 are to be removed). The owner wants no Anaplan wording
-or module numbers on screen; the calculations do not use them yet (they still run on the demo inputs). Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
+or module numbers on screen; **every screen runs on the Data screen's tables** once a cycle there has forecast volume and
+exchange rates (`app/from_master.py` maps them to the calculation's inputs, with an unseen "Opening" snapshot before the
+first loaded cycle; until then the demo is shown). Settings not on the Data screen yet (GLI %, price limits, deviation
+bands, embedded exposure, cost model index) still come from Calculation inputs. Data screen cycles keep their own states
+and frozen numbers (`cycle_state_md`, `frozen_md`). Home and Reports never get every line: `POST /api/agg` (service.aggregate,
+TS twin in `lib/agg.ts` for the demo) returns the totals each view shows. Scale (made-up 50k keys, 3 cycles): calculation ~35 s,
+a comparison ~12 s, totals < 1 s; repeated text is stored as categories; memory peaks ~3 GB during the calculation. Storage is behind a `Store` interface: PostgreSQL (`app/db.py`, when MCB_DATABASE_URL is set; generic
 JSONB tables, one transaction per action) or files (`backend/.workspace/`). Hosting is not decided yet. No sign-in and no roles for now (owner's choice): everyone may do everything; a name box labels audit entries. Role rules stay in the code behind `ENFORCE_ROLES` for when sign-in arrives. The demo build runs the backend's Python in the browser
 (Pyodide). Not built yet: hosting, sign-in and roles by category, overlays (08), FACT/FAFB (09/10), landed cost (15),
 scheduled feeds, exports. Process map: `docs/process_flow.html`.
 
-**Screens (Dec 2026):** four steps (1 Data, 2 Buyer input, 3 Reports, 4 Lock & close) plus Home. Owner: each piece of
+**Screens (Dec 2026):** three steps (1 Data, 2 Buyer input, 3 Reports) reached from a flow on Home, not tabs (owner); each step shows "Home / Step n of 3" with the steps either side, the audit log is in the header. **Locking and closing are hidden for now** (owner): the code, `pages/Close.tsx` and the cycle states stay; Data screen cycles start open. Owner: each piece of
 information in one place only, and keep Reports as simple as possible (too much information confuses the client). Home is
 the only summary (to-dos, four answers: spend, change, materials needing attention, drivers). Flagged prices are reviewed
 and fixed in Buyer input (the separate Check screen was removed). Reports: cost bridge with movers, by dimension, NMCI
 breakdown, forecast by quarter; three filters; no reconciliation or rule panels. The Cycles tab, the price validation
 screen and "start new cycle" are removed (owner: new cycle comes later). **Cost models are removed for now** (owner's choice): their result is a transaction input,
 `cost_model_index` (cycle × 5 Key × quarter: QoQ index plus optional feedstock / conversion / forex parts); a key with a
-row counts as having a cost model. Still to do (owner's next scope): master / transaction data as a toggle on top
+row counts as having a cost model. Agreed for later (owner will say when): speed and memory: profile a 100k-key run, save results (Parquet) and reuse them, recalculate only changed keys, float32 for prices / volumes / rates (money in float64), read Data screen tables straight into frames; DuckDB / Polars after that. Still to do (owner's next scope): master / transaction data as a toggle on top
 instead of the side panel, no checks shown before the cycle; buyer input at 5 Key level is in phase 1 (see above).
 
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the

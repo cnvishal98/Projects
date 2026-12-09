@@ -1,4 +1,4 @@
-import { ArrowRight, Cpu, Database, History, Home, Loader2, Monitor, Moon, Sun, UserRound } from "lucide-react";
+import { ArrowRight, ChevronLeft, Cpu, Database, History, Loader2, Monitor, Moon, Sun, UserRound } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Button, cx } from "./components/ui";
 import { Toasts, type Toast } from "./components/plan-ui";
@@ -6,21 +6,20 @@ import { plan, source } from "./lib/data";
 import { engineStatus, onEngine, startEngine, type EngineStatus } from "./lib/engine";
 import { type Actor, type WorkspaceInfo } from "./lib/plan";
 import { Ctx, type PlanCtx } from "./lib/planCtx";
-import { nextStep, STEPS } from "./lib/steps";
+import { nextStep, prevStep, stepOf, STEPS } from "./lib/steps";
 import BridgePage from "./pages/Bridge";
 import HomePage from "./pages/Home";
 
 const DataPage = lazy(() => import("./pages/Data"));
 const InputPage = lazy(() => import("./pages/BuyerInput"));
-const ClosePage = lazy(() => import("./pages/Close"));
 const AuditPage = lazy(() => import("./pages/Audit"));
 const MasterDataPage = lazy(() => import("./pages/MasterData"));
 
-// home, the five steps of the cycle, and the audit log; "data" (the inputs the calculation still reads, demo data,
+// home (with the flow through the steps), the steps of the cycle, and the audit log; "data" (the inputs the calculation still reads, demo data,
 // until it reads the Data screen's tables) is reachable by link only
 const PAGES = ["home", ...STEPS.map((s) => s.id), "audit", "data"] as const;
 type Tab = (typeof PAGES)[number];
-const ALIAS: Record<string, Tab> = { bridge: "reports", prices: "input", review: "input", cycles: "close" };
+const ALIAS: Record<string, Tab> = { bridge: "reports", prices: "input", review: "input", cycles: "home", close: "home" };  // locking is hidden for now
 const DEMO = source.kind === "demo";
 
 const tabFromHash = (): Tab => {
@@ -82,8 +81,10 @@ export default function App() {
         <header className="border-b border-line bg-surface">
           <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 sm:px-6">
             <div className="flex min-w-0 items-center gap-3">
-              <Logo />
-              <div className="truncate text-[14.5px] font-semibold tracking-[-0.01em]">Material Cost Planning</div>
+              <button onClick={() => go("home")} className="flex min-w-0 items-center gap-3" title="Home">
+                <Logo />
+                <span className="truncate text-[14.5px] font-semibold tracking-[-0.01em]">Material Cost Planning</span>
+              </button>
               {DEMO && (
                 <span className="hidden items-center gap-1.5 rounded-full bg-warn-soft px-2.5 py-1 text-[12px] font-medium text-warn-text ring-1 ring-inset ring-warn-text/20 md:inline-flex">
                   <Database className="size-3.5" />Demo · made-up data
@@ -91,25 +92,15 @@ export default function App() {
               )}
             </div>
             <div className="flex items-center gap-2">
+              <button onClick={() => go("audit")} aria-current={tab === "audit" ? "page" : undefined}
+                className={cx("inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium", tab === "audit" ? "text-ink" : "text-muted hover:text-ink")}>
+                <History className="size-4" /><span className="hidden sm:inline">Audit log</span>
+              </button>
               <ActorPicker actor={actor} onChange={setActor} />
               <ThemeToggle />
             </div>
           </div>
-          <nav aria-label="Steps of the forecast cycle" className="mx-auto flex max-w-[1440px] items-center gap-1 overflow-x-auto px-3 sm:px-5">
-            <NavLink on={tab === "home"} onClick={() => go("home")}><Home className="size-4" /><span className="sr-only sm:not-sr-only">Home</span></NavLink>
-            <span aria-hidden className="mx-1 h-5 w-px shrink-0 bg-line" />
-            {STEPS.map((s, i) => (
-              <span key={s.id} className="flex shrink-0 items-center">
-                <NavLink on={tab === s.id} onClick={() => go(s.id)}>
-                  <span className={cx("grid size-5 place-items-center rounded-full text-[11px] font-semibold", tab === s.id ? "bg-ink text-surface" : "bg-surface-3 text-ink-2")}>{s.n}</span>
-                  {s.short}
-                </NavLink>
-                {i < STEPS.length - 1 && <ArrowRight aria-hidden className="size-3.5 shrink-0 text-line-strong" />}
-              </span>
-            ))}
-            <span className="flex-1" />
-            <NavLink on={tab === "audit"} onClick={() => go("audit")}><History className="size-4" />Audit log</NavLink>
-          </nav>
+          {tab !== "home" && <Crumbs tab={tab} onGo={(t) => go(t as Tab)} />}
         </header>
 
         {DEMO && eng.state !== "ready" && <EngineBanner s={eng} />}
@@ -123,40 +114,31 @@ export default function App() {
                 {tab === "master" && <MasterDataPage />}
                 {tab === "data" && <DataPage />}
                 {tab === "input" && <InputPage />}
-                {tab === "close" && <ClosePage />}
                 {tab === "audit" && <AuditPage />}
               </Suspense>
             )}
           </main>
         )}
-        {(["master", "input", "reports"] as Tab[]).includes(tab) && <NextStep from={tab} onGo={(t) => go(t as Tab)} />}
         <Toasts items={toasts} onClose={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
       </div>
     </Ctx.Provider>
   );
 }
 
-function NavLink({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+/** On a step: back to Home (where the flow is), which step this is, and the steps either side. */
+function Crumbs({ tab, onGo }: { tab: string; onGo: (t: string) => void }) {
+  const s = stepOf(tab);
+  const p = prevStep(tab), n = nextStep(tab);
   return (
-    <button onClick={onClick} aria-current={on ? "page" : undefined}
-      className={cx("relative flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-2.5 text-[13.5px] font-medium transition-colors",
-        on ? "text-ink after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-ink" : "text-muted hover:text-ink")}>
-      {children}
-    </button>
-  );
-}
-
-/** Where to go once this step is done. */
-function NextStep({ from, onGo }: { from: string; onGo: (t: string) => void }) {
-  const n = nextStep(from);
-  if (!n) return null;
-  return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-8 sm:px-6">
-      <button onClick={() => onGo(n.id)} className="card flex w-full items-center justify-between gap-3 px-5 py-4 text-left hover:border-ink/40">
-        <span><span className="block text-[12px] text-muted">Next step</span>
-          <span className="text-[15px] font-semibold">{n.n}. {n.title}</span> <span className="text-[13px] text-ink-2">· {n.what}</span></span>
-        <ArrowRight className="size-5 shrink-0" />
+    <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-x-3 gap-y-1 px-4 pb-2 sm:px-6">
+      <button onClick={() => onGo("home")} className="inline-flex items-center gap-1 text-[13px] font-medium text-muted hover:text-ink">
+        <ChevronLeft className="size-4" />Home
       </button>
+      <span aria-hidden className="text-line-strong">/</span>
+      <span className="text-[13.5px] font-semibold">{s ? <>Step {s.n} of {STEPS.length} · {s.title}</> : tab === "audit" ? "Audit log" : "Calculation inputs"}</span>
+      <span className="flex-1" />
+      {p && <button onClick={() => onGo(p.id)} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-ink"><ChevronLeft className="size-3.5" />{p.n}. {p.short}</button>}
+      {n && <button onClick={() => onGo(n.id)} className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12.5px] font-medium hover:border-ink/40">Next: {n.n}. {n.short}<ArrowRight className="size-3.5" /></button>}
     </div>
   );
 }

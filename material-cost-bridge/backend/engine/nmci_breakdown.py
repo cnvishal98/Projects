@@ -48,7 +48,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from engine.impacts import quarter_index
+from engine.impacts import plain, quarter_index
 
 PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",
          "others"]
@@ -145,6 +145,8 @@ def _finish(G, L, gate, parts: dict[str, np.ndarray], lines: pd.DataFrame) -> pd
 
 def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.coc output. current / previous: the two cycles' pipeline rows."""
+    current = plain(current)
+    previous = plain(previous)
     G, L, gate = _setup(lines, current)
     bq = _base_quarter(current)
     if bq is None:
@@ -200,6 +202,7 @@ def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> p
 
 def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.yoy output. rows: the cycle's pipeline rows."""
+    rows = plain(rows)
     G, L, gate = _setup(lines, rows)
     P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]
     idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")
@@ -234,6 +237,7 @@ def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
 
 def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     """lines: impacts.qoq output. rows: the cycle's pipeline rows."""
+    rows = plain(rows)
     G, L, gate = _setup(lines, rows)
     bq = _base_quarter(rows)
     t = G.t

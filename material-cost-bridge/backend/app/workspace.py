@@ -69,6 +69,8 @@ COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
 OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
 # per-cycle tables a cycle needs before it can be calculated
 REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]
+# what a cycle needs on the Data screen (the first two to be calculated at all)
+MASTER_READY = [("forecast_volume", "Forecast volume"), ("fx", "Exchange rates"), ("cpe_prices", "CPE prices")]
 # Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold
 # these tables; they are ignored.
 RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",
@@ -197,11 +199,16 @@ def _action(fn):
 
 class Workspace:
     def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,
-                 seed_state: dict | None = None):
-        """An empty store is seeded from `seed_files` (table name -> CSV bytes), or from the made-up demo data."""
+                 seed_state: dict | None = None, master=None):
+        """An empty store is seeded from `seed_files` (table name -> CSV bytes), or from the made-up demo data.
+        `master` (a callable returning the Data screen's MasterDB) makes the calculation run on the Data screen's tables
+        once a cycle there has forecast volume and rates (app/from_master.py); until then it runs on these tables."""
         self.store = store
         self.pending: dict[str, dict] = {}
         self._ds: service.Dataset | None = None
+        self._master = master
+        self._mstamp: tuple | None = None
+        self._mtables: dict[str, pd.DataFrame] | None = None
         self._lock = threading.RLock()
         with store.atomic():
             self._seed(seed_files, source, seed_state)
@@ -242,7 +249,7 @@ class Workspace:
     # ----- helpers -----
     @property
     def cycle_state(self) -> dict:
-        cs = self.store.read_doc("cycle_state", {})
+        cs = self.store.read_doc(self._doc("cycle_state"), {})
         for c in cs.values():                         # stages saved before the workflow was simplified
             c["state"] = OLD_STATES.get(c["state"], c["state"])
             for h in c.get("history", []):
@@ -260,7 +267,7 @@ class Workspace:
         cs.setdefault(cycle, {"state": to, "history": []})
         cs[cycle]["state"] = to
         cs[cycle]["history"].append({"time": now(), "user": user, "to": to, **({"note": note} if note else {})})
-        self.store.write_doc("cycle_state", cs)
+        self.store.write_doc(self._doc("cycle_state"), cs)
 
     def _audit(self, user: str, role: str, action: str, **kw) -> None:
         self.store.append("audit", {"time": now(), "user": user, "role": role, "action": action, **kw})
@@ -269,7 +276,7 @@ class Workspace:
         df = df.reset_index(drop=True)
         self.tables[name] = df
         self.store.write_table(name, df)
-        self._ds = None
+        self._ds, self._mstamp = None, None
 
     def _check_role(self, role: str, owners: set[str]) -> None:
         if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything
@@ -294,21 +301,64 @@ class Workspace:
                              f"It must be {need}.")
 
     # ----- model run -----
-    def dataset(self) -> service.Dataset:
-        if self._ds is None:
-            self._ds = self._run()
-        return self._ds
+    def model_tables(self) -> dict[str, pd.DataFrame]:
+        """What the calculation reads: the Data screen's tables when a cycle there can be calculated, else this
+        workspace's own tables (the demo). Rebuilt whenever the Data screen or an override changes."""
+        if self._master is None:
+            return self.tables
+        from app import from_master
+        try:
+            db = self._master()
+            st = from_master.stamp(db)
+        except Exception:  # noqa: BLE001  (no Data screen database)
+            return self.tables
+        with self._lock:
+            if st != self._mstamp:
+                self._mtables = from_master.build(db, {n: self.tables[n] for n in from_master.SETTINGS})
+                self._mstamp, self._ds = st, None
+                if self._mtables is not None:
+                    self._add_states([c for c in self._mtables["cycles"]["cycle"]])
+        return self._mtables if self._mtables is not None else self.tables
 
-    def _run(self, extra: str | None = None) -> service.Dataset:
+    @property
+    def on_master(self) -> bool:
+        return self.model_tables() is not self.tables
+
+    def _doc(self, name: str) -> str:
+        """Cycle states and frozen numbers are kept apart for the Data screen's cycles and the demo's (names can match)."""
+        return f"{name}_md" if self.on_master else name
+
+    def _add_states(self, cycles: list[str]) -> None:
+        """Cycles first seen on the Data screen start open. Locking is hidden for now (owner), so cycles the app itself
+        locked on first sight (earlier versions did that) are opened again; a lock someone chose stays."""
+        cs = self.store.read_doc("cycle_state_md", {})
+        changed = False
+        for c in cycles:
+            h = cs.get(c, {}).get("history", [])
+            if c not in cs or (cs[c].get("state") == "locked" and len(h) == 1 and h[0].get("user") == "system"):
+                cs[c] = {"state": "open", "history": [{"time": now(), "user": "system", "to": "open", "note": "from the Data screen"}]}
+                changed = True
+        if changed:
+            self.store.write_doc("cycle_state_md", cs)
+
+    def dataset(self) -> service.Dataset:
+        with self._lock:             # one calculation at a time (a large one takes a while and a lot of memory)
+            t = self.model_tables()  # may reset the cached result
+            if self._ds is None:
+                self._ds = self._run(tables=t)
+            return self._ds
+
+    def _run(self, extra: str | None = None, tables: dict | None = None) -> service.Dataset:
         cs = self.cycle_state
-        run = [c for c in self.tables["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+        src = tables if tables is not None else self.model_tables()
+        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
                or c == extra]
-        t = {n: df for n, df in self.tables.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
+        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
         t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
         files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
         rows = service.run_model(service.read_model_inputs(files))
         # closed cycles show their frozen numbers, not a recalculation
-        frozen = self.store.read_doc("frozen", {})
+        frozen = self.store.read_doc(self._doc("frozen"), {})
         keep = [rows[~rows["cycle"].isin(frozen)]]
         for c, csv in frozen.items():
             if c in set(rows["cycle"]):
@@ -316,13 +366,17 @@ class Workspace:
                 keep.append(f)
         rows = pd.concat(keep, ignore_index=True)
         m = self.store.read_doc("meta", {})
+        if src is not self.tables:
+            return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)
         return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),
                                model_run=True)
 
     # ----- reads -----
     def info(self) -> dict:
+        t = self.model_tables()
         cs = self.cycle_state
-        cyc = self.tables["cycles"]
+        cyc = t["cycles"]
+        need = MASTER_READY if t is not self.tables else [(n, TABLES[n]["label"]) for n in REQUIRED_FOR_RUN]
         out = []
         for _, r in cyc.iterrows():
             c = r["cycle"]
@@ -330,11 +384,10 @@ class Workspace:
             out.append({
                 "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],
                 "settings": {k: r[k] for k in cyc.columns if k != "cycle"},
-                "readiness": [{"table": n, "label": TABLES[n]["label"],
-                               "rows": int((self.tables[n]["cycle"] == c).sum())} for n in REQUIRED_FOR_RUN],
+                "readiness": [{"table": n, "label": label, "rows": int((t[n]["cycle"] == c).sum())} for n, label in need],
                 "actions": [{"id": a, "label": v[3], "roles": sorted(v[2] | {"admin"})}
                             for a, v in ACTIONS.items() if v[0] == s["state"]],
-                "frozen": c in self.store.read_doc("frozen", {}),
+                "frozen": c in self.store.read_doc(self._doc("frozen"), {}),
                 "snapshot_only": str(r.get("snapshot_only", "")).lower() == "true",
             })
         return {"cycles": out, "states": [{"id": s, "label": STATE_LABEL[s]} for s in STATES], "roles": ROLES,
@@ -538,7 +591,7 @@ class Workspace:
     # ----- price validation (Anaplan 04.02): outliers, read-only -----
     def _ready(self, cycle: str) -> bool:
         """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""
-        cyc = self.tables["cycles"]
+        cyc = self.model_tables()["cycles"]
         so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")
         if so.any():
             return True
@@ -547,14 +600,16 @@ class Workspace:
     def _missing(self, cycle: str) -> list[str]:
         """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price
         index) is not needed."""
-        return [n for n in REQUIRED_FOR_RUN if len(self.tables[n]) and not (self.tables[n]["cycle"] == cycle).any()]
+        t = self.model_tables()
+        need = [n for n, _ in MASTER_READY[:2]] if t is not self.tables else REQUIRED_FOR_RUN
+        return [n for n in need if len(t[n]) and not (t[n]["cycle"] == cycle).any()]
 
     def flags(self, cycle: str) -> dict:
         ds = self.dataset()
         r = ds.rows[ds.rows["cycle"] == cycle]
         f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]
         lim = self.tables["validation_limits"]
-        settings = self.tables["cycles"].set_index("cycle")
+        settings = self.model_tables()["cycles"].set_index("cycle")
         on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
         out = []
         for _, x in f.sort_values(["category", "key", "quarter"]).iterrows():
@@ -590,9 +645,9 @@ class Workspace:
             raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
         if action == "close":
             ds = self.dataset()
-            frozen = self.store.read_doc("frozen", {})
+            frozen = self.store.read_doc(self._doc("frozen"), {})
             frozen[cycle] = ds.rows[ds.rows["cycle"] == cycle].to_csv(index=False)
-            self.store.write_doc("frozen", frozen)
+            self.store.write_doc(self._doc("frozen"), frozen)
         self._set_state(cycle, to, user, note)
         self._ds = None
         self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",
