@@ -101,7 +101,8 @@ export default function BuyerInputPage() {
   const [pv, setPv] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
-  const [upload, setUpload] = useState(false);
+  const [upload, setUpload] = useState<false | "file" | "excel">(false);
+  const [xlOut, setXlOut] = useState(false);   // hosted: the Edit in Excel workbook was downloaded in this visit
   const [bulk, setBulk] = useState(false);
   const [sel, setSel] = useState<Sel | null>(null);
   const [trace, setTrace] = useState(false);
@@ -233,12 +234,21 @@ export default function BuyerInputPage() {
           <FocusChips v={v} f={f} pick={pick} />
           <Methodology v={v} f={f} pick={pick} />
           <div className="mb-2 flex flex-wrap items-center justify-end gap-2">
-            <span className="mr-1 text-[12.5px] text-muted">Excel · Download{hosted ? " takes" : " and Edit in Excel take"} the {n0(v.total)} key{v.total === 1 ? "" : "s"} in the filters below</span>
+            <span className="mr-1 text-[12.5px] text-muted">Excel · Download and Edit in Excel take the {n0(v.total)} key{v.total === 1 ? "" : "s"} in the filters below</span>
             <CockpitDownload cycle={cycle} f={f} shown={v.total} />
+            {plan.kind === "api" && hosted && <>
+              <a href={`/api/download/cockpit/${encodeURIComponent(cycle)}?${query(f)}&format=xlsx&edit=1`} onClick={(e) => { if (!editable) { e.preventDefault(); return; } setXlOut(true); }}
+                aria-disabled={!editable}
+                title="Download the keys in the current filters as an Excel workbook. Type override prices there, save, then click 'Bring back from Excel'."
+                className={cx("inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-line-strong bg-surface px-3 text-[13px] font-medium text-ink shadow-card hover:bg-surface-2", !editable && "pointer-events-none opacity-50")}>
+                <FileSpreadsheet className="size-4" />Edit in Excel</a>
+              <Button variant={xlOut ? "primary" : "secondary"} icon={<FileUp className="size-4" />} onClick={() => setUpload("excel")} disabled={!editable}
+                title="Pick the workbook you saved after Edit in Excel: the changed override prices go into your draft">Bring back from Excel</Button>
+            </>}
             {plan.kind === "api" && !hosted && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
               title="Open the keys in the current filters in Excel. Each time you save there, the changed override prices come into your draft here.">
               {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
-            <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
+            <Button icon={<FileUp className="size-4" />} onClick={() => setUpload("file")} disabled={!editable}>Upload overrides</Button>
           </div>
           <Filters f={f} fixedBuyer={buyer} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
@@ -289,7 +299,7 @@ export default function BuyerInputPage() {
       )}
 
       {detail && v && <KeyDetail cycle={cycle} k={detail} onClose={() => setDetail(null)} />}
-      {upload && <UploadOverrides cycle={cycle} v={v} dr={dr} onClose={() => setUpload(false)} onSaved={() => { setUpload(false); setTick((t) => t + 1); }} />}
+      {upload && <UploadOverrides cycle={cycle} v={v} dr={dr} fromExcel={upload === "excel"} onClose={() => setUpload(false)} onSaved={() => { setUpload(false); setTick((t) => t + 1); }} />}
       {trace && v && <PriceTrace v={v} cycle={cycle} r={sel ? v.rows[sel.a[0]] ?? null : null} ci={sel ? sel.a[1] : 0} dr={dr} pv={pv} onClose={() => setTrace(false)} />}
       {bulk && v && <BulkChange v={v} f={f} cycle={cycle} sel={sel} dr={dr} pv={pv} onClose={() => setBulk(false)} />}
       {reviewOpen && v && <ReviewChanges v={v} pv={pv} busy={busy} onClose={() => setReviewOpen(false)} onSave={save} onDrop={(ids) => dr.apply((d) => { const n = { ...d }; ids.forEach((i) => delete n[i]); return n; })} />}
@@ -1320,17 +1330,18 @@ interface Check extends Preview { filename: string; read: number; rows: { key: s
 
 /** Override prices from a file. Every row is checked first, nothing saved: what would change, the rows in error (with
  *  a report to download). Then the valid prices go into the draft (to review and save as usual), or are saved now. */
-function UploadOverrides({ cycle, v, dr, onClose, onSaved }: { cycle: string; v: View | null; dr: DraftApi; onClose: () => void; onSaved: () => void }) {
+function UploadOverrides({ cycle, v, dr, fromExcel, onClose, onSaved }: { cycle: string; v: View | null; dr: DraftApi; fromExcel?: boolean; onClose: () => void; onSaved: () => void }) {
   const { actor, toast } = usePlan();
   const [file, setFile] = useState<File | null>(null);
   const [res, setRes] = useState<Check | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const ref = useRef<HTMLInputElement>(null);
-  const check = async () => {
-    if (!file) return;
+  const check = async (picked?: File) => {
+    const fl = picked ?? file;
+    if (!fl) return;
     setBusy(true); setRes(null);
-    const fd = new FormData(); fd.append("file", file);
+    const fd = new FormData(); fd.append("file", fl);
     try { setRes(await getJson<Check>(`/api/cockpit/${encodeURIComponent(cycle)}/upload/check`, { method: "POST", body: fd })); }
     catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
@@ -1365,8 +1376,8 @@ function UploadOverrides({ cycle, v, dr, onClose, onSaved }: { cycle: string; v:
   const exA = v?.forecast[0] ?? "FY27-Q1";
   const t = res?.totals;
   return (
-    <Modal wide={res ? "xl" : undefined} title={`Upload override prices · ${cycle}`} onClose={onClose}
-      footer={!res ? <><Button onClick={onClose}>Cancel</Button><Button variant="primary" icon={<FileUp className="size-4" />} onClick={check} disabled={!file || busy}>{busy ? "Checking…" : "Check file"}</Button></>
+    <Modal wide={res ? "xl" : undefined} title={`${fromExcel ? "Bring back from Excel" : "Upload override prices"} · ${cycle}`} onClose={onClose}
+      footer={!res ? <><Button onClick={onClose}>Cancel</Button><Button variant="primary" icon={<FileUp className="size-4" />} onClick={() => check()} disabled={!file || busy}>{busy ? "Checking…" : "Check file"}</Button></>
         : <div className="flex w-full flex-wrap items-center gap-2">
           <Button onClick={() => { setRes(null); setFile(null); }}>Choose another file</Button>
           <span className="flex-1" />
@@ -1378,14 +1389,22 @@ function UploadOverrides({ cycle, v, dr, onClose, onSaved }: { cycle: string; v:
         </div>}>
       {!res ? (
         <div className="space-y-3 text-[13.5px] text-ink-2">
+          {fromExcel ? <>
+            <p>Pick the workbook from <b>Edit in Excel</b> after you saved it (usually in your Downloads folder). The changed <i>Override price</i> cells are checked and you see what they would change before they go into your draft.</p>
+            <ul className="list-disc space-y-1 pl-5 text-[13px]">
+              <li>An empty cell changes nothing. Write <b>remove</b> to take an override off (back to the calculated price).</li>
+              <li>Prices are saved here (Review &amp; save, with a reason), not in the file.</li>
+            </ul>
+          </> : <>
           <p>Excel, CSV or tab-delimited text; decimal comma or dot. The easiest is the <b>override template</b> (Download menu): one row per key and quarter with today's price; fill in <i>Override price</i>.</p>
           <ul className="list-disc space-y-1 pl-5 text-[13px]">
             <li>Also read: the grid download with its <i>Override price</i> columns filled in, or any file with the columns <span className="font-mono text-[12px]">5 Key · Quarter · Override price</span> (quarter as {exA} or Q{exA.slice(-1)} FY{exA.slice(2, 4)}).</li>
             <li>An empty cell changes nothing. Write <b>remove</b> to take an override off (back to the calculated price).</li>
           </ul>
           <p className="text-[12.5px] text-muted">The file is checked first and nothing is saved: you see what would change and any rows in error, with a report to download.</p>
+          </>}
           <div className="flex items-center gap-2">
-            <input ref={ref} type="file" accept=".xlsx,.xlsm,.csv,.txt,.tsv" className="hidden" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+            <input ref={ref} type="file" accept=".xlsx,.xlsm,.csv,.txt,.tsv" className="hidden" onChange={(e) => { const fl = e.target.files?.[0] ?? null; setFile(fl); if (fl && fromExcel) void check(fl); }} />
             <Button icon={<FileUp className="size-4" />} onClick={() => ref.current?.click()}>Choose file</Button>
             <span className="truncate text-[13px]">{file?.name ?? "No file chosen"}</span>
           </div>

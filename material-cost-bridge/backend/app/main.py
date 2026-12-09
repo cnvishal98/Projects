@@ -760,17 +760,28 @@ def cockpit_template(cycle: str, request: Request, format: Fmt = "xlsx"):
 def cockpit_download(cycle: str, request: Request, format: Fmt = "xlsx"):
     import pandas as pd
     from app.cockpit import InputError
-    args = {k: v for k, v in dict(request.query_params).items() if k != "format"}
+    edit = request.query_params.get("edit") == "1"     # Edit in Excel on the hosted app: download, edit, bring back
+    args = {k: v for k, v in dict(request.query_params).items() if k not in ("format", "edit")}
     try:
         head, rows = cockpit().export_rows(cycle, **_cockpit_args(args))
     except InputError as e:
         raise HTTPException(404, str(e)) from e
     from app.workspace import now
-    notes = [("Contents", f"Buyer input, cycle {cycle}: forecast price, source and override price by 5 Key and quarter"),
-             ("Downloaded", now()),
-             ("Loading overrides", "Fill the 'Override price' columns (empty = no override) and load this file with "
-                                   "'Upload overrides' on the Buyer input screen. Keep the 5 Key column and headers.")]
-    return _send({"Buyer input": pd.DataFrame(rows, columns=head)}, f"buyer-input-{cycle}", format, notes)
+    notes = [("Contents", f"Buyer input, cycle {cycle}: forecast price, source and override price by 5 Key and quarter"
+                          + (f" ({len(rows):,} keys)" if edit else "")),
+             ("Downloaded", now())]
+    if edit:
+        notes += [("Editing", "Type prices in the 'Override price' columns and save the file. Then click 'Bring back from "
+                              "Excel' on the Buyer input screen and pick this file: the changed prices go into your "
+                              "draft there. Write 'remove' in a cell to go back to the calculated price (an empty cell "
+                              "changes nothing). Other columns are not read. Keep the 5 Key column and the headers."),
+                  ("Saving", "Prices are saved on the Buyer input screen (Review & save, with a reason), not in this file.")]
+    else:
+        notes += [("Loading overrides", "Fill the 'Override price' columns (empty = no change; 'remove' = back to the "
+                                        "calculated price) and load this file with 'Upload overrides' on the Buyer input "
+                                        "screen. Keep the 5 Key column and headers.")]
+    name = f"buyer-input-{cycle}-edit-in-excel" if edit else f"buyer-input-{cycle}"
+    return _send({"Buyer input": pd.DataFrame(rows, columns=head)}, name, format, notes)
 
 
 # ---------- Edit in Excel (app on the buyer's own computer): open the grid in Excel, pick up each save ----------

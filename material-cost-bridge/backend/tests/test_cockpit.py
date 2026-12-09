@@ -131,6 +131,9 @@ def test_api(tmp_path, monkeypatch):
     # the Excel download loads straight back (it has an 'About' sheet before the data)
     import io
     from openpyxl import load_workbook
+    r = c.get("/api/download/cockpit/Zzz-30?format=xlsx&edit=1")   # hosted Edit in Excel: same grid, editing notes
+    assert "edit-in-excel" in r.headers["content-disposition"]
+    assert "Bring back from Excel" in str([x.value for x in load_workbook(io.BytesIO(r.content)).worksheets[0]["B"]])
     wb = load_workbook(io.BytesIO(c.get("/api/download/cockpit/Zzz-30?format=xlsx").content))
     ws = wb["Buyer input"]
     col = [x.value for x in ws[1]].index("FY30-Q4 Override price") + 1
@@ -406,3 +409,29 @@ def test_snapshot_sample_loads_back(ck, tmp_path):
     m.load_file(ck.db, "sample.xlsx", f, cycle="Oct-26", say=lambda *_: None)
     keys = {r[0] for r in ck.db._q("SELECT key FROM md_snapshot WHERE cycle = 'Aug-26'")}
     assert K1 in keys and K3 not in keys             # K3 has no price, so it is not in the sample
+
+
+def test_hosted_edit_in_excel_round_trip(ck):
+    """Hosted Edit in Excel: the downloaded grid comes back through the upload check; existing overrides count as
+    unchanged, an edited cell as one change, 'remove' takes an override off."""
+    import io
+
+    import pandas as pd
+    from openpyxl import load_workbook
+
+    from app import excel
+    ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q2", "price": 7}], "seed", "Ann")
+    head, rows = ck.export_rows("Oct-26")
+    wb = load_workbook(io.BytesIO(excel.to_xlsx({"Buyer input": pd.DataFrame(rows, columns=head)})))
+    ws = wb["Buyer input"]
+    cols = [x.value for x in ws[1]]
+    at = {ws.cell(row=i, column=1).value: i for i in range(2, ws.max_row + 1)}
+    ws.cell(row=at[K2], column=cols.index("FY27-Q3 Override price") + 1, value=3.5)
+    buf = io.BytesIO(); wb.save(buf)
+    parsed = ck.parse_upload("Oct-26", "buyer-input-Oct-26-edit-in-excel.xlsx", buf.getvalue())
+    p = ck.preview("Oct-26", parsed, with_rows=True)
+    assert p["rows"] == [{"key": K2, "quarter": "FY27-Q3", "price": 3.5}] and p["unchanged"] == 1
+    ws.cell(row=at[K1], column=cols.index("FY27-Q2 Override price") + 1, value="remove")
+    buf = io.BytesIO(); wb.save(buf)
+    p = ck.preview("Oct-26", ck.parse_upload("Oct-26", "e.xlsx", buf.getvalue()), with_rows=True)
+    assert {"key": K1, "quarter": "FY27-Q2", "price": ""} in p["rows"]
