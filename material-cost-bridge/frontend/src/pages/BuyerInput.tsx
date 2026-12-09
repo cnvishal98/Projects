@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, FileSpreadsheet, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
@@ -103,6 +103,7 @@ export default function BuyerInputPage() {
   const [reviewOpen, setReviewOpen] = useState(false);
   const [lastSave, setLastSave] = useState<{ changes: Change[]; reason: string } | null>(null);
   const [tick, setTick] = useState(0);
+  const xl = useExcelLink(cycle, f, dr, toast);
   const [mode, setMode] = useState<CellMode>(() => { try { return (localStorage.getItem("mcb-bi-cell") as CellMode) || "qoq"; } catch { return "qoq"; } });
   const pickMode = (m: CellMode) => { setMode(m); try { localStorage.setItem("mcb-bi-cell", m); } catch { /* ignore */ } };
 
@@ -199,21 +200,36 @@ export default function BuyerInputPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 text-[13px]"><span className="text-muted">Cycle</span>
-            <select value={cycle} onChange={(e) => { setCycle(e.target.value); setOffset(0); setLastSave(null); }} aria-label="Cycle"
+            <select value={cycle} onChange={(e) => { xl.stop(); setCycle(e.target.value); setOffset(0); setLastSave(null); }} aria-label="Cycle"
               className="h-9 cursor-pointer rounded-[9px] border border-line-strong bg-surface px-2.5 text-[13px] font-medium shadow-card">
               {(cycles ?? []).map((c) => <option key={c.cycle} value={c.cycle}>{c.cycle}{c.editable ? "" : " · locked"}</option>)}
             </select></label>
           {v && <CockpitDownload cycle={cycle} f={f} shown={v.total} />}
+          {plan.kind === "api" && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
+            title="Open the keys in the current filters in Excel. Each time you save there, the changed override prices come into your draft here.">
+            {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
           <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
         </div>
       </div>
+
+      {xl.link && (
+        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-fav-soft px-4 py-2.5 text-[13px] text-fav-text ring-1 ring-inset ring-fav/25">
+          <FileSpreadsheet className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">
+            <b className="font-semibold">Linked to Excel: {xl.link.file}</b> ({n0(xl.link.keys)} key{xl.link.keys === 1 ? "" : "s"}).
+            {" "}Type prices in the <i>Override price</i> columns and save in Excel (Ctrl+S): they come into your draft here within a few seconds. Then Review &amp; save as usual.
+            {!xl.link.opened && <span className="block text-[12px]">Open it yourself in Excel: <span className="font-mono">{xl.link.path}</span></span>}
+          </span>
+          <Button onClick={xl.stop}>Stop</Button>
+        </div>
+      )}
 
       {cyc && !cyc.editable && <div className="mb-3 rounded-xl bg-surface-2 px-4 py-2 text-[13px] text-ink-2 ring-1 ring-inset ring-line">{cyc.why}</div>}
 
       {!v ? <div className="skeleton h-96" /> : (
         <>
           <Kpis v={v} f={f} pick={pick} />
-          <MissingPanel v={v} f={f} pick={pick} onOpen={setDetail} />
+          <MissingPanel v={v} f={f} pick={pick} />
           <FocusChips v={v} f={f} pick={pick} />
           <Methodology v={v} f={f} pick={pick} />
           <Filters v={v} f={f} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
@@ -340,51 +356,19 @@ function Card({ label, value, sub, foot, tone, bar, barTone, active, onClick }: 
   );
 }
 
-/** Missing prices, split by whether the quarter has forecast demand; those with demand ranked by forecast exposure. */
-function MissingPanel({ v, f, pick, onOpen }: { v: View; f: Filt; pick: Pick; onOpen: (k: string) => void }) {
+/** One line: keys with forecast volume but no price (their spend is missing from the forecast), with a rough value. */
+function MissingPanel({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
   const m = v.summary.missing_demand;
-  const none = v.summary.missing_nodemand;
-  if (!m.lines && !none) return null;
+  if (!m.lines) return null;
+  const on = f.exception === "missing_demand";
   return (
-    <section className="card mb-4 grid gap-0 overflow-hidden lg:grid-cols-[1fr_minmax(260px,340px)]">
-      <div className="p-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-[14px] font-semibold">Missing prices with forecast demand</h2>
-          {m.lines > 0 && <button onClick={() => pick({ ...NO_FOCUS, exception: "missing_demand", sort: "exposure" })}
-            className={cx("text-[12.5px] font-medium underline", f.exception === "missing_demand" && "text-muted no-underline")}>
-            {f.exception === "missing_demand" ? "Shown below" : `Show all ${n0(m.lines)}, largest exposure first`}</button>}
-        </div>
-        {m.lines === 0 ? <p className="mt-1 text-[13px] text-ink-2">None: every quarter with forecast demand has a price.</p> : (
-          <>
-            <p className="mt-1 text-[13px] text-ink-2">
-              <b className="tnum font-semibold text-adv-text">{n0(m.lines)}</b> line{m.lines === 1 ? "" : "s"} · forecast exposure <b className="tnum font-semibold">{eur(m.exposure)}</b>
-              {m.valued_same_gli > 0 && <span className="text-muted"> · {n0(m.valued_same_gli)} valued at the same GLI's price elsewhere</span>}
-              {m.not_valued > 0 && <span className="text-muted"> · {n0(m.not_valued)} not valued (no price for the key or its GLI)</span>}
-            </p>
-            <ol className="mt-3 divide-y divide-line rounded-lg ring-1 ring-inset ring-line">
-              {m.top.map((t, i) => (
-                <li key={t.key} className="flex items-center gap-3 px-3 py-2 text-[12.5px]">
-                  <span className="tnum w-4 text-muted">{i + 1}</span>
-                  <button onClick={() => onOpen(t.key)} className="min-w-0 flex-1 text-left">
-                    <span className="block truncate font-medium hover:underline">{t.description || t.key}</span>
-                    <span className="block truncate font-mono text-[11px] text-muted">{t.key}</span>
-                  </button>
-                  <span className="tnum shrink-0 text-right text-muted">{n0(Math.round(t.missing_volume))} {t.uom}</span>
-                  <span className="tnum w-24 shrink-0 text-right font-semibold" title={t.basis === "same GLI" ? "Valued at the median price of the same GLI at other keys" : undefined}>
-                    {t.valued ? eur(t.exposure) : "not valued"}{t.basis === "same GLI" && <span className="ml-0.5 text-muted">*</span>}</span>
-                </li>
-              ))}
-            </ol>
-          </>
-        )}
-      </div>
-      <div className="border-t border-line bg-surface-2/50 p-4 lg:border-l lg:border-t-0">
-        <h2 className="text-[14px] font-semibold">Missing prices, no forecast demand</h2>
-        <p className="mt-1 text-[13px] text-ink-2"><b className="tnum font-semibold">{n0(none)}</b> line{none === 1 ? "" : "s"}. No cost impact while there is no volume; fix when convenient.</p>
-        {none > 0 && <button onClick={() => pick({ ...NO_FOCUS, exception: "missing_nodemand", sort: "spend_4q" })} className="mt-2 text-[12.5px] font-medium underline">Show them</button>}
-        <p className="mt-3 text-[11.5px] leading-snug text-muted">Exposure = the missing quarters' forecast volume × the key's latest actual price (else a CPE or previous-cycle price of another quarter; * else the median price of the same GLI and unit at other keys), in EUR.</p>
-      </div>
-    </section>
+    <div className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-adv-soft px-4 py-2.5 text-[13px] text-adv-text ring-1 ring-inset ring-adv/25"
+      title="Rough value: the missing quarters' forecast volume at the key's latest known price, else the typical price of the same GLI at other keys, in EUR.">
+      <span><b className="tnum font-semibold">{n0(m.lines)}</b> key{m.lines === 1 ? "" : "s"} with forecast volume but no price
+        {m.exposure > 0 && <> (≈ <b className="tnum font-semibold">{eur(m.exposure)}</b> of spend missing from the forecast)</>}</span>
+      <button onClick={() => pick({ ...NO_FOCUS, ...(on ? {} : { exception: "missing_demand", sort: "exposure" }) })}
+        className="font-medium underline">{on ? "Show all keys" : "Show them, largest first"}</button>
+    </div>
   );
 }
 
@@ -527,6 +511,50 @@ function Pill({ children, onX }: { children: React.ReactNode; onX: () => void })
 // ---------- unsaved override prices (the draft): kept in this browser, with undo and redo ----------
 type Draft = Record<string, string>;      // "key|quarter" -> price as typed (normalised), or "" = remove the override
 type Toast = (kind: "ok" | "error" | "info", text: string) => void;
+interface XlLink { file: string; path: string; opened: boolean; keys: number }
+interface XlChanges extends Partial<Check> { active: boolean; changed?: boolean; gone?: boolean; busy?: boolean; problem?: string }
+
+/** Edit in Excel (app on this computer): the grid opened in Excel; every save there is picked up (polled every 3 s)
+ *  and the changed override prices go into the draft, to be reviewed and saved as usual. */
+function useExcelLink(cycle: string, f: Filt, dr: DraftApi, toast: (kind: "ok" | "error", msg: string) => void) {
+  const [link, setLink] = useState<XlLink | null>(null);
+  const [busy, setBusy] = useState(false);
+  const url = `/api/cockpit/${encodeURIComponent(cycle)}/excel`;
+  const start = async () => {
+    setBusy(true);
+    try {
+      const r = await getJson<XlLink>(`${url}?${query(f)}`, { method: "POST" });
+      setLink(r);
+      toast("ok", r.opened ? `${r.file} is opening in Excel.` : `Saved ${r.file}: open it in Excel.`);
+    } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
+  };
+  const stop = () => {
+    if (!link) return;
+    setLink(null);
+    fetch(url, { method: "DELETE" }).catch(() => { /* ignore */ });
+  };
+  const apply = dr.apply;
+  useEffect(() => {
+    if (!link || !cycle) return;
+    let live = true;
+    const id = setInterval(async () => {
+      let r: XlChanges;
+      try { r = await getJson<XlChanges>(url); } catch { return; }      // the app is restarting: try again
+      if (!live) return;
+      if (!r.active) { setLink(null); if (r.gone) toast("error", "The Excel file was moved or deleted, so the link is off."); return; }
+      if (r.problem) { toast("error", `Your last save in Excel could not be read: ${r.problem}`); return; }
+      if (!r.changed) return;
+      const got = r.rows ?? [];
+      if (got.length) apply((d) => { const n = { ...d }; for (const x of got) n[`${x.key}|${x.quarter}`] = x.price === "" ? "" : String(x.price); return n; });
+      const errs = r.error_count ?? 0;
+      if (got.length) toast("ok", `${n0(got.length)} price${got.length === 1 ? "" : "s"} from Excel added to your draft.${errs ? ` ${n0(errs)} not taken (first: ${r.errors?.[0]?.key} ${r.errors?.[0]?.quarter}: ${r.errors?.[0]?.problem}).` : ""}`);
+      else if (errs) toast("error", `${n0(errs)} price${errs === 1 ? "" : "s"} from Excel not taken (first: ${r.errors?.[0]?.key} ${r.errors?.[0]?.quarter}: ${r.errors?.[0]?.problem}).`);
+    }, 3000);
+    return () => { live = false; clearInterval(id); };
+  }, [link, cycle, url, apply, toast]);
+  return { link, busy, start, stop };
+}
+
 interface DraftApi { draft: Draft; kept: boolean; apply: (fn: (d: Draft) => Draft) => void; undo: () => void; redo: () => void; canUndo: boolean; canRedo: boolean; reset: () => void }
 const DRAFT_KEY = "mcb-bi-draft:";
 const NO_DRAFT: Draft = {};

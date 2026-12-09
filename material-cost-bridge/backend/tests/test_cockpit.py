@@ -292,3 +292,47 @@ def test_missing_data_is_none_and_zero_is_zero(ck):
     assert r3["fc_volume"] is None and r3["price"][:2] == [None, None] and r3["cpe"][3] is None
     assert r1["cpe"][3] == 9.0 and r1["status"] == "Recent actual volume" and r3["status"] == "No recent actual volume"
     assert rows[K3]["coc_pct"] is None
+
+
+def test_edit_in_excel_picks_up_saves(ck, tmp_path):
+    """The linked workbook: nothing until it is saved again; then only the override cells that changed, checked like an
+    upload; a cleared cell takes the saved override off."""
+    import io
+
+    import pandas as pd
+    from openpyxl import load_workbook
+
+    from app import excel
+    from app.excel_link import ExcelLink
+
+    ck.save_overrides("Oct-26", [{"key": K1, "quarter": "FY27-Q2", "price": 7}], "seed", "Ann")
+    head, rows = ck.export_rows("Oct-26")
+    link = ExcelLink(tmp_path / "excel", open_files=False)
+    out = link.start(ck, "Oct-26", excel.to_xlsx({"Buyer input": pd.DataFrame(rows, columns=head)}))
+    path = tmp_path / "excel" / out["file"]
+    assert link.changes(ck, "Oct-26") == {"active": True, "changed": False}
+
+    bump = [0]
+
+    def save(edit):
+        bump[0] += 5
+        wb = load_workbook(path)
+        ws = wb["Buyer input"]
+        cols = [x.value for x in ws[1]]
+        r = {ws.cell(row=i, column=1).value: i for i in range(2, ws.max_row + 1)}
+        edit(lambda k, h, v: setattr(ws.cell(row=r[k], column=cols.index(h) + 1), "value", v))
+        buf = io.BytesIO()
+        wb.save(buf)
+        path.write_bytes(buf.getvalue())
+        st = path.stat()
+        os.utime(path, (st.st_atime, st.st_mtime + bump[0]))   # a later save, even on a coarse clock
+
+    save(lambda put: put(K2, "FY27-Q3 Override price", 3.5))
+    ch = link.changes(ck, "Oct-26")
+    assert ch["changed"] and [(x["key"], x["quarter"], float(x["price"])) for x in ch["rows"]] == [(K2, "FY27-Q3", 3.5)]
+    assert link.changes(ck, "Oct-26")["changed"] is False          # read once only
+    save(lambda put: put(K1, "FY27-Q2 Override price", None))
+    ch = link.changes(ck, "Oct-26")
+    assert [(x["key"], x["quarter"], x["price"]) for x in ch["rows"]] == [(K1, "FY27-Q2", "")]
+    link.stop("Oct-26")
+    assert link.changes(ck, "Oct-26") == {"active": False}

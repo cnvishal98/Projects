@@ -667,6 +667,60 @@ def cockpit_download(cycle: str, request: Request, format: Fmt = "xlsx"):
     return _send({"Buyer input": pd.DataFrame(rows, columns=head)}, f"buyer-input-{cycle}", format, notes)
 
 
+# ---------- Edit in Excel (app on the buyer's own computer): open the grid in Excel, pick up each save ----------
+_excel: dict[str, Any] = {}
+
+
+def excel_link():
+    from app.excel_link import ExcelLink
+    if "link" not in _excel:
+        _excel["link"] = ExcelLink(ROOT / "excel")
+    return _excel["link"]
+
+
+@app.post("/api/cockpit/{cycle}/excel")
+def cockpit_excel_start(cycle: str, request: Request):
+    """Saves the grid for the keys in the filters as a workbook on this computer and opens it in Excel."""
+    import pandas as pd
+    from app.cockpit import InputError
+    from app.workspace import now
+    c = cockpit()
+    try:
+        head, rows = c.export_rows(cycle, **_cockpit_args(dict(request.query_params)))
+    except InputError as e:
+        raise HTTPException(404, str(e)) from e
+    notes = [("Contents", f"Buyer input, cycle {cycle}: forecast price, source and override price by 5 Key and quarter "
+                          f"({len(rows):,} keys)"),
+             ("Opened", now()),
+             ("Linked to the app", "Type prices in the 'Override price' columns and save (Ctrl+S): while the Buyer input "
+                                   "screen is open, the changed prices appear in your draft there within a few seconds. "
+                                   "Clear a cell (or write 'remove') to go back to the calculated price. Other columns are "
+                                   "not read. Keep the 5 Key column and the headers."),
+             ("Saving", "Prices are saved on the Buyer input screen (Review & save, with a reason), not in this file.")]
+    data = excel.to_xlsx({"Buyer input": pd.DataFrame(rows, columns=head)}, notes)
+    try:
+        out = excel_link().start(c, cycle, data)
+    except (OSError, InputError) as e:
+        raise HTTPException(409, str(e)) from e
+    return {**out, "keys": len(rows)}
+
+
+@app.get("/api/cockpit/{cycle}/excel")
+def cockpit_excel_changes(cycle: str):
+    """Polled by the screen: override prices changed in the linked workbook since it was last read."""
+    from app.cockpit import InputError
+    try:
+        return {**(excel_link().active(cycle) or {}), **excel_link().changes(cockpit(), cycle)}
+    except InputError as e:
+        return {"active": True, "changed": False, "problem": str(e)}
+
+
+@app.delete("/api/cockpit/{cycle}/excel")
+def cockpit_excel_stop(cycle: str):
+    excel_link().stop(cycle)
+    return {"ok": True}
+
+
 @app.get("/api/download/audit")
 def download_audit(format: Fmt = "xlsx", table: str | None = None, cycle: str | None = None):
     import pandas as pd
