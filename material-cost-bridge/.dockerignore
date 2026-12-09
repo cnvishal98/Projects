@@ -1,0 +1,15 @@
+# Keep client data, secrets and local state out of the package
+data/
+**/.env
+**/.env.*
+**/.venv/
+**/.workspace/
+**/__pycache__/
+**/node_modules/
+frontend/
+prototype/
+backend/tests/
+*.xlsx
+*.xlsm
+*.xls
+.git/

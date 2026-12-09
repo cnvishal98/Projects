@@ -1,0 +1,44 @@
+# Putting the app online: Render (the app) + Supabase (the data)
+
+The app runs on Render from the Docker package (`Dockerfile`); its data (loaded files, overrides, audit log)
+is kept in a Supabase PostgreSQL database. Every push to `main` redeploys the app on Render by itself.
+
+**Before you start:** there is no sign-in yet, so anyone with the link can see and change everything. Only load
+made-up data. Real client data needs company-approved hosting (see CLAUDE.md).
+
+## 1. Supabase: create the database (about 5 minutes)
+
+1. Go to supabase.com, sign in (GitHub works) and click **New project**.
+2. Give it a name, choose a **database password** (keep it somewhere safe) and a region close to you, e.g. Frankfurt.
+3. When the project is ready, click **Connect** at the top.
+4. Under **Connection string**, pick **Session pooler** (not "Direct connection": Render cannot reach that one).
+5. Copy the string. It looks like
+   `postgresql://postgres.abcdefgh:[YOUR-PASSWORD]@aws-0-eu-central-1.pooler.supabase.com:5432/postgres`.
+   Replace `[YOUR-PASSWORD]` with your database password.
+
+The app creates its own tables on the first start; there is nothing to set up in Supabase.
+
+## 2. Render: create the app (about 10 minutes, the first build takes a few minutes)
+
+1. Go to render.com, sign in with GitHub and allow access to the `Projects` repository.
+2. Click **New** → **Blueprint**, pick the repository and branch `main`. Render reads `render.yaml`.
+3. It asks for **MCB_DATABASE_URL**: paste the Supabase string from step 1. Click **Apply**.
+4. When the build is done, Render shows the link (e.g. `https://material-cost-planning.onrender.com`). Open it.
+
+## What to expect
+
+- **Free Render plan:** the app sleeps after about 15 minutes without visits; the first visit then takes up to a minute.
+  It has about 0.5 GB of memory: fine for small or demo files, too little for a full 100k-key extract (a paid plan with
+  2 GB, about $25 a month, is needed for that). The first screen after a wake-up recalculates the figures once.
+- **Free Supabase plan:** 500 MB of data; the project pauses after a week without use (restart it from the Supabase page).
+- **Edit in Excel is hidden** online (it needs the app on your own computer); buyers use Download and Upload overrides.
+- **Updates:** each push to `main` redeploys; an open page offers **Refresh** when the new version is live.
+
+## Running the package yourself (optional)
+
+```bash
+docker build -t material-cost-planning material-cost-bridge
+docker run -p 8000:8000 -e MCB_DATABASE_URL="postgresql://..." material-cost-planning
+```
+
+Without `MCB_DATABASE_URL` the data is kept inside the container and lost when it stops.

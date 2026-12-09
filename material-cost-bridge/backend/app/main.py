@@ -49,6 +49,7 @@ async def time_requests(request, call_next):
 
 
 MAX_UPLOAD = 50 * 1024 * 1024
+HOSTED = os.environ.get("MCB_HOSTED") == "1"   # on a server (e.g. Render): no Edit in Excel, no files opened on this machine
 ROOT = Path(os.environ.get("MCB_WORKSPACE", Path(__file__).resolve().parents[1] / ".workspace"))
 
 
@@ -255,8 +256,8 @@ def version():
     try:
         v = (Path(__file__).resolve().parents[1] / ".version").read_text(encoding="utf-8").strip()
     except OSError:
-        v = "local"
-    return {"version": v}
+        v = os.environ.get("RENDER_GIT_COMMIT", "")[:7] or "local"
+    return {"version": v, "hosted": HOSTED}
 
 
 # ----- downloads: every table and report, as Excel (.xlsx) or CSV -----
@@ -731,6 +732,8 @@ def cockpit_excel_start(cycle: str, request: Request):
     import pandas as pd
     from app.cockpit import InputError
     from app.workspace import now
+    if HOSTED:
+        raise HTTPException(400, "Edit in Excel works only with the app on your own computer. Use Download and Upload overrides instead.")
     c = cockpit()
     try:
         head, rows = c.export_rows(cycle, **_cockpit_args(dict(request.query_params)))

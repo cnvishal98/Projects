@@ -88,6 +88,8 @@ export default function BuyerInputPage() {
   const [cycle, setCycle] = useState("");
   const [focus] = useState(takeInputFocus);  // handed over from Home
   const [fState, setF] = useState<Filt>(() => ({ ...EMPTY, exception: focus?.exception ?? "", q: focus?.q ?? "" }));
+  const [hosted, setHosted] = useState(false);  // on a server: Edit in Excel needs the app on this computer
+  useEffect(() => { fetch("/api/version").then((r) => r.ok ? r.json() : null).then((v) => setHosted(!!v?.hosted)).catch(() => {}); }, []);
   const buyer = actor.buyer ?? "";              // working as one buyer: only their keys, everywhere on this screen
   const f = useMemo<Filt>(() => (buyer ? { ...fState, buyer } : fState), [fState, buyer]);
   const [qText, setQText] = useState(focus?.q ?? "");
@@ -230,9 +232,9 @@ export default function BuyerInputPage() {
           <FocusChips v={v} f={f} pick={pick} />
           <Methodology v={v} f={f} pick={pick} />
           <div className="mb-2 flex flex-wrap items-center justify-end gap-2">
-            <span className="mr-1 text-[12.5px] text-muted">Excel · Download and Edit in Excel take the {n0(v.total)} key{v.total === 1 ? "" : "s"} in the filters below</span>
+            <span className="mr-1 text-[12.5px] text-muted">Excel · Download{hosted ? " takes" : " and Edit in Excel take"} the {n0(v.total)} key{v.total === 1 ? "" : "s"} in the filters below</span>
             <CockpitDownload cycle={cycle} f={f} shown={v.total} />
-            {plan.kind === "api" && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
+            {plan.kind === "api" && !hosted && <Button icon={<FileSpreadsheet className="size-4" />} onClick={xl.start} disabled={!editable || xl.busy}
               title="Open the keys in the current filters in Excel. Each time you save there, the changed override prices come into your draft here.">
               {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
             <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>

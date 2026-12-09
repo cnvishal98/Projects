@@ -96,6 +96,11 @@ row), `mcb_doc` (cycle stages, reviews, frozen results) and `mcb_log` (the audit
 saved in one transaction, and actions run one at a time. An empty database is seeded with the demo data.
 `backend/tests/test_db.py` runs against a throw-away database given in `MCB_TEST_DATABASE_URL`.
 
+## Put it online (Render + Supabase)
+
+See [docs/deploy_render_supabase.md](docs/deploy_render_supabase.md): the app runs on Render from the `Dockerfile`,
+the data is kept in a Supabase PostgreSQL database. No sign-in yet, so only load made-up data there.
+
 ## Tests
 
 ```bash

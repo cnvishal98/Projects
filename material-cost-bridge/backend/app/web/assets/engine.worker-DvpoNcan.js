@@ -1098,13 +1098,22 @@ CREATE INDEX IF NOT EXISTS mcb_log_name ON mcb_log (name, id);
 """
 
 
+def pg_connect(url: str):
+    """A PostgreSQL connection that also works through a hosted pooler (e.g. Supabase): no server-side prepared
+    statements (a transaction pooler does not keep them) and TCP keep-alives so an idle connection is not dropped."""
+    import psycopg
+
+    return psycopg.connect(url, autocommit=True, prepare_threshold=None,
+                           keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5)
+
+
 class PostgresStore:
     def __init__(self, url: str):
         import psycopg  # only needed when a database is configured
 
         self._psycopg = psycopg
         self.url = url
-        self.conn = psycopg.connect(url, autocommit=True)
+        self.conn = pg_connect(url)
         self._lock = threading.RLock()
         self._depth = 0
         with self.conn.cursor() as cur:
@@ -1834,8 +1843,8 @@ class MasterDB:
         self._local = threading.local()
         self.path, self.url = path, url
         if url:
-            import psycopg
-            self.conn = psycopg.connect(url, autocommit=True)
+            from app.db import pg_connect
+            self.conn = pg_connect(url)
             self.kind = "postgres"
         else:
             path = Path(path)
@@ -1854,8 +1863,8 @@ class MasterDB:
                 c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)
             return c
         if self._reader is None:
-            import psycopg
-            self._reader = psycopg.connect(self.url, autocommit=True)
+            from app.db import pg_connect
+            self._reader = pg_connect(self.url)
         return self._reader
 
     @contextmanager

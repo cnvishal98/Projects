@@ -11,3 +11,6 @@ dependencies = ["pandas>=2.2", "numpy", "fastapi", "uvicorn", "python-multipart"
 [project.optional-dependencies]
 dev = ["pytest", "httpx"]
 postgres = ["psycopg[binary]>=3.2"]
+
+[tool.setuptools.packages.find]
+include = ["app*", "engine*"]

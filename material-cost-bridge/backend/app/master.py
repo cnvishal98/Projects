@@ -178,8 +178,8 @@ class MasterDB:
         self._local = threading.local()
         self.path, self.url = path, url
         if url:
-            import psycopg
-            self.conn = psycopg.connect(url, autocommit=True)
+            from app.db import pg_connect
+            self.conn = pg_connect(url)
             self.kind = "postgres"
         else:
             path = Path(path)
@@ -198,8 +198,8 @@ class MasterDB:
                 c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)
             return c
         if self._reader is None:
-            import psycopg
-            self._reader = psycopg.connect(self.url, autocommit=True)
+            from app.db import pg_connect
+            self._reader = pg_connect(self.url)
         return self._reader
 
     @contextmanager

@@ -1,0 +1,18 @@
+# Render setup for Material Cost Planning (see material-cost-bridge/docs/deploy_render_supabase.md).
+# The database is Supabase (PostgreSQL); its connection string is entered in Render, never stored here.
+services:
+  - type: web
+    name: material-cost-planning
+    runtime: docker
+    plan: free
+    rootDir: material-cost-bridge
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/version
+    envVars:
+      - key: MCB_DATABASE_URL
+        sync: false            # Render asks for it: the Supabase "Session pooler" connection string
+      - key: MCB_CALC_PROCESS
+        value: "0"             # free plan (0.5 GB): calculate in the same process to save memory
