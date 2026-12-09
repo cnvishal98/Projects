@@ -479,16 +479,19 @@ function Filters({ v, f, qText, setQText, pick, onClear }: { v: View; f: Filt; q
   const sel = "h-8 min-w-[110px] flex-1 rounded-[8px] border border-line-strong bg-surface px-2 text-[12.5px] shadow-card";
   return (
     <section className="mb-4">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-end gap-2">
         <label className="flex h-8 min-w-[220px] flex-[2] items-center gap-2 rounded-[8px] border border-line-strong bg-surface px-2.5 shadow-card">
           <Search className="size-4 text-muted" />
           <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="Search 5 Key, GLI, description, supplier…" aria-label="Search keys" className="w-full bg-transparent text-[12.5px] outline-none" />
         </label>
         {FILTERS.map((x) => (
-          <select key={x.id} aria-label={x.label} value={f[x.id] ?? ""} onChange={(e) => pick({ [x.id]: e.target.value })} className={cx(sel, f[x.id] && "font-semibold")}>
-            <option value="">{x.label}: all</option>
-            {(v.options[x.id] ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
-          </select>
+          <label key={x.id} className="flex min-w-[110px] flex-1 flex-col gap-0.5">
+            <span className="px-0.5 text-[11.5px] font-medium text-muted">{x.label}</span>
+            <select aria-label={x.label} value={f[x.id] ?? ""} onChange={(e) => pick({ [x.id]: e.target.value })} className={cx(sel, "w-full", f[x.id] && "font-semibold")}>
+              <option value="">All</option>
+              {(v.options[x.id] ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
+            </select>
+          </label>
         ))}
       </div>
       {any && (
@@ -717,10 +720,10 @@ const GridRow = memo(function GridRow({ v, r, ri, cells, pk, c0, c1, activeCi, e
       </td>
       <td style={{ left: L1, width: KEY_W, minWidth: KEY_W, maxWidth: KEY_W }} className={cx(frozen, cell, "px-3 py-1.5")}>
         <button onClick={() => h.current.onOpen(r.key)} className="flex w-full min-w-0 items-baseline gap-1.5 text-left" title={`${r.description}\n${r.key}\n${[r.site, r.supplier, r.buyer].filter(Boolean).join(" · ")}\nClick for the detail and override history`}>
-          <span className="truncate font-medium hover:underline">{r.description || r.gli_code}</span>
+          <span className="truncate font-mono text-[12px] font-medium hover:underline">{r.key}</span>
         </button>
-        <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted">
-          <span className="truncate font-mono">{r.key}</span>
+        <div className="flex min-w-0 items-center gap-1 text-[11.5px] text-muted">
+          <span className="truncate">{r.description || r.gli_code}</span>
           {r.tier && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2">{r.tier}</span>}
           {r.status === "No recent actual volume" && <span className="shrink-0 rounded bg-surface-3 px-1 text-ink-2" title="No actual volume in the last four actualised quarters">No recent vol.</span>}
           {r.flags.filter((x) => ["missing_demand", "missing_nodemand", "unvalued"].includes(x)).map((x) => (
@@ -1121,10 +1124,10 @@ function KeyDetail({ cycle, k, onClose }: { cycle: string; k: string; onClose: (
     getJson<Detail>(`/api/cockpit/${encodeURIComponent(cycle)}/key?key=${encodeURIComponent(k)}`).then(setD).catch((e: Error) => toast("error", e.message));
   }, [cycle, k, toast]);
   return (
-    <Modal wide title={d ? (d.description || d.gli_code) : "Loading…"} onClose={onClose}>
+    <Modal wide title={d ? d.key : "Loading…"} onClose={onClose}>
       {!d ? <div className="skeleton h-64" /> : (
         <div className="space-y-4">
-          <div className="font-mono text-[12px] text-muted">{d.key}</div>
+          <div className="text-[13px] text-ink-2">{d.description || d.gli_code}</div>
           <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-[13px] sm:grid-cols-4">
             {([["Site", d.site], ["Supplier", d.supplier], ["Buyer", d.buyer], ["Currency", d.oc], ["UOM", d.uom], ["Incoterm", d.incoterm_code],
               ["PC", d.pc], ["GLI classification", d.gli_classification], ["Lines", `${d.tier || "–"} · ${d.status}`], ["Spend, last 4Q", d.spend_4q ? eur(d.spend_4q) : "–"],
@@ -1428,7 +1431,7 @@ function PriceTrace({ v, cycle, r, ci, dr, pv, onClose }: { v: View; cycle: stri
       <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div className="min-w-0">
           <div className="text-[12px] font-medium text-muted">Price trace</div>
-          {r && c ? <><div className="truncate text-[15px] font-semibold">{r.description || r.key}</div><div className="truncate font-mono text-[11px] text-muted">{r.key}</div></> : <div className="text-[14px] text-ink-2">Select a forecast cell in the grid.</div>}
+          {r && c ? <><div className="truncate font-mono text-[14px] font-semibold">{r.key}</div><div className="truncate text-[12px] text-muted">{r.description}</div></> : <div className="text-[14px] text-ink-2">Select a forecast cell in the grid.</div>}
         </div>
         <button onClick={onClose} aria-label="Close price trace" className="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"><X className="size-5" /></button>
       </div>
@@ -1502,7 +1505,7 @@ function ChangeTable({ pv }: { pv: Preview }) {
             const ds = k.spend_after - k.spend_before;
             return (
               <tr key={k.key}>
-                <td className="max-w-[260px] border-b border-line px-3 py-1.5"><div className="truncate font-medium">{k.description || k.key}</div><div className="truncate font-mono text-[11px] text-muted">{k.key} · {k.oc}</div></td>
+                <td className="max-w-[260px] border-b border-line px-3 py-1.5"><div className="truncate font-mono text-[12px] font-medium">{k.key}</div><div className="truncate text-[11.5px] text-muted">{k.description} · {k.oc}</div></td>
                 {pv.forecast.map((q, i) => {
                   const moved = k.edited[i] || k.downstream[i];
                   return (
