@@ -151,3 +151,19 @@ def test_cycles_the_app_locked_open_again(built):
     w = Workspace(st, master=lambda: db)
     cyc = {c["cycle"]: c["state"] for c in w.info()["cycles"]}
     assert cyc["Aug-26"] == "open" and cyc["Feb-26"] == "locked" and cyc["Oct-26"] == "open"
+
+
+def test_results_carry_the_buyer(built):
+    """Each result line carries its key's buyer from the 5 Key master, so Home and Reports can show one buyer's keys."""
+    from app.workspace import MemoryStore, Workspace
+    db, _ = built
+    keys = sorted(k for (k,) in db._q("SELECT key FROM md_five_key"))
+    mine = set(keys[: len(keys) // 2])
+    with db.tx() as s:
+        for k in mine:
+            s.ex("UPDATE md_five_key SET buyer = ? WHERE key = ?", ("Buyer 1", k))
+    ds = Workspace(MemoryStore(), master=lambda: db).dataset()
+    assert set(ds.meta()["dimensions"]["buyer"]) == {"Buyer 1", "Unassigned"}
+    lines = pd.DataFrame(ds.lines("coc", "Oct-26", "Aug-26"))
+    one = ds.agg("coc", "Oct-26", "Aug-26", filters={"buyer": ["Buyer 1"]})["rows"][0]
+    assert abs(one["cur_spend"] - lines[lines["key"].isin(mine)]["cur_spend"].sum()) < 0.01

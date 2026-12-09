@@ -29,9 +29,13 @@ const tabFromHash = (): Tab => {
 };
 // No roles for now (everyone may do everything); the name only labels changes in the audit log.
 const loadActor = (): Actor => {
-  let user = "Planner";
-  try { const a = JSON.parse(localStorage.getItem("mcb-actor") ?? ""); if (typeof a?.user === "string" && a.user.trim()) user = a.user; } catch { /* none */ }
-  return { user, role: "admin" };
+  let user = "Planner", buyer = "";
+  try {
+    const a = JSON.parse(localStorage.getItem("mcb-actor") ?? "");
+    if (typeof a?.user === "string" && a.user.trim()) user = a.user;
+    if (typeof a?.buyer === "string") buyer = a.buyer;
+  } catch { /* none */ }
+  return { user, role: "admin", buyer };
 };
 
 export default function App() {
@@ -68,7 +72,7 @@ export default function App() {
     setToasts((t) => [...t, { id, kind, text }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 9000 : 4500);
   }, []);
-  const setActor = (a: Actor) => { setActorState(a); try { localStorage.setItem("mcb-actor", JSON.stringify(a)); } catch { /* ignore */ } };
+  const setActor = (a: Actor) => { if ((a.buyer ?? "") !== (actor.buyer ?? "")) setRev((r) => r + 1); setActorState(a); try { localStorage.setItem("mcb-actor", JSON.stringify(a)); } catch { /* ignore */ } };
   const go = (t: Tab) => { location.hash = t; setTab(t); scrollTo({ top: 0 }); };
 
   const ctx: PlanCtx = useMemo(() => ({
@@ -107,7 +111,7 @@ export default function App() {
         {!DEMO && <UpdateBanner />}
         {!DEMO && <RecalcBanner onDone={() => setRev((r) => r + 1)} />}
 
-        {tab === "reports" ? <BridgePage rev={rev} /> : (
+        {tab === "reports" ? <BridgePage rev={rev} buyer={actor.buyer ?? ""} /> : (
           <main className={cx("mx-auto px-4 sm:px-6", tab === "input" ? "max-w-[1920px] py-3" : "max-w-[1440px] py-6")}>
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
@@ -144,18 +148,40 @@ function Crumbs({ tab, onGo }: { tab: string; onGo: (t: string) => void }) {
   );
 }
 
+/** Your name (labels your changes in the audit log) and who you work as: one buyer (Buyer input, Home and Reports
+ *  show only that buyer's keys) or super user (FP&A, data loading, other teams: everything, with a buyer filter).
+ *  There is no sign-in yet, so this is a convenience, not a security setting. */
 function ActorPicker({ actor, onChange }: { actor: Actor; onChange: (a: Actor) => void }) {
   const [name, setName] = useState(actor.user);
-  const save = () => { const n = name.trim() || "Planner"; setName(n); if (n !== actor.user) onChange({ user: n, role: "admin" }); };
+  const [buyers, setBuyers] = useState<string[]>([]);
+  useEffect(() => {
+    if (DEMO) return;
+    fetch("/api/buyers").then((r) => r.ok ? r.json() : null).then((v) => v && setBuyers(v.buyers)).catch(() => { /* none */ });
+  }, []);
+  const save = () => { const n = name.trim() || "Planner"; setName(n); if (n !== actor.user) onChange({ ...actor, user: n, role: "admin" }); };
+  const list = actor.buyer && !buyers.includes(actor.buyer) ? [actor.buyer, ...buyers] : buyers;
   return (
-    <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-2 shadow-card"
-      title="There is no sign-in yet. Your name is saved with each change in the audit log.">
-      <UserRound className="size-4 text-muted" />
-      <span className="hidden text-[12px] text-muted sm:inline">Your name</span>
-      <input aria-label="Your name" value={name} onChange={(e) => setName(e.target.value)} onBlur={save}
-        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
-        className="h-7 w-28 rounded-md bg-transparent text-[13px] font-medium text-ink outline-none" />
-    </label>
+    <div className="flex items-center gap-2">
+      {!DEMO && (
+        <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-1 shadow-card"
+          title="Working as one buyer: Buyer input, Home and Reports show only that buyer's keys, and only those can change. Super user (FP&A, data loading, other teams): everything, with a buyer filter.">
+          <span className="hidden text-[12px] text-muted sm:inline">Working as</span>
+          <select aria-label="Working as" value={actor.buyer ?? ""} onChange={(e) => onChange({ ...actor, buyer: e.target.value })}
+            className={cx("h-7 cursor-pointer rounded-md bg-transparent pr-1 text-[13px] font-medium text-ink outline-none", actor.buyer && "text-fav-text")}>
+            <option value="">Super user (all buyers)</option>
+            {list.map((b) => <option key={b} value={b}>{b}</option>)}
+          </select>
+        </label>
+      )}
+      <label className="flex items-center gap-2 rounded-[10px] border border-line-strong bg-surface py-1 pl-2.5 pr-2 shadow-card"
+        title="There is no sign-in yet. Your name is saved with each change in the audit log.">
+        <UserRound className="size-4 text-muted" />
+        <span className="hidden text-[12px] text-muted sm:inline">Your name</span>
+        <input aria-label="Your name" value={name} onChange={(e) => setName(e.target.value)} onBlur={save}
+          onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+          className="h-7 w-28 rounded-md bg-transparent text-[13px] font-medium text-ink outline-none" />
+      </label>
+    </div>
   );
 }
 

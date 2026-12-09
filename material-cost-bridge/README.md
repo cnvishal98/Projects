@@ -28,7 +28,9 @@ Steps are opened from the flow on Home (no tab bar); locking and closing a cycle
 Home and Reports run on the Data screen's tables (and saved buyer overrides) once a cycle there has forecast volume and exchange rates; until then they show the demo. Settings not on the Data screen yet (GLI %, price limits, deviation bands, embedded exposure, cost model index) still come from Calculation inputs, so NMCI and embedded currency are 0 for keys they don't cover.
 
 Roles are switched off for now: everyone can do everything, and the name you type at the top right labels your changes
-in the audit log. Starting a new cycle is not in the app for now.
+in the audit log. **Working as** (top right): pick your buyer to see and change only your keys on Buyer input, Home and Reports, or
+"Super user" (FP&A, data loading, other teams) to see everything, with a Buyer filter on Reports. There is no sign-in yet,
+so this is a convenience, not a security setting. Starting a new cycle is not in the app for now.
 
 What can change follows the cycle's status: data loads and planner input while Open, nothing once Locked (it can be
 unlocked); master data any time. Closing a cycle freezes its numbers. Every accepted change recalculates the model; a

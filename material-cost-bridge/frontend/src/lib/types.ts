@@ -1,9 +1,9 @@
 export type Mode = "coc" | "yoy" | "qoq";
-export type Dim = "material" | "category" | "site" | "country" | "supplier" | "payment_term" | "uom" | "org_currency" | "local_currency";
-export const DIMS: Dim[] = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"];
+export type Dim = "material" | "category" | "site" | "country" | "supplier" | "payment_term" | "uom" | "org_currency" | "local_currency" | "buyer";
+export const DIMS: Dim[] = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency", "buyer"];
 export const DIM_LABEL: Record<Dim | "key", string> = {
   material: "Material", category: "Category", site: "Site", country: "Country", supplier: "Supplier",
-  payment_term: "Payment term", uom: "UOM", org_currency: "Original currency", local_currency: "Local currency", key: "Key",
+  payment_term: "Payment term", uom: "UOM", org_currency: "Original currency", local_currency: "Local currency", buyer: "Buyer", key: "Key",
 };
 export const MODE_LABEL: Record<Mode, string> = { coc: "Cycle on cycle", yoy: "Year on year", qoq: "Quarter on quarter" };
 
@@ -34,6 +34,7 @@ export interface Line {
   uom: string;
   org_currency: string;
   local_currency: string;
+  buyer: string;          // who buys the key (Data screen); missing in the demo
   base_price: number;
   base_volume: number;
   base_spend: number;

@@ -336,3 +336,24 @@ def test_edit_in_excel_picks_up_saves(ck, tmp_path):
     assert [(x["key"], x["quarter"], x["price"]) for x in ch["rows"]] == [(K1, "FY27-Q2", "")]
     link.stop("Oct-26")
     assert link.changes(ck, "Oct-26") == {"active": False}
+
+
+def test_working_as_a_buyer(tmp_path, monkeypatch):
+    """Working as a buyer: only that buyer's keys can change; a super user (no buyer) can change any key."""
+    monkeypatch.setenv("MCB_STORE", "memory")
+    from fastapi.testclient import TestClient
+    from app import main
+    main._md.clear()
+    db, _ = main.master()
+    db.write("five_key", [key(K1, "Buyer 1", "TOP GLI"), key(K2, "Buyer 2", "TAIL GLI")], "t", "full")
+    db.write("actuals", [("Zzz-30", K1, "FY30-Q1", 1, 4.0, 4, 4.0, 4)], "t", "full", "Zzz-30")
+    c = TestClient(main.app)
+    assert c.get("/api/buyers").json()["buyers"] == ["Buyer 1", "Buyer 2"]
+    row = lambda k: {"rows": [{"key": k, "quarter": "FY30-Q2", "price": 5}], "reason": "test"}  # noqa: E731
+    r = c.post("/api/cockpit/Zzz-30/overrides", json=row(K2), headers={"X-User": "Ann", "X-Buyer": "Buyer 1"})
+    assert r.status_code == 403 and "another buyer" in r.json()["detail"]
+    r = c.post("/api/cockpit/Zzz-30/overrides", json=row(K1), headers={"X-User": "Ann", "X-Buyer": "Buyer 1"})
+    assert r.json()["changed"] == 1 and c.get("/api/audit").json()[0]["user"] == "Ann (Buyer 1)"
+    assert c.post("/api/cockpit/Zzz-30/review", json={"keys": [K2]}, headers={"X-Buyer": "Buyer 1"}).status_code == 403
+    assert c.post("/api/cockpit/Zzz-30/overrides", json=row(K2), headers={"X-User": "Bo"}).json()["changed"] == 1
+    main._md.clear()

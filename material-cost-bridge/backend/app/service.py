@@ -21,7 +21,8 @@ import pandas as pd
 from engine import impacts, nmci_breakdown, pipeline
 from engine.embedded import embedded_key
 
-ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]
+ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency", "buyer"]
+# buyer: not a calculation input; added to the results per 5 Key from the Data screen (Workspace._run), else "Unassigned"
 REQUIRED = [
     "cycle", "key", "quarter", "actualised", "last_actualised",
     "actual_price", "actual_volume", "actual_spend", "forecast_price", "forecast_volume",

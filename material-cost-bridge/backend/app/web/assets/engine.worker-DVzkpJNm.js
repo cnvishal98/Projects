@@ -1462,6 +1462,11 @@ def stamp(db) -> tuple:
     return tuple(t) + tuple(o)
 
 
+def buyers(db) -> dict[str, str]:
+    """5 Key -> buyer label ("Buyer N"), for limiting screens to one buyer's keys."""
+    return {k: b for k, b in db._q("SELECT key, buyer FROM md_five_key") if b}
+
+
 def usable_cycles(db) -> list[str]:
     """Loaded cycles the calculation can run: forecast volume and exchange rates loaded, and a readable name."""
     vol = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_volume")}
@@ -2513,7 +2518,8 @@ import pandas as pd
 from engine import impacts, nmci_breakdown, pipeline
 from engine.embedded import embedded_key
 
-ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]
+ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency", "buyer"]
+# buyer: not a calculation input; added to the results per 5 Key from the Data screen (Workspace._run), else "Unassigned"
 REQUIRED = [
     "cycle", "key", "quarter", "actualised", "last_actualised",
     "actual_price", "actual_volume", "actual_spend", "forecast_price", "forecast_volume",
@@ -3323,6 +3329,12 @@ class Workspace:
         rows = pd.concat(keep, ignore_index=True)
         m = self.store.read_doc("meta", {})
         if src is not self.tables:
+            from app import from_master
+            try:                                 # who buys each key: screens can be limited to one buyer's keys
+                b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)
+                rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")
+            except Exception:  # noqa: BLE001
+                pass
             return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)
         return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),
                                model_run=True)

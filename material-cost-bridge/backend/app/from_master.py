@@ -62,6 +62,11 @@ def stamp(db) -> tuple:
     return tuple(t) + tuple(o)
 
 
+def buyers(db) -> dict[str, str]:
+    """5 Key -> buyer label ("Buyer N"), for limiting screens to one buyer's keys."""
+    return {k: b for k, b in db._q("SELECT key, buyer FROM md_five_key") if b}
+
+
 def usable_cycles(db) -> list[str]:
     """Loaded cycles the calculation can run: forecast volume and exchange rates loaded, and a readable name."""
     vol = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_volume")}

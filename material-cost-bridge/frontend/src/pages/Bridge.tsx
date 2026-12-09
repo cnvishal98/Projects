@@ -48,7 +48,8 @@ function load(): UiState {
   try { return { ...DEFAULT, ...JSON.parse(localStorage.getItem(STORE) ?? "{}") }; } catch { return DEFAULT; }
 }
 
-export default function BridgePage({ rev = 0 }: { rev?: number }) {
+/** buyer: working as one buyer, every figure is limited to their keys; a super user (no buyer) gets a buyer filter. */
+export default function BridgePage({ rev = 0, buyer = "" }: { rev?: number; buyer?: string }) {
   const [st, setSt] = useState<UiState>(load);
   const set = useCallback((p: Partial<UiState>) => setSt((s) => ({ ...s, ...p })), []);
   const [meta, setMeta] = useState<Meta | null>(null);
@@ -81,7 +82,9 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
 
   // everything is added up on the server: only the totals each view shows come to the browser
   const ok = !!meta && !!current && !cocUnavailable && !!period;
-  const cmp = { mode: st.mode, current, base: st.mode === "coc" ? base : null, filters: st.filters, rev };
+  const filters = useMemo<Filters>(() => ({ ...NO_FILTERS, ...st.filters, ...(buyer ? { buyer: [buyer] } : {}) }), [st.filters, buyer]);
+  const filterDims: Dim[] = buyer || !(meta?.dimensions.buyer ?? []).some((b) => b !== "Unassigned") ? FILTER_DIMS : [...FILTER_DIMS, "buyer"];
+  const cmp = { mode: st.mode, current, base: st.mode === "coc" ? base : null, filters, rev };
   const dims = GROUPINGS.find((g) => g.id === st.grouping)?.dims ?? [];
   const onErr = setError;
   const total = useAgg(ok && report !== "outlook" ? { ...cmp, quarters: period!.quarters } : null, onErr);
@@ -91,7 +94,7 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   // Forecast by quarter always compares two cycles
   const outlookBase = st.mode === "coc" ? base : (cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "");
   const outlook = useAgg(meta && current && outlookBase && report === "outlook"
-    ? { mode: "coc", current, base: outlookBase, filters: st.filters, by: ["quarter"], rev } : null, onErr);
+    ? { mode: "coc", current, base: outlookBase, filters, by: ["quarter"], rev } : null, onErr);
 
   const sums = useMemo(() => sum(total?.rows ?? []), [total]);
   const moverItems = useMemo(() => (moversRes ? movers(moversRes.rows, st.moverDim, st.focus).slice(0, 8) : []), [moversRes, st.moverDim, st.focus]);
@@ -100,8 +103,8 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
   const baseName = baseLabel(st.mode, current, base, period);
   const curName = period ? `${current} · ${period.label.replace(" full year", "")}` : current;
   const ready = ok && !!total;
-  const setFilter = (d: Dim, v: string[]) => set({ filters: { ...st.filters, [d]: v } });
-  const anyFilter = FILTER_DIMS.some((d) => st.filters[d].length);
+  const setFilter = (d: Dim, v: string[]) => set({ filters: { ...NO_FILTERS, ...st.filters, [d]: v } });
+  const anyFilter = filterDims.some((d) => filters[d].length);
 
   return (
     <div className="min-h-full">
@@ -127,14 +130,20 @@ export default function BridgePage({ rev = 0 }: { rev?: number }) {
             </Field>
           )}
           <div className="flex flex-wrap items-end gap-2">
-            {FILTER_DIMS.map((d) => (
-              <MultiSelect key={d} label={DIM_LABEL[d]} options={meta?.dimensions[d] ?? []} value={st.filters[d]} onChange={(v) => setFilter(d, v)} />
+            {buyer && (
+              <Field label="Buyer">
+                <span className="flex h-9 items-center rounded-[9px] bg-fav-soft px-3 text-[13px] font-semibold text-fav-text ring-1 ring-inset ring-fav/25"
+                  title="Chosen under 'Working as' at the top right. Pick 'Super user' there for the full report.">{buyer} · your keys only</span>
+              </Field>
+            )}
+            {filterDims.map((d) => (
+              <MultiSelect key={d} label={DIM_LABEL[d]} options={meta?.dimensions[d] ?? []} value={filters[d]} onChange={(v) => setFilter(d, v)} />
             ))}
             {anyFilter && <Button variant="ghost" onClick={() => set({ filters: NO_FILTERS })}>Clear</Button>}
           </div>
           {source.kind === "api" && current && !cocUnavailable && (
             <div className="ml-auto">
-              <DownloadMenu label="Download" url={`/api/download/bridge?mode=${st.mode}&current=${encodeURIComponent(current)}${st.mode === "coc" ? `&base=${encodeURIComponent(base)}` : ""}${period ? `&quarters=${encodeURIComponent(period.quarters.join(","))}` : ""}${anyFilter ? `&filters=${encodeURIComponent(JSON.stringify(st.filters))}` : ""}`} />
+              <DownloadMenu label="Download" url={`/api/download/bridge?mode=${st.mode}&current=${encodeURIComponent(current)}${st.mode === "coc" ? `&base=${encodeURIComponent(base)}` : ""}${period ? `&quarters=${encodeURIComponent(period.quarters.join(","))}` : ""}${anyFilter || buyer ? `&filters=${encodeURIComponent(JSON.stringify(filters))}` : ""}`} />
             </div>
           )}
         </div>

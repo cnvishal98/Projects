@@ -5,7 +5,7 @@ import type { Line } from "./types";
 
 const line = (p: Partial<Line>): Line => ({
   key: "K1", quarter: "FY27-Q1", material: "Material A", category: "Cat A", site: "S1", country: "C1", supplier: "Supplier 1",
-  payment_term: "N30", uom: "KG", org_currency: "EUR", local_currency: "EUR",
+  payment_term: "N30", uom: "KG", org_currency: "EUR", local_currency: "EUR", buyer: "Buyer 1",
   price_source: "", forecast_price_rmpm: 0, final_net_index: 0, embedded_factor: 1, forecast_price: 0, prev_price_oc: 0,
   coc_movement: 0, qoq_movement: 0, nmci_pre_validation: 0, coc_outlier: false, nmci_outlier: false, approved: false,
   base_price: 10, base_volume: 100, base_spend: 1000, cur_price: 11, cur_volume: 110, cur_spend: 1210,

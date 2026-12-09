@@ -5,7 +5,9 @@ export type Role = "admin" | "data" | "analyst" | "buyer" | "fpa" | "viewer";
 export type State = "open" | "locked" | "closed";
 export type Kind = "master" | "transaction" | "planner" | "parameter";
 
-export interface Actor { user: string; role: Role }
+/** buyer: "Working as" one buyer ("Buyer N"): Buyer input, Home and Reports show only that buyer's keys and only
+ *  they can change. Empty = super user (FP&A, data loading, other teams): everything, with a buyer filter. */
+export interface Actor { user: string; role: Role; buyer?: string }
 
 export interface CycleInfo {
   cycle: string;

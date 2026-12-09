@@ -18,7 +18,7 @@ interface Todo { tone: "fix" | "look" | "next" | "done"; title: ReactNode; detai
 
 /** Landing page and the way around the app: the flow through the steps, what to do now, and the four answers for the forecast year. */
 export default function HomePage() {
-  const { rev, go } = usePlan();
+  const { rev, go, actor } = usePlan();
   const c = useCycle();
   const { data, error: metaError } = useCycleCompare(c?.cycle ?? "", rev);
   const [overrides, setOverrides] = useState<number | null>(null);
@@ -33,10 +33,10 @@ export default function HomePage() {
     if (plan.kind !== "api") return;
     fetch("/api/cockpit").then((r) => (r.ok ? r.json() : null))
       .then((l: { cycles: { cycle: string }[] } | null) => (l?.cycles.some((x) => x.cycle === c.cycle)
-        ? fetch(`/api/cockpit/${encodeURIComponent(c.cycle)}?limit=1`).then((r) => (r.ok ? r.json() : null)) : null))
+        ? fetch(`/api/cockpit/${encodeURIComponent(c.cycle)}?limit=1${actor.buyer ? `&buyer=${encodeURIComponent(actor.buyer)}` : ""}`).then((r) => (r.ok ? r.json() : null)) : null))
       .then((v: { kpis: { name: string; lines: number; spend_4q: number }[] } | null) =>
         setFlags(v ? Object.fromEntries(v.kpis.map((k) => [k.name, k])) : null)).catch(() => setFlags(null));
-  }, [c?.cycle, rev]);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [c?.cycle, rev, actor.buyer]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   const years = useMemo(() => (data ? [...new Set(data.meta.quarters.map((q) => q.split("-")[0]))].sort() : []), [data]);
   // default: the first year that is not fully actualised, i.e. what this cycle is forecasting
@@ -53,10 +53,11 @@ export default function HomePage() {
     if (!data || !year || !c) return;
     let live = true;
     setLines(null); setAggError(null);
-    source.agg({ mode: data.mode, current: c.cycle, base: data.base, quarters: data.meta.quarters.filter((q) => q.startsWith(year)), by: ["material"] })
+    source.agg({ mode: data.mode, current: c.cycle, base: data.base, quarters: data.meta.quarters.filter((q) => q.startsWith(year)), by: ["material"],
+      ...(actor.buyer ? { filters: { buyer: [actor.buyer] } } : {}) })   // working as a buyer: their keys only
       .then((r) => live && setLines(r.rows)).catch((e: Error) => live && setAggError(e.message));
     return () => { live = false; };
-  }, [data, year, c?.cycle]);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [data, year, c?.cycle, actor.buyer]);  // eslint-disable-line react-hooks/exhaustive-deps
   const error = metaError ?? aggError;
   if (!c) return null;
 

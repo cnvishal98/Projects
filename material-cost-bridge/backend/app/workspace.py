@@ -415,6 +415,12 @@ class Workspace:
         rows = pd.concat(keep, ignore_index=True)
         m = self.store.read_doc("meta", {})
         if src is not self.tables:
+            from app import from_master
+            try:                                 # who buys each key: screens can be limited to one buyer's keys
+                b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)
+                rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")
+            except Exception:  # noqa: BLE001
+                pass
             return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)
         return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),
                                model_run=True)

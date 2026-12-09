@@ -87,12 +87,14 @@ export default function BuyerInputPage() {
   const [cycles, setCycles] = useState<{ cycle: string; editable: boolean; why: string }[] | null>(null);
   const [cycle, setCycle] = useState("");
   const [focus] = useState(takeInputFocus);  // handed over from Home
-  const [f, setF] = useState<Filt>(() => ({ ...EMPTY, exception: focus?.exception ?? "", q: focus?.q ?? "" }));
+  const [fState, setF] = useState<Filt>(() => ({ ...EMPTY, exception: focus?.exception ?? "", q: focus?.q ?? "" }));
+  const buyer = actor.buyer ?? "";              // working as one buyer: only their keys, everywhere on this screen
+  const f = useMemo<Filt>(() => (buyer ? { ...fState, buyer } : fState), [fState, buyer]);
   const [qText, setQText] = useState(focus?.q ?? "");
   const [offset, setOffset] = useState(0);
   const [v, setV] = useState<View | null>(null);
   const [loading, setLoading] = useState(false);
-  const dr = useDraft(cycle, toast);
+  const dr = useDraft(cycle && (buyer ? `${cycle}|${buyer}` : cycle), toast);   // each buyer has their own draft
   const [pv, setPv] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
@@ -143,7 +145,7 @@ export default function BuyerInputPage() {
   const review = async (keys: string[], reviewed: boolean) => {
     try {
       await getJson(`/api/cockpit/${encodeURIComponent(cycle)}/review`, {
-        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user }, body: JSON.stringify({ keys, reviewed }),
+        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user, "X-Buyer": actor.buyer ?? "" }, body: JSON.stringify({ keys, reviewed }),
       });
       setTick((t) => t + 1);
     } catch (e) { toast("error", (e as Error).message); }
@@ -151,7 +153,7 @@ export default function BuyerInputPage() {
 
   const post = async (body: { rows: { key: string; quarter: string; price: string }[]; reason: string }) =>
     getJson<{ changed: number; changes: Change[] }>(`/api/cockpit/${encodeURIComponent(cycle)}/overrides`, {
-      method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user }, body: JSON.stringify(body),
+      method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user, "X-Buyer": actor.buyer ?? "" }, body: JSON.stringify(body),
     });
   const save = async (reason: string) => {
     setBusy(true);
@@ -235,7 +237,7 @@ export default function BuyerInputPage() {
               {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
             <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
           </div>
-          <Filters v={v} f={f} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
+          <Filters v={v} f={f} fixedBuyer={buyer} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
           <section className="card overflow-hidden">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-2">
@@ -474,17 +476,24 @@ function Methodology({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
   );
 }
 
-function Filters({ v, f, qText, setQText, pick, onClear }: { v: View; f: Filt; qText: string; setQText: (s: string) => void; pick: (p: Partial<Filt>) => void; onClear: () => void }) {
-  const any = FILTERS.some((x) => f[x.id]) || f.exception || f.source || f.tier || f.status || f.q;
+function Filters({ v, f, qText, setQText, pick, onClear, fixedBuyer }: { v: View; f: Filt; qText: string; setQText: (s: string) => void; pick: (p: Partial<Filt>) => void; onClear: () => void; fixedBuyer?: string }) {
+  const own = (x: { id: string }) => f[x.id] && !(x.id === "buyer" && fixedBuyer);   // the buyer you work as is not a filter to clear
+  const any = FILTERS.some(own) || f.exception || f.source || f.tier || f.status || f.q;
   const sel = "h-8 min-w-[110px] flex-1 rounded-[8px] border border-line-strong bg-surface px-2 text-[12.5px] shadow-card";
   return (
     <section className="mb-4">
       <div className="flex flex-wrap items-end gap-2">
+        {fixedBuyer && (
+          <div className="flex flex-col gap-0.5" title="Chosen under 'Working as' at the top right. Pick 'Super user' there to see every buyer.">
+            <span className="px-0.5 text-[11.5px] font-medium text-muted">Buyer</span>
+            <span className="flex h-8 items-center rounded-[8px] bg-fav-soft px-2.5 text-[12.5px] font-semibold text-fav-text ring-1 ring-inset ring-fav/25">{fixedBuyer} · your keys only</span>
+          </div>
+        )}
         <label className="flex h-8 min-w-[220px] flex-[2] items-center gap-2 rounded-[8px] border border-line-strong bg-surface px-2.5 shadow-card">
           <Search className="size-4 text-muted" />
           <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="Search 5 Key, GLI, description, supplier…" aria-label="Search keys" className="w-full bg-transparent text-[12.5px] outline-none" />
         </label>
-        {FILTERS.map((x) => (
+        {FILTERS.filter((x) => !(x.id === "buyer" && fixedBuyer)).map((x) => (
           <label key={x.id} className="flex min-w-[110px] flex-1 flex-col gap-0.5">
             <span className="px-0.5 text-[11.5px] font-medium text-muted">{x.label}</span>
             <select aria-label={x.label} value={f[x.id] ?? ""} onChange={(e) => pick({ [x.id]: e.target.value })} className={cx(sel, "w-full", f[x.id] && "font-semibold")}>
@@ -501,7 +510,7 @@ function Filters({ v, f, qText, setQText, pick, onClear }: { v: View; f: Filt; q
           {f.source && <Pill onX={() => pick({ source: "" })}>Source: {f.source}</Pill>}
           {f.tier && <Pill onX={() => pick({ tier: "" })}>{f.tier} lines</Pill>}
           {f.status && <Pill onX={() => pick({ status: "" })}>{f.status === "new" ? "No recent actual volume" : "Recent actual volume"}</Pill>}
-          {FILTERS.filter((x) => f[x.id]).map((x) => <Pill key={x.id} onX={() => pick({ [x.id]: "" })}>{x.label}: {f[x.id]}</Pill>)}
+          {FILTERS.filter(own).map((x) => <Pill key={x.id} onX={() => pick({ [x.id]: "" })}>{x.label}: {f[x.id]}</Pill>)}
           {f.q && <Pill onX={() => setQText("")}>“{f.q}”</Pill>}
           <button onClick={onClear} className="ml-1 font-medium text-ink underline">Clear all</button>
         </div>
@@ -1249,7 +1258,7 @@ function UploadOverrides({ cycle, v, dr, onClose, onSaved }: { cycle: string; v:
     setBusy(true);
     try {
       const r = await getJson<{ changed: number }>(`/api/cockpit/${encodeURIComponent(cycle)}/overrides`, {
-        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user },
+        method: "POST", headers: { "Content-Type": "application/json", "X-User": actor.user, "X-Buyer": actor.buyer ?? "" },
         body: JSON.stringify({ rows: res.rows.map((x) => ({ ...x, price: String(x.price) })), reason: `${reason.trim()} (file ${res.filename})` }),
       });
       toast("ok", `${r.changed} override price${r.changed === 1 ? "" : "s"} saved from ${res.filename}.`);

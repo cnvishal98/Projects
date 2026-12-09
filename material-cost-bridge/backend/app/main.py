@@ -396,6 +396,17 @@ def current_cycle() -> str | None:
     return live[-1]["cycle"] if live else None
 
 
+@app.get("/api/buyers")
+def buyer_list():
+    """The buyers on the 5 Key master ("Buyer N"), for "Working as"."""
+    import re
+    try:
+        bs = [b for (b,) in master()[0]._q("SELECT DISTINCT buyer FROM md_five_key") if b]
+    except Exception:  # noqa: BLE001  (nothing loaded yet)
+        bs = []
+    return {"buyers": sorted(bs, key=lambda b: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", b)])}
+
+
 @app.get("/api/master/job")
 def master_job():
     return master()[1].status()
@@ -531,11 +542,28 @@ def cockpit_key(cycle: str, key: str):
         raise HTTPException(404, str(e)) from e
 
 
-def _save_overrides(cycle: str, rows: list[dict], reason: str, user: str) -> dict:
+def _who(user: str, buyer: str) -> str:
+    return f"{user} ({buyer})" if buyer and buyer not in user else user
+
+
+def _check_buyer(cycle: str, keys, buyer: str) -> None:
+    """Working as a buyer: only that buyer's keys can change (a convenience until there is a sign-in)."""
+    if not buyer:
+        return
+    rows = cockpit().compute(cycle)["rows"]
+    other = sorted({k for k in keys if k in rows and rows[k].get("buyer") != buyer})
+    if other:
+        raise HTTPException(403, f"{len(other):,} key{'s' if len(other) != 1 else ''} belong{'s' if len(other) == 1 else ''} to "
+                                 f"another buyer (first: {other[0]}). You are working as {buyer}: only your keys can change.")
+
+
+def _save_overrides(cycle: str, rows: list[dict], reason: str, user: str, buyer: str = "") -> dict:
     from app.cockpit import InputError
     ok, why = _cycle_editable(cycle)
     if not ok:
         raise HTTPException(403, why)
+    _check_buyer(cycle, [str(r.get("key", "")).strip() for r in rows], buyer)
+    user = _who(user, buyer)
     try:
         changes = cockpit().save_overrides(cycle, rows, reason, user)
     except InputError as e:
@@ -549,8 +577,8 @@ def _save_overrides(cycle: str, rows: list[dict], reason: str, user: str) -> dic
 
 
 @app.post("/api/cockpit/{cycle}/overrides")
-def cockpit_save(cycle: str, body: dict = Body(...), x_user: str = Header("unknown")):
-    return _save_overrides(cycle, body.get("rows") or [], body.get("reason", ""), x_user)
+def cockpit_save(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_buyer: str = Header("")):
+    return _save_overrides(cycle, body.get("rows") or [], body.get("reason", ""), x_user, x_buyer)
 
 
 @app.post("/api/cockpit/{cycle}/preview")
@@ -577,13 +605,15 @@ def cockpit_cells(cycle: str, request: Request, quarters: str = ""):
 
 
 @app.post("/api/cockpit/{cycle}/review")
-def cockpit_review(cycle: str, body: dict = Body(...), x_user: str = Header("unknown")):
+def cockpit_review(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_buyer: str = Header("")):
     """{keys: [...], reviewed: true|false}: marks keys as reviewed for the cycle (or takes the mark off)."""
     from app.cockpit import InputError
     ok, why = _cycle_editable(cycle)
     if not ok:
         raise HTTPException(403, why.replace("override prices", "reviews"))
     reviewed = bool(body.get("reviewed", True))
+    _check_buyer(cycle, [str(k) for k in body.get("keys") or []], x_buyer)
+    x_user = _who(x_user, x_buyer)
     try:
         changed = cockpit().set_review(cycle, [str(k) for k in body.get("keys") or []], reviewed, x_user)
     except InputError as e:
@@ -596,7 +626,8 @@ def cockpit_review(cycle: str, body: dict = Body(...), x_user: str = Header("unk
 
 
 @app.post("/api/cockpit/{cycle}/upload")
-async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str = Form(""), x_user: str = Header("unknown")):
+async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str = Form(""), x_user: str = Header("unknown"),
+                         x_buyer: str = Header("")):
     from app.cockpit import InputError
     raw = await file.read()
     if len(raw) > 50 * 1024 * 1024:
@@ -607,7 +638,7 @@ async def cockpit_upload(cycle: str, file: UploadFile = File(...), reason: str =
         raise HTTPException(400, str(e)) from e
     if not rows:
         raise HTTPException(400, "The file has no override prices.")
-    out = _save_overrides(cycle, rows, reason, x_user)
+    out = _save_overrides(cycle, rows, reason, x_user, x_buyer)
     return {**out, "read": len(rows)}
 
 
