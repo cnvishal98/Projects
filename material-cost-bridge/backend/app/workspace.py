@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from app import service
+from app import results, service
 from engine import pipeline
 
 # ---------- cycle workflow ----------
@@ -218,6 +218,9 @@ class Workspace:
         self._bg: threading.Thread | None = None
         self._gen = 0                         # goes up whenever the inputs change
         self._ds_gen = -1                     # the inputs the last finished result was calculated from
+        self.saved: results.Saved | None = None   # results kept on disk between restarts (set by the app, not in tests)
+        self._tried_saved = False
+        self._saved_lock = threading.Lock()
         with store.atomic():
             self._seed(seed_files, source, seed_state)
 
@@ -359,6 +362,19 @@ class Workspace:
         """The calculated figures. With wait=False (the screens) an out-of-date result is returned at once while the new
         one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a
         change that breaks the calculation is refused."""
+        if self._ds is None and not self._tried_saved and self.saved is not None:
+            with self._saved_lock:       # after a restart: show the saved figures at once (checked against the inputs later)
+                if not self._tried_saved:
+                    d = self.saved.figures()
+                    if d is not None and self._ds is None:
+                        ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")),
+                                             model_run=True)
+                        ds.fingerprint, ds.saved = d["fp"], self.saved
+                        self._ds, self._ds_gen = ds, -1
+                    self._tried_saved = True
+        if not wait and self._ds is not None and self._ds_gen == -1:
+            self._recalc_in_background()     # saved figures not checked yet: shown now, checked (and if needed recalculated)
+            return self._ds
         self.model_tables()          # notices a Data screen load or a saved override
         ds = self._ds
         if ds is not None and self._ds_gen == self._gen:
@@ -379,9 +395,33 @@ class Workspace:
             gen = self._gen
             if self._ds is not None and self._ds_gen == gen:     # done meanwhile by another request
                 return self._ds
-            ds = self._run(tables=t)
+            files = self._model_files(t)
+            fp = results.fingerprint(files, self._fp_extra(t))
+            if self._ds is not None and getattr(self._ds, "fingerprint", None) == fp:   # the saved figures are still right
+                self._ds_gen = gen
+                return self._ds
+            ds = self._run(tables=t, files=files)
+            ds.fingerprint, ds.saved = fp, self.saved
             self._ds, self._ds_gen = ds, gen    # a change made during the run leaves it out of date: recalculated next time
+            if self.saved is not None:
+                self.saved.save_figures(fp, ds.rows, ds.source, ds.is_demo)
             return ds
+
+    def _fp_extra(self, t) -> str:
+        """What else the figures depend on: frozen cycles, and the Data screen's state (buyers)."""
+        extra = json.dumps(self.store.read_doc(self._doc("frozen"), {}), sort_keys=True)
+        if t is not self.tables and self._master is not None:
+            from app import from_master
+            extra += repr(from_master.stamp(self._master()))
+        return extra
+
+    def _model_files(self, src: dict, extra: str | None = None) -> dict[str, bytes]:
+        cs = self.cycle_state
+        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+               or c == extra]
+        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
+        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
+        return {n: df.to_csv(index=False).encode() for n, df in t.items()}
 
     def _recalc_in_background(self) -> None:
         with self._bg_lock:
@@ -390,21 +430,20 @@ class Workspace:
 
             def run():
                 try:
-                    self._calculate()
+                    old = self._ds
+                    new = self._calculate()
+                    if old is not None and new is not old:   # the comparisons the screens used, ready before they ask again
+                        for key in list(getattr(old, "used", []))[-4:]:
+                            if key[1] in new.cycles and (key[2] is None or key[2] in new.cycles):
+                                new.frame(*key)
                 except Exception as e:  # noqa: BLE001  (the previous figures stay; the next change shows the error)
                     print(f"recalculation failed: {e}", flush=True)
             self._bg = threading.Thread(target=run, daemon=True, name="recalculation")
             self._bg.start()
 
-    def _run(self, extra: str | None = None, tables: dict | None = None) -> service.Dataset:
-        cs = self.cycle_state
+    def _run(self, extra: str | None = None, tables: dict | None = None, files: dict | None = None) -> service.Dataset:
         src = tables if tables is not None else self.model_tables()
-        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
-               or c == extra]
-        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
-        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
-        files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
-        rows = service.run_model(service.read_model_inputs(files))
+        rows = results.calculate(files if files is not None else self._model_files(src, extra))
         # closed cycles show their frozen numbers, not a recalculation
         frozen = self.store.read_doc(self._doc("frozen"), {})
         keep = [rows[~rows["cycle"].isin(frozen)]]

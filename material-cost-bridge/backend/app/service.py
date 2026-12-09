@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -223,10 +224,23 @@ class Dataset:
     def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
         """The comparison's lines (key x quarter) as a table, kept until the data changes."""
         k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
-        if k not in _cache:
-            if len(_cache) > 16:
-                _cache.clear()
-            _cache[k] = _run(self, mode, current, base)
+        used = self.__dict__.setdefault("used", [])      # redone in the background after the next recalculation
+        if k[2:] not in used:
+            used.append(k[2:])
+        if k in _cache:
+            return _cache[k]
+        with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once
+            if k not in _cache:
+                fp, saved = getattr(self, "fingerprint", None), getattr(self, "saved", None)
+                df = saved.frame(fp, k[2:]) if fp and saved else None
+                if df is None:
+                    df = _run(self, mode, current, base)
+                    if fp and saved:
+                        saved.save_frame(fp, k[2:], df)
+                if len(_cache) > 16:
+                    _cache.clear()
+                    _frame_locks.clear()
+                _cache[k] = df
         return _cache[k]
 
     def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
@@ -237,6 +251,7 @@ class Dataset:
 
 
 _cache: dict[tuple, pd.DataFrame] = {}
+_frame_locks: dict[tuple, threading.Lock] = {}
 
 # ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
 SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",

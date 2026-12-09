@@ -78,6 +78,9 @@ def _md_db():
 
 
 state: dict[str, Any] = {"ws": Workspace(_store(), master=_md_db), "report": None}
+if os.environ.get("MCB_STORE") != "memory":      # results kept between restarts (not for tests)
+    from app import results as _results
+    state["ws"].saved = _results.Saved(_results.default_dir(ROOT))
 
 
 def ws() -> Workspace:

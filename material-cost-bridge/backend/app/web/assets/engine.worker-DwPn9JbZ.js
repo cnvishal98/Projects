@@ -2550,7 +2550,151 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
-`,s=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
+`,s=`"""Keeps the big calculation from slowing the app, and from being repeated after every restart.
+
+- The calculation runs in a separate worker process (\`calculate\`): Python runs one thing at a time inside a process, so a
+  calculation of several minutes in the app's own process made every screen wait behind it. The worker is started once and
+  reused; it stops by itself when the app stops. MCB_CALC_PROCESS=0 runs it in the app's process (tests).
+- Results are saved to disk (\`Saved\`): the calculated figures and the comparisons the screens asked for, each under a
+  fingerprint of the inputs and of the calculation code. At start-up the saved figures are shown at once; when the inputs or
+  the code changed since, they are recalculated in the background (the screens say so) and saved again.
+  On Windows the files go to %LOCALAPPDATA% (not a synced folder such as OneDrive); elsewhere to .workspace/results.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import pickle
+import threading
+import time
+import zlib
+from pathlib import Path
+
+import pandas as pd
+
+_pool = None
+_pool_lock = threading.Lock()
+KEEP_FRAMES = 6
+CODE = [Path(__file__).resolve().parents[1] / p for p in ("engine", "app/service.py", "app/from_master.py", "app/workspace.py")]
+
+
+# ---------- the worker process ----------
+def _watch_parent(pid: int) -> None:
+    """In the worker: stop when the app stops (it is not always told, e.g. when the window is closed)."""
+    def run():
+        if os.name == "nt":
+            import ctypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x00100000, False, pid)       # SYNCHRONIZE
+            if h:
+                k.WaitForSingleObject(h, 0xFFFFFFFF)       # until the app's process ends
+            os._exit(0)
+        while True:
+            time.sleep(2)
+            if os.getppid() != pid:
+                os._exit(0)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _run_model(files: dict[str, bytes]) -> pd.DataFrame:
+    from app import service
+    return service.run_model(service.read_model_inputs(files))
+
+
+def calculate(files: dict[str, bytes]) -> pd.DataFrame:
+    """The calculation on these inputs (table name -> CSV bytes), in the worker process when it is switched on."""
+    if os.environ.get("MCB_CALC_PROCESS", "1") == "0":
+        return _run_model(files)
+    global _pool
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    import multiprocessing as mp
+    with _pool_lock:
+        if _pool is None:
+            _pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"),
+                                        initializer=_watch_parent, initargs=(os.getpid(),))
+        pool = _pool
+    try:
+        return pool.submit(_run_model, files).result()
+    except BrokenProcessPool:          # the worker died (e.g. out of memory): start a new one next time, run here now
+        with _pool_lock:
+            _pool = None
+        print("The calculation worker stopped; calculating in the app instead.", flush=True)
+        return _run_model(files)
+
+
+# ---------- saved results ----------
+def default_dir(workspace: Path) -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    return Path(base) / "MaterialCostPlanning" / "results" if os.name == "nt" and base else workspace / "results"
+
+
+def _code_hash() -> str:
+    h = hashlib.blake2b(digest_size=8)
+    for p in CODE:
+        for f in sorted(p.rglob("*.py")) if p.is_dir() else [p]:
+            h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def fingerprint(files: dict[str, bytes], extra: str = "") -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(_code_hash().encode())
+    for n in sorted(files):
+        h.update(n.encode())
+        h.update(files[n])
+    h.update(extra.encode())
+    return h.hexdigest()
+
+
+class Saved:
+    def __init__(self, folder: Path):
+        self.dir = folder
+
+    def _write(self, path: Path, obj) -> None:
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "wb") as f:     # compressed: about a tenth of the size, under a second
+                f.write(zlib.compress(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), 1))
+            os.replace(tmp, path)
+        except Exception as e:  # noqa: BLE001  (saving is a speed-up only)
+            print(f"Could not save results: {e}", flush=True)
+
+    def _read(self, path: Path):
+        try:
+            with open(path, "rb") as f:
+                return pickle.loads(zlib.decompress(f.read()))
+        except Exception:  # noqa: BLE001  (missing, partly written or from an older version: calculate again)
+            return None
+
+    # the figures: one file, the latest
+    def save_figures(self, fp: str, rows: pd.DataFrame, source: str, is_demo: bool) -> None:
+        self._write(self.dir / "figures.pkl", {"fp": fp, "rows": rows, "source": source, "is_demo": is_demo})
+        for f in self.dir.glob("frame-*.pkl"):          # comparisons of older figures
+            if not f.name.startswith(f"frame-{fp[:12]}-"):
+                f.unlink(missing_ok=True)
+
+    def figures(self) -> dict | None:
+        d = self._read(self.dir / "figures.pkl")
+        return d if isinstance(d, dict) and {"fp", "rows"} <= set(d) else None
+
+    # the comparisons the screens asked for, per figures
+    def _frame_path(self, fp: str, key: tuple) -> Path:
+        k = hashlib.blake2b(repr(key).encode(), digest_size=6).hexdigest()
+        return self.dir / f"frame-{fp[:12]}-{k}.pkl"
+
+    def frame(self, fp: str, key: tuple) -> pd.DataFrame | None:
+        p = self._frame_path(fp, key)
+        return self._read(p) if p.exists() else None
+
+    def save_frame(self, fp: str, key: tuple, df: pd.DataFrame) -> None:
+        self._write(self._frame_path(fp, key), df)
+        old = sorted(self.dir.glob("frame-*.pkl"), key=lambda f: f.stat().st_mtime)[:-KEEP_FRAMES]
+        for f in old:
+            f.unlink(missing_ok=True)
+`,c=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
 server. The FastAPI routes in app/main.py call the same Workspace methods."""
 
 from __future__ import annotations
@@ -2619,7 +2763,7 @@ def call(op: str, args_json: str) -> str:
         return json.dumps({"ok": False, "status": 403, "error": str(e)})
     except service.DataError as e:
         return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,c=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
+`,l=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
 
 A dataset is either
   * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
@@ -2631,6 +2775,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -2844,10 +2989,20 @@ class Dataset:
     def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
         """The comparison's lines (key x quarter) as a table, kept until the data changes."""
         k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
-        if k not in _cache:
-            if len(_cache) > 16:
-                _cache.clear()
-            _cache[k] = _run(self, mode, current, base)
+        if k in _cache:
+            return _cache[k]
+        with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once
+            if k not in _cache:
+                fp, saved = getattr(self, "fingerprint", None), getattr(self, "saved", None)
+                df = saved.frame(fp, k[2:]) if fp and saved else None
+                if df is None:
+                    df = _run(self, mode, current, base)
+                    if fp and saved:
+                        saved.save_frame(fp, k[2:], df)
+                if len(_cache) > 16:
+                    _cache.clear()
+                    _frame_locks.clear()
+                _cache[k] = df
         return _cache[k]
 
     def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
@@ -2858,6 +3013,7 @@ class Dataset:
 
 
 _cache: dict[tuple, pd.DataFrame] = {}
+_frame_locks: dict[tuple, threading.Lock] = {}
 
 # ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
 SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",
@@ -3036,7 +3192,7 @@ def template_zip() -> bytes:
         for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
             z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
     return buf.getvalue()
-`,l=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
+`,u=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
 planner edits, and an audit log.
 
 Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
@@ -3059,7 +3215,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from app import service
+from app import results, service
 from engine import pipeline
 
 # ---------- cycle workflow ----------
@@ -3256,6 +3412,8 @@ class Workspace:
         self._bg: threading.Thread | None = None
         self._gen = 0                         # goes up whenever the inputs change
         self._ds_gen = -1                     # the inputs the last finished result was calculated from
+        self.saved: results.Saved | None = None   # results kept on disk between restarts (set by the app, not in tests)
+        self._tried_saved = False
         with store.atomic():
             self._seed(seed_files, source, seed_state)
 
@@ -3398,6 +3556,15 @@ class Workspace:
         one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a
         change that breaks the calculation is refused."""
         self.model_tables()          # notices a Data screen load or a saved override
+        if self._ds is None and not self._tried_saved and self.saved is not None:
+            self._tried_saved = True     # after a restart: show the saved figures at once (checked against the inputs below)
+            d = self.saved.figures()
+            if d is not None:
+                ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")), model_run=True)
+                ds.fingerprint, ds.saved = d["fp"], self.saved
+                with self._calc_lock:
+                    if self._ds is None:
+                        self._ds, self._ds_gen = ds, -1
         ds = self._ds
         if ds is not None and self._ds_gen == self._gen:
             return ds
@@ -3417,9 +3584,33 @@ class Workspace:
             gen = self._gen
             if self._ds is not None and self._ds_gen == gen:     # done meanwhile by another request
                 return self._ds
-            ds = self._run(tables=t)
+            files = self._model_files(t)
+            fp = results.fingerprint(files, self._fp_extra(t))
+            if self._ds is not None and getattr(self._ds, "fingerprint", None) == fp:   # the saved figures are still right
+                self._ds_gen = gen
+                return self._ds
+            ds = self._run(tables=t, files=files)
+            ds.fingerprint, ds.saved = fp, self.saved
             self._ds, self._ds_gen = ds, gen    # a change made during the run leaves it out of date: recalculated next time
+            if self.saved is not None:
+                self.saved.save_figures(fp, ds.rows, ds.source, ds.is_demo)
             return ds
+
+    def _fp_extra(self, t) -> str:
+        """What else the figures depend on: frozen cycles, and the Data screen's state (buyers)."""
+        extra = json.dumps(self.store.read_doc(self._doc("frozen"), {}), sort_keys=True)
+        if t is not self.tables and self._master is not None:
+            from app import from_master
+            extra += repr(from_master.stamp(self._master()))
+        return extra
+
+    def _model_files(self, src: dict, extra: str | None = None) -> dict[str, bytes]:
+        cs = self.cycle_state
+        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
+               or c == extra]
+        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
+        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
+        return {n: df.to_csv(index=False).encode() for n, df in t.items()}
 
     def _recalc_in_background(self) -> None:
         with self._bg_lock:
@@ -3434,15 +3625,9 @@ class Workspace:
             self._bg = threading.Thread(target=run, daemon=True, name="recalculation")
             self._bg.start()
 
-    def _run(self, extra: str | None = None, tables: dict | None = None) -> service.Dataset:
-        cs = self.cycle_state
+    def _run(self, extra: str | None = None, tables: dict | None = None, files: dict | None = None) -> service.Dataset:
         src = tables if tables is not None else self.model_tables()
-        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
-               or c == extra]
-        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
-        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
-        files = {n: df.to_csv(index=False).encode() for n, df in t.items()}
-        rows = service.run_model(service.read_model_inputs(files))
+        rows = results.calculate(files if files is not None else self._model_files(src, extra))
         # closed cycles show their frozen numbers, not a recalculation
         frozen = self.store.read_doc(self._doc("frozen"), {})
         keep = [rows[~rows["cycle"].isin(frozen)]]
@@ -3780,7 +3965,7 @@ def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
         "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
         "sample_removed": [key(k) for k in removed[:20]],
     }
-`,u=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
+`,d=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
 
 Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
     END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
@@ -3857,7 +4042,7 @@ def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_p
     e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
     e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
     return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,d=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
+`,f=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
 
 Replicates the four steps documented in docs/anaplan_logic.md:
   1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
@@ -4001,7 +4186,7 @@ def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
         prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
 
     return pd.concat(out, ignore_index=True)[OUT]
-`,f=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
+`,p=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
 
 Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
 1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
@@ -4046,7 +4231,7 @@ def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
     return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
 
-`,p=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
+`,m=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
 
 Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
 quarterly, so a quarter's volume counts from its first month.
@@ -4180,7 +4365,7 @@ def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.D
     per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
     per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
     return per_key, per_kq
-`,m=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
+`,h=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
 
 Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
 as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
@@ -4438,7 +4623,7 @@ def summarise(lines: pd.DataFrame) -> dict:
         {"step": "Current", "value": t["cur_spend"], "total": True},
     ]
     return {"totals": t, "steps": steps}
-`,h=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
+`,g=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
 line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
 (14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
 
@@ -4693,7 +4878,7 @@ def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     p["conversion"] = -pq * ix["idx_cc"] * vq
     p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
     return _finish(G, L, gate, p, lines)
-`,g=`"""Full model run from raw data only: nothing is taken from Anaplan.
+`,_=`"""Full model run from raw data only: nothing is taken from Anaplan.
 
 Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
     00.05 exchange rates        engine/fx.py
@@ -5065,7 +5250,7 @@ def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: 
         "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
         **{c: g[c] for c in IDX_PARTS},
     })
-`,_=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
+`,v=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
 
 Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
 material code inherits the price history of the code it replaces (code churn).
@@ -5139,7 +5324,7 @@ def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
     p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
     p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
     return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
-`,v=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
+`,y=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,14431.37,1084305.59,1252273.75\r
@@ -5658,7 +5843,7 @@ PKG-5009-NL02-TH-N30-EUR,FY26-Q3,19616.73,128786.65,129380.81\r
 PKG-5005-TR05-TH-N30-TRY,FY26-Q3,22029.2,12685500.91,229334.26\r
 PKG-5005-PL04-TH-N90-PLN,FY26-Q3,11558.18,535518.83,125778.47\r
 PKG-5008-TR05-TH-N90-TRY,FY26-Q3,506.19,8353660.72,149709.67\r
-`,y=`cycle,key,quarter,index,feedstock,conversion,forex\r
+`,b=`cycle,key,quarter,index,feedstock,conversion,forex\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q2,-0.017889,0.000823,0.000483,-0.019195\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q3,-0.03509,-0.026213,0.0005,-0.009376\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,0.00953,0.013706,0.00084,-0.005015\r
@@ -7935,7 +8120,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0.001971,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0.003922,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0.003884,0.0,0.0,0.0\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0.003846,0.0,0.0,0.0\r
-`,b=`cycle,key,quarter,cpe_price_oc\r
+`,x=`cycle,key,quarter,cpe_price_oc\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY25-Q4,32.774449\r
 Nov-25,PKG-1002-GB03-TH-N90-USD,FY26-Q1,34.312615\r
 Nov-25,PKG-1003-TR05-TH-N30-TRY,FY25-Q4,2053.205689\r
@@ -8054,21 +8239,21 @@ Oct-26,PKG-5009-NL02-TH-N30-EUR,FY26-Q4,6.468125\r
 Oct-26,PKG-5009-NL02-TH-N30-EUR,FY27-Q1,6.539306\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY26-Q4,47.813076\r
 Oct-26,PKG-5005-PL04-TH-N90-PLN,FY27-Q1,48.528612\r
-`,x=`currency,eu_segment\r
+`,S=`currency,eu_segment\r
 EUR,EU\r
 USD,Non EU\r
 GBP,EU\r
 PLN,EU\r
 TRY,Non EU\r
 MXN,Non EU\r
-`,S=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
+`,C=`cycle,cycle_month,actualised_quarters,heavy,consider_gli_code_churn,snapshot_only,apply_price_validation,model_logic,segregation_cycle\r
 Nov-25,2025-11,3,True,True,True,True,True,\r
 Feb-26,2026-02,4,True,True,False,True,True,\r
 Aug-26,2026-08,6,True,True,False,True,True,Feb-26\r
 Oct-26,2026-10,7,True,True,False,True,True,Feb-26\r
-`,C=`category,min_dev,max_dev\r
+`,w=`category,min_dev,max_dev\r
 All,-0.15,0.15\r
-`,w=`cycle,embedded_key,currency,quarter,exposure_pct\r
+`,T=`cycle,embedded_key,currency,quarter,exposure_pct\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q1,0.4198\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q2,0.4513\r
 Nov-25,GB-CANS-MUC-CAN,USD,FY25-Q3,0.4451\r
@@ -9221,7 +9406,7 @@ Oct-26,GB-FP-4002-S017,USD,FY27-Q1,0.4586\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q2,0.4724\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q3,0.4873\r
 Oct-26,GB-FP-4002-S017,USD,FY27-Q4,0.4972\r
-`,T=`cycle,key,quarter,forecast_volume\r
+`,E=`cycle,key,quarter,forecast_volume\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY25-Q4,9166.79\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q1,10998.04\r
 Nov-25,PKG-1001-GB03-TH-N90-GBP,FY26-Q2,12998.28\r
@@ -11406,7 +11591,7 @@ Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q1,380.95\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q2,464.52\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q3,517.47\r
 Oct-26,PKG-5008-TR05-TH-N90-TRY,FY27-Q4,365.56\r
-`,E=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
+`,D=`cycle,currency,quarter,avg_eur,end_eur,avg_usd,end_usd\r
 Nov-25,EUR,FY25-Q1,1.0,1.0,0.93,0.93\r
 Nov-25,EUR,FY25-Q2,1.0,1.0,0.91,0.89\r
 Nov-25,EUR,FY25-Q3,1.0,1.0,0.875,0.86\r
@@ -11695,12 +11880,12 @@ Oct-26,MXN,FY27-Q1,21.834945,21.770714,18.970017,18.945042\r
 Oct-26,MXN,FY27-Q2,21.880006,21.9904,19.009001,19.073623\r
 Oct-26,MXN,FY27-Q3,22.006615,22.022855,19.248329,19.423299\r
 Oct-26,MXN,FY27-Q4,22.047296,22.071791,19.340208,19.256929\r
-`,D=`category,percentage\r
+`,O=`category,percentage\r
 Packaging,0.8\r
 Food Ingredients,0.8\r
 F&F,0.8\r
 Finished Products,0.8\r
-`,O=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
+`,k=`key,material_code,material,category,site,country,country_code,uom,payment_term,oc,lc,supplier,supplier_code,market,pam_key,creation_date,purchase_commodity,muc,gli_excluded\r
 PKG-1001-GB03-TH-N90-GBP,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,GB03 Leeds plant,United Kingdom,GB,TH,N90,GBP,GBP,Supplier 04,S004,,PAM-PKG-1001-GB03-TH,2018-10-15,CANS,MUC-CAN,False\r
 PKG-1001-TR05-TH-N60-TRY,PKG-1001,PKG-1001 Aluminium can 330ml,Packaging,TR05 Izmir plant,Türkiye,TR,TH,N60,TRY,TRY,Supplier 15,S015,,PAM-PKG-1001-TR05-TH,2018-01-15,CANS,MUC-CAN,False\r
 PKG-1002-DE01-TH-N30-EUR,PKG-1002,PKG-1002 Aluminium can end 202,Packaging,DE01 Mönchengladbach plant,Germany,DE,TH,N30,EUR,EUR,Supplier 12,S012,,PAM-PKG-1002-DE01-TH,2020-07-15,CANS,MUC-CAN,False\r
@@ -11779,12 +11964,12 @@ PKG-5009-NL02-TH-N30-EUR,PKG-5009,PKG-5009 Wrap-around label (new spec),Packagin
 PKG-5005-TR05-TH-N30-TRY,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N30,TRY,TRY,Supplier 16,S016,,PAM-PKG-1005-TR05-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5005-PL04-TH-N90-PLN,PKG-5005,PKG-5005 HDPE closure 28mm (new spec),Packaging,PL04 Poznań plant,Poland,PL,TH,N90,PLN,PLN,Supplier 10,S010,,PAM-PKG-1005-PL04-TH,2026-05-20,CLOSURES,MUC-CLO,False\r
 PKG-5008-TR05-TH-N90-TRY,PKG-5008,PKG-5008 Carton tray 24-pack (new spec),Packaging,TR05 Izmir plant,Türkiye,TR,TH,N90,TRY,TRY,Supplier 06,S006,,PAM-PKG-1008-TR05-TH,2026-05-20,SECONDAR,MUC-SEC,False\r
-`,k=`cycle,key,quarter,override_price_oc\r
+`,A=`cycle,key,quarter,override_price_oc\r
 Oct-26,ING-2002-TR05-KG-N90-TRY,FY27-Q2,40.177855\r
 Oct-26,ING-2002-NL02-KG-N90-EUR,FY27-Q3,0.567558\r
 Oct-26,ING-2003-TR05-KG-N60-USD,FY27-Q1,2.21623\r
 Oct-26,FP-4002-DE01-TH-N90-EUR,FY26-Q4,300.661905\r
-`,A=`key,quarter,price_oc,volume,source,gli_type\r
+`,j=`key,quarter,price_oc,volume,source,gli_type\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,74.051893,10622.74,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,72.251001,12294.33,Actualized Price,Existing\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q3,75.135319,14431.37,Actualized Price,Existing\r
@@ -12721,7 +12906,7 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q1,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q2,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q3,0,0,Missing Price,\r
 PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
-`,j=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
+`,M=`table,country,group,coc_min,coc_max,nmci_min,nmci_max,applicable\r
 03.11,Germany,Packaging,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,Food Ingredients,-0.12,0.12,-60000,60000,True\r
 03.11,Germany,F&F,-0.12,0.12,-60000,60000,True\r
@@ -12752,10 +12937,10 @@ PKG-5008-TR05-TH-N90-TRY,FY27-Q4,0,0,Missing Price,\r
 03.11,United Kingdom,F&F,-0.12,0.12,-60000,60000,True\r
 03.12,United Kingdom,Retail,-0.1,0.1,-50000,50000,True\r
 03.12,United Kingdom,On-trade,-0.1,0.1,-50000,50000,True\r
-`;let M=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,N=M,P=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/excel_link.py":i,"../../../backend/app/from_master.py":a,"../../../backend/app/master.py":o,"../../../backend/app/rpc.py":s,"../../../backend/app/service.py":c,"../../../backend/app/workspace.py":l,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":u,"../../../backend/engine/forecast.py":d,"../../../backend/engine/fx.py":f,"../../../backend/engine/gli.py":p,"../../../backend/engine/impacts.py":m,"../../../backend/engine/nmci_breakdown.py":h,"../../../backend/engine/pipeline.py":g,"../../../backend/engine/wap.py":_}),F=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":v,"../../../samples/beverages/cost_model_index.csv":y,"../../../samples/beverages/cpe_prices.csv":b,"../../../samples/beverages/currencies.csv":x,"../../../samples/beverages/cycles.csv":S,"../../../samples/beverages/deviation_bands.csv":C,"../../../samples/beverages/embedded_exposure.csv":w,"../../../samples/beverages/forecast_volume.csv":T,"../../../samples/beverages/fx.csv":E,"../../../samples/beverages/gli_parameters.csv":D,"../../../samples/beverages/keys.csv":O,"../../../samples/beverages/overrides.csv":k,"../../../samples/beverages/snapshot_first_cycle.csv":A,"../../../samples/beverages/validation_limits.csv":j}),I=e=>self.postMessage(e),L=null,R=async()=>{I({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
+`;let N=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,P=N,F=/* #__PURE__ */ Object.assign({"../../../backend/app/__init__.py":``,"../../../backend/app/cockpit.py":e,"../../../backend/app/currencies.py":t,"../../../backend/app/db.py":n,"../../../backend/app/excel.py":r,"../../../backend/app/excel_link.py":i,"../../../backend/app/from_master.py":a,"../../../backend/app/master.py":o,"../../../backend/app/results.py":s,"../../../backend/app/rpc.py":c,"../../../backend/app/service.py":l,"../../../backend/app/workspace.py":u,"../../../backend/engine/__init__.py":``,"../../../backend/engine/embedded.py":d,"../../../backend/engine/forecast.py":f,"../../../backend/engine/fx.py":p,"../../../backend/engine/gli.py":m,"../../../backend/engine/impacts.py":h,"../../../backend/engine/nmci_breakdown.py":g,"../../../backend/engine/pipeline.py":_,"../../../backend/engine/wap.py":v}),I=/* #__PURE__ */ Object.assign({"../../../samples/beverages/actuals.csv":y,"../../../samples/beverages/cost_model_index.csv":b,"../../../samples/beverages/cpe_prices.csv":x,"../../../samples/beverages/currencies.csv":S,"../../../samples/beverages/cycles.csv":C,"../../../samples/beverages/deviation_bands.csv":w,"../../../samples/beverages/embedded_exposure.csv":T,"../../../samples/beverages/forecast_volume.csv":E,"../../../samples/beverages/fx.csv":D,"../../../samples/beverages/gli_parameters.csv":O,"../../../samples/beverages/keys.csv":k,"../../../samples/beverages/overrides.csv":A,"../../../samples/beverages/snapshot_first_cycle.csv":j,"../../../samples/beverages/validation_limits.csv":M}),L=e=>self.postMessage(e),R=null,z=async()=>{L({type:`progress`,stage:`Downloading the Python runtime`});let e=await(await import(
 /* @vite-ignore */
-`${N}pyodide.mjs`)).loadPyodide({indexURL:N,stdLibURL:`${M}python_stdlib.zip`,packageBaseUrl:M});I({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),I({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(P).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(P).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(F,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
+`${P}pyodide.mjs`)).loadPyodide({indexURL:P,stdLibURL:`${N}python_stdlib.zip`,packageBaseUrl:N});L({type:`progress`,stage:`Downloading pandas and numpy`}),await e.loadPackage([`numpy`,`pandas`]),L({type:`progress`,stage:`Setting up the planning workspace`});let t=(t,n)=>{e.FS.mkdirTree(n);for(let[r,i]of Object.entries(t))e.FS.writeFile(`${n}/${r.slice(r.lastIndexOf(`/`)+1)}`,i)};t(Object.fromEntries(Object.entries(F).filter(([e])=>e.includes(`/app/`))),`/mcb/backend/app`),t(Object.fromEntries(Object.entries(F).filter(([e])=>e.includes(`/engine/`))),`/mcb/backend/engine`),t(I,`/mcb/samples/beverages`),e.runPython(`import sys; sys.path.insert(0, '/mcb/backend')
 from app import rpc
 rpc.ws().dataset()
 def _call(op, a):
-    return rpc.call(op, a)`),L=e.globals.get(`_call`),I({type:`ready`})},z=(()=>{try{return new URL(M).host}catch{return M}})(),B=Promise.race([R(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${z}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw I({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${z}`:t}),e});self.addEventListener(`error`,e=>I({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await B;let e=performance.now(),i=JSON.parse(L(n,JSON.stringify(r??{})));I({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){I({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();
+    return rpc.call(op, a)`),R=e.globals.get(`_call`),L({type:`ready`})},B=(()=>{try{return new URL(N).host}catch{return N}})(),V=Promise.race([z(),new Promise((e,t)=>setTimeout(()=>t(/* @__PURE__ */ Error(`it was still not ready after 150 seconds. Python packages are downloaded from ${B}; a company network may block or slow that site`)),15e4))]).catch(e=>{let t=String(e?.message??e);throw L({type:`failed`,error:/fetch|load|network|request failed|exit|encodings/i.test(t)&&!t.includes(`seconds`)?`the Python packages could not be downloaded from ${B}`:t}),e});self.addEventListener(`error`,e=>L({type:`failed`,error:`the engine stopped: ${e.message||`unknown error`}`})),self.onmessage=async e=>{let{id:t,op:n,args:r}=e.data;try{await V;let e=performance.now(),i=JSON.parse(R(n,JSON.stringify(r??{})));L({type:`result`,id:t,...i,ms:Math.round(performance.now()-e)})}catch(e){L({type:`result`,id:t,ok:!1,status:500,error:String(e?.message??e)})}}})();

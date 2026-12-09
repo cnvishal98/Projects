@@ -191,6 +191,8 @@ def test_screens_do_not_wait_for_a_recalculation(w):
         return real(*a, **kw)
 
     w._run = slow
+    n = iter(range(100))
+    w._fp_extra = lambda t: str(next(n))  # the inputs differ each time (unchanged inputs reuse the figures)
     w._invalidate()                       # as after a data load or a saved override
     assert w.updating
     assert w.dataset(wait=False) is first  # previous figures at once, recalculation started in the background
@@ -203,3 +205,40 @@ def test_screens_do_not_wait_for_a_recalculation(w):
     w._bg.join(10)
     assert not w.updating
     assert w.dataset(wait=False) is not first
+
+
+def test_saved_figures_are_reused_after_a_restart(tmp_path):
+    """Results are saved: a restart shows them at once without calculating; a change of inputs recalculates."""
+    from app import results
+    store = MemoryStore()
+    w1 = Workspace(store)
+    w1.saved = results.Saved(tmp_path)
+    d1 = w1.dataset()
+    lines = d1.frame("qoq", d1.cycles[-1], None)
+    assert (tmp_path / "figures.pkl").exists() and len(list(tmp_path.glob("frame-*.pkl"))) == 1
+
+    w2 = Workspace(store)                     # the app restarted
+    w2.saved = results.Saved(tmp_path)
+    calls = []
+    real = w2._run
+    w2._run = lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    d2 = w2.dataset(wait=False)
+    assert d2.fingerprint == d1.fingerprint and len(d2.rows) == len(d1.rows)
+    assert w2.dataset() is d2 and not calls  # checked against the inputs: still right, nothing calculated
+    from app import service
+    service._cache.clear()
+    assert d2.frame("qoq", d1.cycles[-1], None).equals(lines)   # the comparison comes from disk too
+    w2._fp_extra = lambda t: "changed"
+    w2._invalidate()
+    assert w2.dataset() is not d2 and calls == [1]
+
+
+def test_calculation_in_a_worker_process(monkeypatch):
+    from app import results
+    w = Workspace(MemoryStore())
+    t = w.model_tables()
+    files = w._model_files(t)
+    monkeypatch.setenv("MCB_CALC_PROCESS", "1")
+    rows = results.calculate(files)
+    monkeypatch.setenv("MCB_CALC_PROCESS", "0")
+    assert rows.equals(results.calculate(files))

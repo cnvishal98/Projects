@@ -161,7 +161,7 @@ export default function MasterDataPage() {
             <div className="border-b border-line bg-surface-2/60 px-4 py-3 text-[12.5px] text-ink-2">
               <p>The final forecast of an earlier cycle: price (order currency) and volume per 5 Key and quarter. Buyer input and Reports compare the current cycle with it.</p>
               <p className="mt-1">File layout: cell A1 names the cycle, e.g. <b>“Aug 26 Cycle | Snapshot”</b>, with <b>“Forecast price (OC)”</b> over its quarter columns and <b>“Forecast volume”</b> over its own. Row 2: <b>“5 Key”</b>, then the quarters (Q1 FY27, Q2 FY27, …). One row per 5 Key below. Loading a snapshot replaces that cycle's snapshot.</p>
-              <a href="/api/download/snapshot-sample" download className="mt-2 inline-flex items-center gap-1.5 font-medium text-ink underline-offset-2 hover:underline"><Download className="size-4" />Download a sample made from the current cycle (made-up prices and volumes)</a>
+              <SampleDownload />
             </div>
           )}
           <div className="max-h-[62vh] overflow-auto">
@@ -192,5 +192,34 @@ export default function MasterDataPage() {
         </section>
       </div>
     </>
+  );
+}
+
+/** The made-up snapshot sample: built from every key of the current cycle, so it can take a minute on a large data set;
+ * the link shows that it is working and cannot be clicked again meanwhile. */
+function SampleDownload() {
+  const { toast } = usePlan();
+  const [busy, setBusy] = useState(false);
+  const get = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/download/snapshot-sample");
+      if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? `Download failed (${r.status}).`);
+      const name = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") ?? "")?.[1] ?? "Previous cycle snapshot (sample).xlsx";
+      const url = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a");
+      a.href = url; a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button onClick={get} disabled={busy} className="mt-2 inline-flex items-center gap-1.5 font-medium text-ink underline-offset-2 enabled:hover:underline disabled:text-muted">
+      {busy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+      {busy ? "Preparing the sample (this can take a minute)…" : "Download a sample made from the current cycle (made-up prices and volumes)"}
+    </button>
   );
 }
