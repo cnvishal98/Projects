@@ -54,7 +54,7 @@ import io
 import re
 import threading
 
-from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter
+from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter, snapshot_cycles
 
 PRECEDENCE = [
     ("Override", "The buyer's override price for the key and quarter."),
@@ -163,8 +163,18 @@ class Cockpit:
             return self._cache[cycle]
 
     def _previous_cycle(self, cycle: str) -> str | None:
-        earlier = [c for c in self.db.cycles() if _ckey(c) < _ckey(cycle)]
-        return earlier[-1] if earlier else None
+        """The latest earlier cycle: a loaded cycle, or a loaded previous cycle snapshot."""
+        earlier = [c for c in {*self.db.cycles(), *snapshot_cycles(self.db)} if _ckey(c) < _ckey(cycle)]
+        return max(earlier, key=_ckey) if earlier else None
+
+    def _snapshot(self, prev: str, fq: list[str]) -> tuple[dict, dict]:
+        """Prices of a loaded previous cycle snapshot (it wins over recalculating that cycle: it is its final forecast)."""
+        prices: dict[str, dict[str, float]] = {}
+        want = set(fq)
+        for k, q, p in self.db._q("SELECT key, quarter, price_oc FROM md_snapshot WHERE cycle = ?", (prev,)):
+            if p and q in want:
+                prices.setdefault(k, {})[q] = p
+        return prices, {k: {q: ("Snapshot", q, prev) for q in d} for k, d in prices.items()}
 
     def _compute(self, cycle: str) -> dict:
         db = self.db
@@ -202,7 +212,9 @@ class Cockpit:
         prev = self._previous_cycle(cycle)
         prev_prices: dict[str, dict[str, float]] = {}
         prev_origin: dict[str, dict[str, tuple]] = {}
-        if prev:
+        if prev and prev in snapshot_cycles(db):
+            prev_prices, prev_origin = self._snapshot(prev, fq)
+        elif prev:
             pr = self.compute(prev)
             idx = {q: i for i, q in enumerate(pr["quarters"])}
             for k, row in pr["rows"].items():
@@ -948,3 +960,44 @@ def _read_table(filename: str, raw: bytes) -> list[list]:
     first = text.splitlines()[0] if text else ""
     delim = "\t" if "\t" in first else ";" if first.count(";") > first.count(",") else ","
     return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+
+
+def snapshot_sample(cp: "Cockpit", cycle: str) -> tuple[str, bytes]:
+    """A made-up previous cycle snapshot to try the feature: for the cycle two months before `cycle`, each key's current
+    forecast price moved by -6 % to +4 % and its forecast volume by -10 % to +10 % (fixed per key, so the file is the same
+    each time). Returns (snapshot cycle, xlsx bytes) in the layout the Data screen loads (master._read_snapshot)."""
+    import random
+    import zlib
+
+    from openpyxl import Workbook
+
+    from app.master import SNAPSHOT_TITLE, cycle_name
+
+    mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    y, m = _ckey(cycle)
+    m -= 2
+    if m < 0:
+        y, m = y - 1, m + 12
+    snap = f"{mon[m]}-{y:02d}"
+    res = cp.compute(cycle)
+    qs, fq, vol = res["quarters"], res["forecast"], res["ctx"]["vol"]
+    at = {q: qs.index(q) for q in fq}
+    label = lambda q: f"Q{q[-1]} FY{q[2:4]}"  # noqa: E731  FY27-Q1 -> Q1 FY27
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Snapshot")
+    ws.append([SNAPSHOT_TITLE.format(cycle=snap.replace("-", " ")), "Forecast price (OC)", *[None] * (len(fq) - 1),
+               "Forecast volume", *[None] * (len(fq) - 1)])
+    ws.append(["5 Key", *[label(q) for q in fq], *[label(q) for q in fq]])
+    for k, r in res["rows"].items():
+        prices = [r["price"][at[q]] if r["src"][at[q]] not in ("Missing", "Actual") else None for q in fq]
+        if not any(prices):
+            continue
+        rnd = random.Random(zlib.crc32(k.encode()))
+        pf, vf = 1 + rnd.uniform(-0.06, 0.04), 1 + rnd.uniform(-0.10, 0.10)
+        kv = vol.get(k, {})
+        ws.append([k, *[round(p * pf, 4) if p else None for p in prices],
+                   *[round(kv[q] * vf, 2) if kv.get(q) else None for q in fq]])
+    buf = io.BytesIO()
+    wb.save(buf)
+    assert cycle_name(snap) == snap
+    return snap, buf.getvalue()

@@ -1418,7 +1418,7 @@ function PriceTrace({ v, cycle, r, ci, dr, pv, onClose }: { v: View; cycle: stri
       case "Override": return isDraft(j) ? <>Your <b>unsaved override</b> for {rootQ}.</> :
         <>Override for {rootQ}{saved ? <> by <b>{saved.by}</b>, {fmtTime(saved.at)}: “{saved.reason}”</> : " (loading who and why…)"}.</>;
       case "CPE": return <>The <b>CPE price</b> loaded for {cycle}, quarter {rootQ}.</>;
-      case "Previous cycle": return <>The <b>{v.previous_cycle}</b> forecast price for {rootQ}.{o && o[2] !== cycle && o[0] !== "Previous cycle" && <> In {o[2]} that price came from {o[0] === "Actual" ? <>the actual price of <b>{o[1]}</b></> : <>its <b>{o[0]}</b> for <b>{o[1]}</b></>}.</>}</>;
+      case "Previous cycle": return <>The <b>{v.previous_cycle}</b> forecast price for {rootQ}{o?.[0] === "Snapshot" ? <>, from the loaded <b>previous cycle snapshot</b></> : ""}.{o && o[2] !== cycle && o[0] !== "Previous cycle" && o[0] !== "Snapshot" && <> In {o[2]} that price came from {o[0] === "Actual" ? <>the actual price of <b>{o[1]}</b></> : <>its <b>{o[0]}</b> for <b>{o[1]}</b></>}.</>}</>;
       case "Last actual": return <>The <b>latest actual price</b>{r.latest_q ? <>, quarter <b>{r.latest_q}</b></> : ""}, carried into the first forecast quarter.</>;
       case "Missing": return <>No override, CPE, previous-cycle or actual price for this key{ci > 0 ? " up to this quarter" : ""}.</>;
       default: return <>{root.src}</>;

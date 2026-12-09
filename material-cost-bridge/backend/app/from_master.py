@@ -17,7 +17,9 @@ Mapping (Data screen -> calculation input):
 
 Before the first loaded cycle an "Opening" snapshot is built (it is not shown): the actual price and volume for the
 actualised quarters, and for later quarters the first cycle's CPE price, else the latest actual price, with its forecast
-volume. It is the "previous cycle" the first loaded cycle's forecast falls back on.
+volume. It is the "previous cycle" the first loaded cycle's forecast falls back on. When a previous cycle snapshot is
+loaded for an earlier cycle (Data screen, table "snapshot"), the latest one is used instead: it gives the opening its name
+and month, and its prices and volumes replace the made-up forecast part.
 
 Settings that are not on the Data screen yet come from the Calculation inputs: GLI parameters, price limits,
 deviation bands, embedded exposure and the cost model index (rows for other keys or cycles are simply not used).
@@ -139,9 +141,16 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
         qs = act_q.get(c, [])
         return pos[qs[-1]] + 1 if qs and qs[-1] in pos else 0
 
-    y, m = _month(cycles[0])
-    opening_month = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
-    rows = [{"cycle": OPENING, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
+    try:
+        snaps = [c for c in {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}
+                 if _month(c) and _month(c) < _month(cycles[0])]
+    except Exception:  # noqa: BLE001  (older database without the table)
+        snaps = []
+    loaded = max(snaps, key=_month) if snaps else None
+    opening = loaded or OPENING
+    y, m = _month(loaded or cycles[0])
+    opening_month = f"{y}-{m:02d}" if loaded else f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+    rows = [{"cycle": opening, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
              "consider_gli_code_churn": True, "snapshot_only": True, "apply_price_validation": True, "model_logic": True,
              "segregation_cycle": ""}]
     for c in cycles:
@@ -150,7 +159,7 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
                      "consider_gli_code_churn": True, "snapshot_only": False, "apply_price_validation": True,
                      "model_logic": True, "segregation_cycle": ""})
     cyc = pd.DataFrame(rows)
-    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=OPENING), fx], ignore_index=True)
+    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=opening), fx], ignore_index=True)
 
     # ----- the opening snapshot -----
     first = cycles[0]
@@ -168,6 +177,12 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
     cp = pd.Series(c1.reindex(idx).to_numpy(), index=fc.index).fillna(0.0)
     fc["price_oc"] = cp.where(cp != 0, fc["key"].map(last).fillna(0.0))
     fc = fc.assign(volume=fc["forecast_volume"], source="Previous Cycle Price", gli_type="Existing")
+    if loaded:   # the loaded snapshot's final forecast, for the quarters after the first cycle's actuals
+        ls = pd.DataFrame(db._q("SELECT key, quarter, price_oc, volume FROM md_snapshot WHERE cycle = ?", (loaded,)),
+                          columns=["key", "quarter", "price_oc", "volume"])
+        cut = _qi(quarters[n0 - 1]) if n0 else -1
+        ls = ls[ls["key"].isin(known) & (ls["quarter"].map(_qi) > cut)].fillna({"volume": 0.0})
+        fc = ls.assign(source="Previous Cycle Price", gli_type="Existing")
     snap = pd.concat([snap_act, fc[fc["price_oc"] != 0][["key", "quarter", "price_oc", "volume", "source", "gli_type"]]],
                      ignore_index=True)
 

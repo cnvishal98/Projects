@@ -452,6 +452,19 @@ def master_page(name: str, q: str = "", offset: int = 0, limit: int = 100, cycle
         raise HTTPException(404, f"No table '{name}'.") from None
 
 
+@app.get("/api/download/snapshot-sample")
+def snapshot_sample_download(cycle: str = ""):
+    """A made-up previous cycle snapshot built from the current cycle's prices and volumes, to try the feature."""
+    from app.cockpit import snapshot_sample
+    c = cockpit()
+    cyc = cycle or current_cycle() or (c.cycles() or [None])[-1]
+    if not cyc or cyc not in c.cycles():
+        raise HTTPException(409, "Load the current cycle's data first: the sample is made from its prices and volumes.")
+    snap, data = snapshot_sample(c, cyc)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="Previous cycle snapshot {snap} (sample).xlsx"'})
+
+
 @app.get("/api/download/master/{name}")
 def master_download(name: str, format: Literal["xlsx", "csv"] = "csv", cycle: str = ""):
     from app import master as m

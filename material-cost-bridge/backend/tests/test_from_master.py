@@ -167,3 +167,18 @@ def test_results_carry_the_buyer(built):
     lines = pd.DataFrame(ds.lines("coc", "Oct-26", "Aug-26"))
     one = ds.agg("coc", "Oct-26", "Aug-26", filters={"buyer": ["Buyer 1"]})["rows"][0]
     assert abs(one["cur_spend"] - lines[lines["key"].isin(mine)]["cur_spend"].sum()) < 0.01
+
+
+def test_loaded_snapshot_becomes_the_opening(tmp_path):
+    db = demo_master(tmp_path)
+    t0 = from_master.build(db, settings())
+    first = t0["cycles"]["cycle"].iloc[1]
+    k, q = t0["forecast_volume"].iloc[0][["key", "quarter"]]
+    db.write("snapshot", [("Nov-25", k, q, 123.0, 10.0)], "test", "full", "Nov-25")
+    t = from_master.build(db, settings())
+    assert list(t["cycles"]["cycle"])[:2] == ["Nov-25", first]
+    assert t["cycles"]["cycle_month"].iloc[0] == "2025-11"
+    s = t["snapshot_first_cycle"]
+    fc = s[s["source"] == "Previous Cycle Price"]
+    assert fc[["key", "quarter", "price_oc", "volume"]].values.tolist() == [[k, q, 123.0, 10.0]]
+    assert set(pipeline.run(t)["cycle"]) == {"Feb-26", "Aug-26", "Oct-26"}

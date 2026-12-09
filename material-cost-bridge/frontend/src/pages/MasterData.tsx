@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, FileUp, Loader2, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileUp, Loader2, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DownloadMenu, fmtTime, inputCls, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
@@ -157,6 +157,13 @@ export default function MasterDataPage() {
             </form>
             {!!cur?.rows && <DownloadMenu url={`/api/download/master/${sel}${viewCycle ? `?cycle=${encodeURIComponent(viewCycle)}` : ""}`} />}
           </div>
+          {sel === "snapshot" && (
+            <div className="border-b border-line bg-surface-2/60 px-4 py-3 text-[12.5px] text-ink-2">
+              <p>The final forecast of an earlier cycle: price (order currency) and volume per 5 Key and quarter. Buyer input and Reports compare the current cycle with it.</p>
+              <p className="mt-1">File layout: cell A1 names the cycle, e.g. <b>“Aug 26 Cycle | Snapshot”</b>, with <b>“Forecast price (OC)”</b> over its quarter columns and <b>“Forecast volume”</b> over its own. Row 2: <b>“5 Key”</b>, then the quarters (Q1 FY27, Q2 FY27, …). One row per 5 Key below. Loading a snapshot replaces that cycle's snapshot.</p>
+              <a href="/api/download/snapshot-sample" download className="mt-2 inline-flex items-center gap-1.5 font-medium text-ink underline-offset-2 hover:underline"><Download className="size-4" />Download a sample made from the current cycle (made-up prices and volumes)</a>
+            </div>
+          )}
           <div className="max-h-[62vh] overflow-auto">
             <table className="w-full text-[12.5px]">
               <thead className="sticky top-0 z-10 bg-surface-2 text-left text-[12px] text-muted">

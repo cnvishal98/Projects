@@ -357,3 +357,45 @@ def test_working_as_a_buyer(tmp_path, monkeypatch):
     assert c.post("/api/cockpit/Zzz-30/review", json={"keys": [K2]}, headers={"X-Buyer": "Buyer 1"}).status_code == 403
     assert c.post("/api/cockpit/Zzz-30/overrides", json=row(K2), headers={"X-User": "Bo"}).json()["changed"] == 1
     main._md.clear()
+
+
+def _snapshot_file(path, title, keys_prices, quarters=("Q4 FY26", "Q1 FY27")):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.append([title, "Forecast price (OC)", None, "Forecast volume", None])
+    ws.append(["5 Key", *quarters, *quarters])
+    for k, p in keys_prices:
+        ws.append([k, *p])
+    ws.append(["All", 1, 1, 1, 1])
+    wb.save(path)
+
+
+def test_previous_cycle_snapshot_is_loaded_and_used(ck, tmp_path):
+    f = tmp_path / "snap.xlsx"
+    _snapshot_file(f, "Jun 26 Cycle | Snapshot", [(K3, [7.0, None, 100, 0])])
+    assert m.load_file(ck.db, "snap.xlsx", f, cycle="Oct-26", say=lambda *_: None) == ["snapshot"]
+    assert ck.db._q("SELECT cycle, key, quarter, price_oc, volume FROM md_snapshot") == [("Jun-26", K3, "FY26-Q4", 7.0, 100.0)]
+    # Aug-26 is still the latest earlier cycle for Oct-26; a snapshot of Aug-26 replaces recalculating it
+    assert ck.view("Oct-26")["previous_cycle"] == "Aug-26"
+    _snapshot_file(f, "Aug 26 Cycle | Snapshot", [(K3, [7.0, 8.0, 100, 100]), (K1, [4.0, None, 1, 0])])
+    m.load_file(ck.db, "snap.xlsx", f, cycle="Oct-26", say=lambda *_: None)
+    rows = {r["key"]: r for r in ck.view("Oct-26")["rows"]}
+    assert rows[K3]["src"][2:4] == ["Previous cycle", "Previous cycle"] and rows[K3]["price"][2:4] == [7.0, 8.0]
+    assert rows[K1]["price"][2] == 4.0 and rows[K1]["origin"][2][0] == "Snapshot"
+    assert rows[K2]["src"][2] == "Missing"            # not in the snapshot: the recalculated Aug-26 is not used any more
+    # a snapshot must be of an earlier cycle, and must name it
+    _snapshot_file(f, "Dec 26 Cycle | Snapshot", [(K3, [1, 1, 1, 1])])
+    with pytest.raises(m.LoadError, match="earlier"):
+        m.load_file(ck.db, "snap.xlsx", f, cycle="Oct-26", say=lambda *_: None)
+
+
+def test_snapshot_sample_loads_back(ck, tmp_path):
+    from app.cockpit import snapshot_sample
+    snap, data = snapshot_sample(ck, "Oct-26")
+    assert snap == "Aug-26"
+    f = tmp_path / "sample.xlsx"
+    f.write_bytes(data)
+    m.load_file(ck.db, "sample.xlsx", f, cycle="Oct-26", say=lambda *_: None)
+    keys = {r[0] for r in ck.db._q("SELECT key FROM md_snapshot WHERE cycle = 'Aug-26'")}
+    assert K1 in keys and K3 not in keys             # K3 has no price, so it is not in the sample

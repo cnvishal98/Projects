@@ -54,7 +54,7 @@ import io
 import re
 import threading
 
-from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter
+from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter, snapshot_cycles
 
 PRECEDENCE = [
     ("Override", "The buyer's override price for the key and quarter."),
@@ -163,8 +163,18 @@ class Cockpit:
             return self._cache[cycle]
 
     def _previous_cycle(self, cycle: str) -> str | None:
-        earlier = [c for c in self.db.cycles() if _ckey(c) < _ckey(cycle)]
-        return earlier[-1] if earlier else None
+        """The latest earlier cycle: a loaded cycle, or a loaded previous cycle snapshot."""
+        earlier = [c for c in {*self.db.cycles(), *snapshot_cycles(self.db)} if _ckey(c) < _ckey(cycle)]
+        return max(earlier, key=_ckey) if earlier else None
+
+    def _snapshot(self, prev: str, fq: list[str]) -> tuple[dict, dict]:
+        """Prices of a loaded previous cycle snapshot (it wins over recalculating that cycle: it is its final forecast)."""
+        prices: dict[str, dict[str, float]] = {}
+        want = set(fq)
+        for k, q, p in self.db._q("SELECT key, quarter, price_oc FROM md_snapshot WHERE cycle = ?", (prev,)):
+            if p and q in want:
+                prices.setdefault(k, {})[q] = p
+        return prices, {k: {q: ("Snapshot", q, prev) for q in d} for k, d in prices.items()}
 
     def _compute(self, cycle: str) -> dict:
         db = self.db
@@ -202,7 +212,9 @@ class Cockpit:
         prev = self._previous_cycle(cycle)
         prev_prices: dict[str, dict[str, float]] = {}
         prev_origin: dict[str, dict[str, tuple]] = {}
-        if prev:
+        if prev and prev in snapshot_cycles(db):
+            prev_prices, prev_origin = self._snapshot(prev, fq)
+        elif prev:
             pr = self.compute(prev)
             idx = {q: i for i, q in enumerate(pr["quarters"])}
             for k, row in pr["rows"].items():
@@ -948,6 +960,47 @@ def _read_table(filename: str, raw: bytes) -> list[list]:
     first = text.splitlines()[0] if text else ""
     delim = "\\t" if "\\t" in first else ";" if first.count(";") > first.count(",") else ","
     return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+
+
+def snapshot_sample(cp: "Cockpit", cycle: str) -> tuple[str, bytes]:
+    """A made-up previous cycle snapshot to try the feature: for the cycle two months before \`cycle\`, each key's current
+    forecast price moved by -6 % to +4 % and its forecast volume by -10 % to +10 % (fixed per key, so the file is the same
+    each time). Returns (snapshot cycle, xlsx bytes) in the layout the Data screen loads (master._read_snapshot)."""
+    import random
+    import zlib
+
+    from openpyxl import Workbook
+
+    from app.master import SNAPSHOT_TITLE, cycle_name
+
+    mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    y, m = _ckey(cycle)
+    m -= 2
+    if m < 0:
+        y, m = y - 1, m + 12
+    snap = f"{mon[m]}-{y:02d}"
+    res = cp.compute(cycle)
+    qs, fq, vol = res["quarters"], res["forecast"], res["ctx"]["vol"]
+    at = {q: qs.index(q) for q in fq}
+    label = lambda q: f"Q{q[-1]} FY{q[2:4]}"  # noqa: E731  FY27-Q1 -> Q1 FY27
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Snapshot")
+    ws.append([SNAPSHOT_TITLE.format(cycle=snap.replace("-", " ")), "Forecast price (OC)", *[None] * (len(fq) - 1),
+               "Forecast volume", *[None] * (len(fq) - 1)])
+    ws.append(["5 Key", *[label(q) for q in fq], *[label(q) for q in fq]])
+    for k, r in res["rows"].items():
+        prices = [r["price"][at[q]] if r["src"][at[q]] not in ("Missing", "Actual") else None for q in fq]
+        if not any(prices):
+            continue
+        rnd = random.Random(zlib.crc32(k.encode()))
+        pf, vf = 1 + rnd.uniform(-0.06, 0.04), 1 + rnd.uniform(-0.10, 0.10)
+        kv = vol.get(k, {})
+        ws.append([k, *[round(p * pf, 4) if p else None for p in prices],
+                   *[round(kv[q] * vf, 2) if kv.get(q) else None for q in fq]])
+    buf = io.BytesIO()
+    wb.save(buf)
+    assert cycle_name(snap) == snap
+    return snap, buf.getvalue()
 `,t=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the
 Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""
 
@@ -1417,7 +1470,9 @@ Mapping (Data screen -> calculation input):
 
 Before the first loaded cycle an "Opening" snapshot is built (it is not shown): the actual price and volume for the
 actualised quarters, and for later quarters the first cycle's CPE price, else the latest actual price, with its forecast
-volume. It is the "previous cycle" the first loaded cycle's forecast falls back on.
+volume. It is the "previous cycle" the first loaded cycle's forecast falls back on. When a previous cycle snapshot is
+loaded for an earlier cycle (Data screen, table "snapshot"), the latest one is used instead: it gives the opening its name
+and month, and its prices and volumes replace the made-up forecast part.
 
 Settings that are not on the Data screen yet come from the Calculation inputs: GLI parameters, price limits,
 deviation bands, embedded exposure and the cost model index (rows for other keys or cycles are simply not used).
@@ -1539,9 +1594,16 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
         qs = act_q.get(c, [])
         return pos[qs[-1]] + 1 if qs and qs[-1] in pos else 0
 
-    y, m = _month(cycles[0])
-    opening_month = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
-    rows = [{"cycle": OPENING, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
+    try:
+        snaps = [c for c in {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}
+                 if _month(c) and _month(c) < _month(cycles[0])]
+    except Exception:  # noqa: BLE001  (older database without the table)
+        snaps = []
+    loaded = max(snaps, key=_month) if snaps else None
+    opening = loaded or OPENING
+    y, m = _month(loaded or cycles[0])
+    opening_month = f"{y}-{m:02d}" if loaded else f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+    rows = [{"cycle": opening, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
              "consider_gli_code_churn": True, "snapshot_only": True, "apply_price_validation": True, "model_logic": True,
              "segregation_cycle": ""}]
     for c in cycles:
@@ -1550,7 +1612,7 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
                      "consider_gli_code_churn": True, "snapshot_only": False, "apply_price_validation": True,
                      "model_logic": True, "segregation_cycle": ""})
     cyc = pd.DataFrame(rows)
-    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=OPENING), fx], ignore_index=True)
+    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=opening), fx], ignore_index=True)
 
     # ----- the opening snapshot -----
     first = cycles[0]
@@ -1568,6 +1630,12 @@ def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | No
     cp = pd.Series(c1.reindex(idx).to_numpy(), index=fc.index).fillna(0.0)
     fc["price_oc"] = cp.where(cp != 0, fc["key"].map(last).fillna(0.0))
     fc = fc.assign(volume=fc["forecast_volume"], source="Previous Cycle Price", gli_type="Existing")
+    if loaded:   # the loaded snapshot's final forecast, for the quarters after the first cycle's actuals
+        ls = pd.DataFrame(db._q("SELECT key, quarter, price_oc, volume FROM md_snapshot WHERE cycle = ?", (loaded,)),
+                          columns=["key", "quarter", "price_oc", "volume"])
+        cut = _qi(quarters[n0 - 1]) if n0 else -1
+        ls = ls[ls["key"].isin(known) & (ls["quarter"].map(_qi) > cut)].fillna({"volume": 0.0})
+        fc = ls.assign(source="Previous Cycle Price", gli_type="Existing")
     snap = pd.concat([snap_act, fc[fc["price_oc"] != 0][["key", "quarter", "price_oc", "volume", "source", "gli_type"]]],
                      ignore_index=True)
 
@@ -1596,6 +1664,9 @@ Tables:
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
     volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)
+    snapshot    Previous cycle snapshot cycle, key, quarter, price_oc, volume: the final forecast of an earlier cycle,
+                                        loaded as a file; it is the "previous cycle" for the next cycle (file format in
+                                        _read_snapshot)
     fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
     fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
@@ -1656,15 +1727,16 @@ SCHEMA = {
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
     "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),
+    "snapshot": ("Previous cycle snapshot", "transaction", ["cycle", "key", "quarter", "price_oc", "volume"]),
     "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
     "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "fx_key": "key",
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "snapshot": "key", "fx_key": "key",
       "fx_currency": "currency"}
 RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
-NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
+NUMERIC = {"volume", "price_oc", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
 SKIPPED_SHEETS = {"mapping", "sheet 1"}
@@ -1833,7 +1905,7 @@ class MasterDB:
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
                          ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
-                         ("volume", "cycle, key"), ("volume", "key"), ("fx_currency", "cycle, currency"),
+                         ("volume", "cycle, key"), ("volume", "key"), ("snapshot", "cycle, key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -2113,7 +2185,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
         rows = wb[real].iter_rows(values_only=True)
         head = [next(rows, ()) for _ in range(2)]
         table = kind
-        scoped = "cycle" in SCHEMA[table][2]
+        scoped = "cycle" in SCHEMA[table][2] and kind != "snapshot"   # a snapshot names its own cycle
         say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
         db.decision = ""
@@ -2123,7 +2195,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
     wb.close()
     done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
-        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume or Exchange rate file.")
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume, Previous cycle snapshot or Exchange rate file.")
     return done
 
 
@@ -2143,6 +2215,8 @@ def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
         return "cpe"
     if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h0):
         return "fx_currency"
+    if any("snapshot" in x for x in h0) and is_q(h1):
+        return "snapshot"
     # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns
     # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume
     if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
@@ -2257,6 +2331,56 @@ def _read_volume(db, head, rows, src, mode, cycle, say):
     if mode != "full":   # keys in the file with only zeros still clear their old volume
         _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})
     return db.write("volume", out, src, mode, cycle)
+
+
+SNAPSHOT_TITLE = "{cycle} Cycle | Snapshot"
+SNAPSHOT_MEASURES = {"forecast price oc": "price_oc", "price oc": "price_oc", "forecast price": "price_oc", "price": "price_oc",
+                     "forecast volume": "volume", "volume": "volume"}
+
+
+def _read_snapshot(db, head, rows, src, mode, cycle, say):
+    """Previous cycle snapshot: the final forecast price (order currency) and volume per 5 Key and quarter of an earlier
+    cycle. Layout (like Actuals):
+
+        row 1   'Aug 26 Cycle | Snapshot'   'Forecast price (OC)' over its quarters   'Forecast volume' over its quarters
+        row 2   '5 Key'                      Q1 FY27  Q2 FY27 ...                      Q1 FY27  Q2 FY27 ...
+        row 3+  one row per 5 Key
+
+    The file names its own cycle, which must be before the current cycle. Empty and zero cells are not stored. A file
+    always replaces that cycle's whole snapshot."""
+    snap = cycle_name(head[0][0]) if head[0] else ""
+    if not re.fullmatch(r"[A-Z][a-z]{2}-\\d{2}", snap or "") or _ckey(snap) == (0, 0):
+        raise LoadError(f"{src}: the first cell must name the snapshot's cycle, e.g. 'Aug 26 Cycle | Snapshot'.")
+    if cycle and _ckey(snap) >= _ckey(cycle):
+        raise LoadError(f"{src} is a snapshot of {snap}, but the current cycle is {cycle}: a snapshot must be of an earlier "
+                        "cycle.")
+    cur, cols = "", []
+    for i, (m, q) in enumerate(zip(head[0], head[1])):
+        if i == 0:
+            continue
+        cur = SNAPSHOT_MEASURES.get(_norm(m), cur) if _norm(m) else cur
+        if cur and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):
+            cols.append((i, cur, quarter(q)))
+    if not any(m == "price_oc" for _, m, _ in cols):
+        raise LoadError(f"{src}: no 'Forecast price (OC)' columns found in the snapshot.")
+    out = []
+    for r in rows:
+        if not r or not _txt(r[0]) or _is_total(r[0]):
+            continue
+        by_q: dict[str, dict] = {}
+        for i, m, q in cols:
+            v = _num(r[i]) if i < len(r) else 0.0
+            if v:
+                by_q.setdefault(q, {})[m] = v
+        for q, d in sorted(by_q.items(), key=lambda x: _qkey(x[0])):
+            if d.get("price_oc"):
+                out.append((snap, _txt(r[0]), q, d["price_oc"], d.get("volume", 0.0)))
+    db.decision = f"snapshot of {snap}, replaced"
+    return db.write("snapshot", out, src, "full", snap)
+
+
+def snapshot_cycles(db: MasterDB) -> list[str]:
+    return sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}, key=_ckey)
 
 
 def _read_actuals(db, head, rows, src, mode, cycle, say):
@@ -2394,9 +2518,9 @@ def recalc_fx(db: MasterDB, say=print) -> None:
         say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "fx_currency"]
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "snapshot", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "volume": _read_volume, "fx_currency": _read_fx_currency}
+           "cpe": _read_cpe, "volume": _read_volume, "snapshot": _read_snapshot, "fx_currency": _read_fx_currency}
 FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 

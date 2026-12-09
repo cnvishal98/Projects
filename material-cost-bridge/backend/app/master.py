@@ -8,6 +8,9 @@ Tables:
     actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
     cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
     volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)
+    snapshot    Previous cycle snapshot cycle, key, quarter, price_oc, volume: the final forecast of an earlier cycle,
+                                        loaded as a file; it is the "previous cycle" for the next cycle (file format in
+                                        _read_snapshot)
     fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
     fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
     fx_rates                            rate_set, rate_type, cycle, quarter, rate
@@ -68,15 +71,16 @@ SCHEMA = {
                 ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
     "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
     "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),
+    "snapshot": ("Previous cycle snapshot", "transaction", ["cycle", "key", "quarter", "price_oc", "volume"]),
     "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
     "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
                ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
     "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
 }
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "fx_key": "key",
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "snapshot": "key", "fx_key": "key",
       "fx_currency": "currency"}
 RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
-NUMERIC = {"volume", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
+NUMERIC = {"volume", "price_oc", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
 FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
             "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
 SKIPPED_SHEETS = {"mapping", "sheet 1"}
@@ -245,7 +249,7 @@ class MasterDB:
             for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
                          ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
                          ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
-                         ("volume", "cycle, key"), ("volume", "key"), ("fx_currency", "cycle, currency"),
+                         ("volume", "cycle, key"), ("volume", "key"), ("snapshot", "cycle, key"), ("fx_currency", "cycle, currency"),
                          ("fx_rates", "rate_set")]:
                 s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
 
@@ -525,7 +529,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
         rows = wb[real].iter_rows(values_only=True)
         head = [next(rows, ()) for _ in range(2)]
         table = kind
-        scoped = "cycle" in SCHEMA[table][2]
+        scoped = "cycle" in SCHEMA[table][2] and kind != "snapshot"   # a snapshot names its own cycle
         say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
         t0 = time.time()
         db.decision = ""
@@ -535,7 +539,7 @@ def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle
     wb.close()
     done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
     if not done:
-        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume or Exchange rate file.")
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume, Previous cycle snapshot or Exchange rate file.")
     return done
 
 
@@ -555,6 +559,8 @@ def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
         return "cpe"
     if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\d\d", x) for x in h0):
         return "fx_currency"
+    if any("snapshot" in x for x in h0) and is_q(h1):
+        return "snapshot"
     # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns
     # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume
     if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
@@ -669,6 +675,56 @@ def _read_volume(db, head, rows, src, mode, cycle, say):
     if mode != "full":   # keys in the file with only zeros still clear their old volume
         _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})
     return db.write("volume", out, src, mode, cycle)
+
+
+SNAPSHOT_TITLE = "{cycle} Cycle | Snapshot"
+SNAPSHOT_MEASURES = {"forecast price oc": "price_oc", "price oc": "price_oc", "forecast price": "price_oc", "price": "price_oc",
+                     "forecast volume": "volume", "volume": "volume"}
+
+
+def _read_snapshot(db, head, rows, src, mode, cycle, say):
+    """Previous cycle snapshot: the final forecast price (order currency) and volume per 5 Key and quarter of an earlier
+    cycle. Layout (like Actuals):
+
+        row 1   'Aug 26 Cycle | Snapshot'   'Forecast price (OC)' over its quarters   'Forecast volume' over its quarters
+        row 2   '5 Key'                      Q1 FY27  Q2 FY27 ...                      Q1 FY27  Q2 FY27 ...
+        row 3+  one row per 5 Key
+
+    The file names its own cycle, which must be before the current cycle. Empty and zero cells are not stored. A file
+    always replaces that cycle's whole snapshot."""
+    snap = cycle_name(head[0][0]) if head[0] else ""
+    if not re.fullmatch(r"[A-Z][a-z]{2}-\d{2}", snap or "") or _ckey(snap) == (0, 0):
+        raise LoadError(f"{src}: the first cell must name the snapshot's cycle, e.g. 'Aug 26 Cycle | Snapshot'.")
+    if cycle and _ckey(snap) >= _ckey(cycle):
+        raise LoadError(f"{src} is a snapshot of {snap}, but the current cycle is {cycle}: a snapshot must be of an earlier "
+                        "cycle.")
+    cur, cols = "", []
+    for i, (m, q) in enumerate(zip(head[0], head[1])):
+        if i == 0:
+            continue
+        cur = SNAPSHOT_MEASURES.get(_norm(m), cur) if _norm(m) else cur
+        if cur and re.fullmatch(r"q[1-4] fy\d\d", _norm(q)):
+            cols.append((i, cur, quarter(q)))
+    if not any(m == "price_oc" for _, m, _ in cols):
+        raise LoadError(f"{src}: no 'Forecast price (OC)' columns found in the snapshot.")
+    out = []
+    for r in rows:
+        if not r or not _txt(r[0]) or _is_total(r[0]):
+            continue
+        by_q: dict[str, dict] = {}
+        for i, m, q in cols:
+            v = _num(r[i]) if i < len(r) else 0.0
+            if v:
+                by_q.setdefault(q, {})[m] = v
+        for q, d in sorted(by_q.items(), key=lambda x: _qkey(x[0])):
+            if d.get("price_oc"):
+                out.append((snap, _txt(r[0]), q, d["price_oc"], d.get("volume", 0.0)))
+    db.decision = f"snapshot of {snap}, replaced"
+    return db.write("snapshot", out, src, "full", snap)
+
+
+def snapshot_cycles(db: MasterDB) -> list[str]:
+    return sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}, key=_ckey)
 
 
 def _read_actuals(db, head, rows, src, mode, cycle, say):
@@ -806,9 +862,9 @@ def recalc_fx(db: MasterDB, say=print) -> None:
         say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
 
 
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "fx_currency"]
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "snapshot", "fx_currency"]
 READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "volume": _read_volume, "fx_currency": _read_fx_currency}
+           "cpe": _read_cpe, "volume": _read_volume, "snapshot": _read_snapshot, "fx_currency": _read_fx_currency}
 FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
 
 
