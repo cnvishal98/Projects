@@ -564,6 +564,10 @@ class Cockpit:\r
 \r
     @staticmethod\r
     def _sort(shown: list, sort: str) -> None:\r
+        """Largest first (5 Key: A to Z); a sort ending in "_rev" is the same order turned round (column header button)."""\r
+        rev = sort.endswith("_rev")\r
+        if rev:\r
+            sort = sort[:-4]\r
         if sort == "key":\r
             shown.sort(key=lambda x: x[0]["key"])\r
         elif sort == "exceptions":\r
@@ -584,6 +588,8 @@ class Cockpit:\r
             shown.sort(key=lambda x: -x[0]["spend_4q"])\r
         else:\r
             shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))\r
+        if rev:\r
+            shown.reverse()\r
 \r
     @staticmethod\r
     def _detail(r: dict, name: str) -> list:\r

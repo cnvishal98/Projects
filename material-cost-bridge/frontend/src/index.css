@@ -1,20 +1,20 @@
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 
-/* Design tokens. Light is default; dark follows the OS unless the user picks a theme. */
+/* Design tokens. Light (a very light sky blue) is default; dark follows the OS unless the user picks a theme. */
 :root {
   color-scheme: light;
-  --page: #f5f6f8;
+  --page: #eaf6fd;
   --surface: #ffffff;
-  --surface-2: #f3f4f6;
-  --surface-3: #e9ebef;
-  --ink: #111827;
-  --ink-2: #374151;
-  --muted: #6b7280;
-  --line: #e6e8ec;
-  --line-strong: #d3d7dd;
-  --grid: #eef0f3;
-  --axis: #c2c6cc;
+  --surface-2: #f1f9fe;
+  --surface-3: #ddeffa;
+  --ink: #0f1b2a;
+  --ink-2: #33475b;
+  --muted: #5e7387;
+  --line: #d6eaf6;
+  --line-strong: #bcd9ec;
+  --grid: #e3f1fa;
+  --axis: #b4cbdc;
   --fav: #257de0;
   --adv: #ec4647;
   --fav-text: #1b5fae;

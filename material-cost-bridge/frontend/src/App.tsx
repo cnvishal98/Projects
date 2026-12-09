@@ -93,7 +93,7 @@ export default function App() {
   return (
     <Ctx.Provider value={ctx}>
       <div className="min-h-full">
-        <header className="border-b border-line bg-surface">
+        <header className="border-b border-line-strong bg-surface-3">
           <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 sm:px-6">
             <div className="flex min-w-0 items-center gap-3">
               <button onClick={() => go("home")} className="flex min-w-0 items-center gap-3" title="Home">

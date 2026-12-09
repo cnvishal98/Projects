@@ -214,6 +214,13 @@ def test_key_level_qoq_coc(ck):
     assert ck.view("Oct-26", sort="qoq")["rows"][0]["key"] == K1
 
 
+def test_sort_turned_round(ck):
+    keys = [r["key"] for r in ck.view("Oct-26", sort="key")["rows"]]
+    assert keys == sorted(keys)
+    assert [r["key"] for r in ck.view("Oct-26", sort="key_rev")["rows"]] == keys[::-1]
+    assert ck.view("Oct-26", sort="qoq_rev")["rows"][-1]["key"] == K1
+
+
 def test_preview_saves_nothing(ck):
     ck.db.write("volume", [("Oct-26", K1, "FY26-Q4", 10), ("Oct-26", K3, "FY27-Q3", 2)], "t", "full", "Oct-26")
     p = ck.preview("Oct-26", [{"key": K1, "quarter": "FY26-Q4", "price": "7"},

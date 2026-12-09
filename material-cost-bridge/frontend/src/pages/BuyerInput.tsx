@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ChevronDown, FileSpreadsheet, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, Filter, ChevronDown, FileSpreadsheet, ChevronLeft, ChevronRight, CornerDownRight, Download, Eye, FileUp, Layers, Redo2, RotateCcw, Route, Save, Search, Undo2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fmtTime, inputCls, Modal, PageTitle } from "../components/plan-ui";
 import { Button, cx } from "../components/ui";
@@ -239,7 +239,7 @@ export default function BuyerInputPage() {
               {xl.busy ? "Opening…" : xl.link ? "Open in Excel again" : "Edit in Excel"}</Button>}
             <Button icon={<FileUp className="size-4" />} onClick={() => setUpload(true)} disabled={!editable}>Upload overrides</Button>
           </div>
-          <Filters v={v} f={f} fixedBuyer={buyer} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
+          <Filters f={f} fixedBuyer={buyer} qText={qText} setQText={setQText} pick={pick} onClear={() => { setF(EMPTY); setQText(""); setOffset(0); }} />
 
           <section className="card overflow-hidden">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-2">
@@ -251,12 +251,6 @@ export default function BuyerInputPage() {
                 <select value={mode} onChange={(e) => pickMode(e.target.value as CellMode)} className="h-8 rounded-md border border-line-strong bg-surface px-2 text-[12.5px] text-ink">
                   <option value="qoq">QoQ %</option><option value="coc">CoC %</option><option value="vol">Forecast volume</option><option value="spend">Forecast spend €</option><option value="none">Nothing</option>
                 </select></label>
-              <label className="flex items-center gap-2 text-[12.5px] text-muted">Sort
-                <select value={f.sort} onChange={(e) => pick({ sort: e.target.value })} className="h-8 rounded-md border border-line-strong bg-surface px-2 text-[12.5px] text-ink">
-                  <option value="spend">Forecast spend</option><option value="impact">Price impact</option><option value="qoq">Largest QoQ move</option><option value="coc">Largest CoC change</option>
-                  <option value="volume">Forecast volume</option><option value="exposure">Missing price exposure</option>
-                  <option value="override_impact">Override impact</option><option value="exceptions">Most exceptions</option><option value="spend_4q">Actual spend, last 4Q</option><option value="key">5 Key</option>
-                </select></label>
               <Button icon={<Route className="size-4" />} onClick={() => setTrace((t) => !t)} aria-pressed={trace} title="Where the selected price comes from (or click a price's coloured dot)">Price trace</Button>
               <Button icon={<Layers className="size-4" />} disabled={!editable || !v.total} onClick={() => setBulk(true)} title="Change many prices at once: the selected cells, or every key in the filters">Bulk change</Button>
               <span className="flex items-center gap-1 text-[12.5px] text-muted">
@@ -266,7 +260,7 @@ export default function BuyerInputPage() {
               </span>
             </div>
             <Legend v={v} />
-            <Grid v={v} dr={dr} pv={pv} mode={mode} editable={editable} onOpen={setDetail} onReview={review} sel={sel} setSel={setSel} onTrace={() => setTrace(true)} />
+            <Grid v={v} f={f} pick={pick} fixedBuyer={buyer} dr={dr} pv={pv} mode={mode} editable={editable} onOpen={setDetail} onReview={review} sel={sel} setSel={setSel} onTrace={() => setTrace(true)} />
             {!v.total && <p className="px-4 py-6 text-center text-[13px] text-muted">No keys match these filters.</p>}
           </section>
         </>
@@ -478,10 +472,9 @@ function Methodology({ v, f, pick }: { v: View; f: Filt; pick: Pick }) {
   );
 }
 
-function Filters({ v, f, qText, setQText, pick, onClear, fixedBuyer }: { v: View; f: Filt; qText: string; setQText: (s: string) => void; pick: (p: Partial<Filt>) => void; onClear: () => void; fixedBuyer?: string }) {
+function Filters({ f, qText, setQText, pick, onClear, fixedBuyer }: { f: Filt; qText: string; setQText: (s: string) => void; pick: (p: Partial<Filt>) => void; onClear: () => void; fixedBuyer?: string }) {
   const own = (x: { id: string }) => f[x.id] && !(x.id === "buyer" && fixedBuyer);   // the buyer you work as is not a filter to clear
-  const any = FILTERS.some(own) || f.exception || f.source || f.tier || f.status || f.q;
-  const sel = "h-8 min-w-[110px] flex-1 rounded-[8px] border border-line-strong bg-surface px-2 text-[12.5px] shadow-card";
+  const any = FILTERS.some(own) || f.exception || f.source || f.tier || f.status || f.q || OTHER_SORT[f.sort];
   return (
     <section className="mb-4">
       <div className="flex flex-wrap items-end gap-2">
@@ -495,15 +488,7 @@ function Filters({ v, f, qText, setQText, pick, onClear, fixedBuyer }: { v: View
           <Search className="size-4 text-muted" />
           <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="Search 5 Key, GLI, description, supplier…" aria-label="Search keys" className="w-full bg-transparent text-[12.5px] outline-none" />
         </label>
-        {FILTERS.filter((x) => !(x.id === "buyer" && fixedBuyer)).map((x) => (
-          <label key={x.id} className="flex min-w-[110px] flex-1 flex-col gap-0.5">
-            <span className="px-0.5 text-[11.5px] font-medium text-muted">{x.label}</span>
-            <select aria-label={x.label} value={f[x.id] ?? ""} onChange={(e) => pick({ [x.id]: e.target.value })} className={cx(sel, "w-full", f[x.id] && "font-semibold")}>
-              <option value="">All</option>
-              {(v.options[x.id] ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-          </label>
-        ))}
+        <span className="flex h-8 items-center gap-1 text-[12px] text-muted"><Filter className="size-3.5" />Filter by Buyer, Network, PT, PC, Site, Supplier or GLI with the button on the 5 Key column; sort with the arrows on each column.</span>
       </div>
       {any && (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
@@ -514,6 +499,7 @@ function Filters({ v, f, qText, setQText, pick, onClear, fixedBuyer }: { v: View
           {f.status && <Pill onX={() => pick({ status: "" })}>{f.status === "new" ? "No recent actual volume" : "Recent actual volume"}</Pill>}
           {FILTERS.filter(own).map((x) => <Pill key={x.id} onX={() => pick({ [x.id]: "" })}>{x.label}: {f[x.id]}</Pill>)}
           {f.q && <Pill onX={() => setQText("")}>“{f.q}”</Pill>}
+          {OTHER_SORT[f.sort] && <Pill onX={() => pick({ sort: "spend" })}>Sorted by {OTHER_SORT[f.sort]}</Pill>}
           <button onClick={onClear} className="ml-1 font-medium text-ink underline">Clear all</button>
         </div>
       )}
@@ -798,10 +784,90 @@ const GridRow = memo(function GridRow({ v, r, ri, cells, pk, c0, c1, activeCi, e
   );
 });
 
+/** Sorts not on a column header (set from the cards and chips above the grid); shown as a pill so they can be cleared. */
+const OTHER_SORT: Record<string, string> = {
+  exposure: "missing price exposure", override_impact: "override impact", exceptions: "most exceptions", spend_4q: "actual spend, last 4Q",
+};
+
+/** Small sort button on a column header: off → largest first (5 Key: A to Z) → turned round → largest first … */
+function SortBtn({ id, label, f, pick }: { id: string; label: string; f: Filt; pick: Pick }) {
+  const on = f.sort === id, rev = f.sort === `${id}_rev`;
+  const first = id === "key" ? "A to Z" : "largest first", second = id === "key" ? "Z to A" : "smallest first";
+  const Icon = on ? (id === "key" ? ArrowUp : ArrowDown) : rev ? (id === "key" ? ArrowDown : ArrowUp) : ArrowUpDown;
+  return (
+    <button type="button" onClick={(e) => { e.stopPropagation(); pick({ sort: on ? `${id}_rev` : id }); }}
+      title={on ? `Sorted by ${label}, ${first}. Click for ${second}` : rev ? `Sorted by ${label}, ${second}. Click for ${first}` : `Sort by ${label}, ${first}`}
+      aria-label={`Sort by ${label}`} aria-pressed={on || rev}
+      className={cx("grid size-5 shrink-0 place-items-center rounded transition-colors", on || rev ? "bg-fav-soft text-fav-text" : "text-muted/70 hover:bg-surface-3 hover:text-ink")}>
+      <Icon className="size-3.5" />
+    </button>
+  );
+}
+function HeadSort({ id, label, f, pick, children }: { id: string; label: string; f: Filt; pick: Pick; children: React.ReactNode }) {
+  return <div className="flex items-center justify-end gap-1"><span>{children}</span><SortBtn id={id} label={label} f={f} pick={pick} /></div>;
+}
+
+/** Filter button on the 5 Key header: pick Buyer, Network, PT, PC, Site, Supplier or GLI classification values. */
+function FilterBtn({ v, f, pick, fixedBuyer }: { v: View; f: Filt; pick: Pick; fixedBuyer?: string }) {
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  const dims = FILTERS.filter((x) => !(x.id === "buyer" && fixedBuyer));
+  const [dim, setDim] = useState(dims[0]?.id ?? "network");
+  const [q, setQ] = useState("");
+  const pop = useRef<HTMLDivElement>(null);
+  const n = dims.filter((x) => f[x.id]).length;
+  useEffect(() => {
+    if (!at) return;
+    const close = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setAt(null); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setAt(null); };
+    const away = () => setAt(null);
+    document.addEventListener("mousedown", close); document.addEventListener("keydown", key); window.addEventListener("resize", away);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", key); window.removeEventListener("resize", away); };
+  }, [at]);
+  const opts = (v.options[dim] ?? []).filter((o) => !q || o.toLowerCase().includes(q.toLowerCase()));
+  return (
+    <>
+      <button type="button" onClick={(e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); setQ(""); setAt(at ? null : { x: b.left, y: b.bottom + 4 }); }}
+        title={n ? `Filtered on ${dims.filter((x) => f[x.id]).map((x) => `${x.label}: ${f[x.id]}`).join(", ")}` : "Filter the keys by Buyer, Network, PT, PC, Site, Supplier or GLI"}
+        aria-label="Filter keys" aria-expanded={!!at}
+        className={cx("relative grid size-5 shrink-0 place-items-center rounded transition-colors", n ? "bg-fav-soft text-fav-text" : "text-muted/70 hover:bg-surface-3 hover:text-ink")}>
+        <Filter className="size-3.5" />
+        {n > 0 && <span className="absolute -right-1 -top-1 grid size-3.5 place-items-center rounded-full bg-fav text-[9px] font-semibold text-white">{n}</span>}
+      </button>
+      {at && (
+        <div ref={pop} style={{ left: at.x, top: at.y }} onMouseDown={(e) => e.stopPropagation()}
+          className="anim-pop fixed z-50 flex w-[440px] overflow-hidden rounded-xl border border-line bg-surface text-[12.5px] font-normal text-ink shadow-pop">
+          <div className="w-[150px] shrink-0 border-r border-line bg-surface-2 py-1">
+            {dims.map((x) => (
+              <button key={x.id} type="button" onClick={() => { setDim(x.id); setQ(""); }}
+                className={cx("flex w-full items-center justify-between gap-1 px-3 py-1.5 text-left", dim === x.id ? "bg-surface font-semibold text-ink" : "text-ink-2 hover:bg-surface-3")}>
+                <span>{x.label}</span>{f[x.id] && <span className="size-1.5 rounded-full bg-fav" />}
+              </button>))}
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <label className="flex items-center gap-2 border-b border-line px-2.5 py-2">
+              <Search className="size-3.5 text-muted" />
+              <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Find a ${FILTERS.find((x) => x.id === dim)?.label ?? ""}…`} className="w-full bg-transparent outline-none" />
+            </label>
+            <div className="max-h-[280px] overflow-auto py-1">
+              <button type="button" onClick={() => pick({ [dim]: "" })} className={cx("flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-2", !f[dim] && "font-semibold")}>
+                <span className="w-3.5">{!f[dim] && <Check className="size-3.5 text-fav-text" />}</span>All</button>
+              {opts.map((o) => (
+                <button key={o} type="button" onClick={() => pick({ [dim]: f[dim] === o ? "" : o })} className={cx("flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-2", f[dim] === o && "font-semibold")}>
+                  <span className="w-3.5 shrink-0">{f[dim] === o && <Check className="size-3.5 text-fav-text" />}</span><span className="truncate">{o}</span></button>))}
+              {!opts.length && <p className="px-3 py-2 text-muted">Nothing matches.</p>}
+            </div>
+            {n > 0 && <button type="button" onClick={() => pick(Object.fromEntries(dims.map((x) => [x.id, ""])))} className="border-t border-line px-3 py-2 text-left font-medium underline">Clear these filters</button>}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** Scrolls on its own and fills the window: header rows stay at the top, 5 Key and the money on the left.
  *  Works like a spreadsheet: a selection, typing, copy and paste, Delete, undo. */
-function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrace }: {
-  v: View; dr: DraftApi; pv: Preview | null; mode: CellMode; editable: boolean; sel: Sel | null; setSel: React.Dispatch<React.SetStateAction<Sel | null>>;
+function Grid({ v, f, pick, fixedBuyer, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrace }: {
+  v: View; f: Filt; pick: Pick; fixedBuyer?: string; dr: DraftApi; pv: Preview | null; mode: CellMode; editable: boolean; sel: Sel | null; setSel: React.Dispatch<React.SetStateAction<Sel | null>>;
   onOpen: (k: string) => void; onReview: (keys: string[], reviewed: boolean) => void; onTrace: () => void;
 }) {
   const { toast } = usePlan();
@@ -959,12 +1025,19 @@ function Grid({ v, dr, pv, mode, editable, sel, setSel, onOpen, onReview, onTrac
               <input type="checkbox" aria-label="Mark every key on this page as reviewed" title="Mark every key on this page as reviewed" disabled={!editable || !v.rows.length}
                 checked={allMarked} onChange={() => onReview(v.rows.map((r) => r.key), !allMarked)} className="size-4 cursor-pointer accent-[var(--fav)]" />
             </th>
-            <th style={{ left: L1, width: KEY_W, minWidth: KEY_W }} className={cx(head, "z-30 px-3 py-2 text-left font-medium", cell)}>5 Key</th>
-            <th style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 px-2 py-2 text-right font-medium", cell)} title="Forecast price × forecast volume, EUR">Forecast spend €</th>
-            <th style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the latest actual price, at forecast volume, EUR">Price impact €</th>
-            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="Forecast volume over the forecast quarters, in the key's unit">Forecast vol.</th>
-            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="The largest move of the forecast price against the quarter before (first forecast quarter: the latest actual price)">QoQ max</th>
-            <th className={cx(head, "border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the previous cycle's price for the same quarters, weighted by forecast volume">CoC</th>
+            <th style={{ left: L1, width: KEY_W, minWidth: KEY_W }} className={cx(head, "z-30 px-3 py-2 text-left font-medium", cell)}>
+              <div className="flex items-center gap-1">5 Key<SortBtn id="key" label="5 Key" f={f} pick={pick} /><FilterBtn v={v} f={f} pick={pick} fixedBuyer={fixedBuyer} /></div>
+            </th>
+            <th style={{ left: L2, width: SPEND_W, minWidth: SPEND_W }} className={cx(head, "z-30 px-2 py-2 text-right font-medium", cell)} title="Forecast price × forecast volume, EUR">
+              <HeadSort id="spend" label="Forecast spend" f={f} pick={pick}>Forecast spend €</HeadSort></th>
+            <th style={{ left: L3, width: IMP_W, minWidth: IMP_W }} className={cx(head, "z-30 border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the latest actual price, at forecast volume, EUR">
+              <HeadSort id="impact" label="Price impact" f={f} pick={pick}>Price impact €</HeadSort></th>
+            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="Forecast volume over the forecast quarters, in the key's unit">
+              <HeadSort id="volume" label="Forecast volume" f={f} pick={pick}>Forecast vol.</HeadSort></th>
+            <th className={cx(head, "px-2 py-2 text-right font-medium", cell)} title="The largest move of the forecast price against the quarter before (first forecast quarter: the latest actual price)">
+              <HeadSort id="qoq" label="QoQ max" f={f} pick={pick}>QoQ max</HeadSort></th>
+            <th className={cx(head, "border-r border-line-strong px-2 py-2 text-right font-medium", cell)} title="Forecast price against the previous cycle's price for the same quarters, weighted by forecast volume">
+              <HeadSort id="coc" label="CoC" f={f} pick={pick}>CoC</HeadSort></th>
             {v.quarters.map((q, i) => (
               <th key={q} onClick={i >= nh ? (e) => pickCol(e, i - nh) : undefined} title={i >= nh ? "Click to select this quarter on the page" : undefined}
                 className={cx(head, "px-2 py-2 text-right font-medium", cell, i === nh && nh > 0 && "border-l border-line", i >= nh && "cursor-pointer hover:text-ink",
