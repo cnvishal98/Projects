@@ -5,6 +5,7 @@ services:
     name: material-cost-planning
     runtime: docker
     plan: free
+    region: singapore          # same region as the Supabase database (ap-southeast-1)
     rootDir: material-cost-bridge
     dockerfilePath: ./Dockerfile
     dockerContext: .

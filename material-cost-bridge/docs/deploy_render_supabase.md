@@ -9,7 +9,8 @@ made-up data. Real client data needs company-approved hosting (see CLAUDE.md).
 ## 1. Supabase: create the database (about 5 minutes)
 
 1. Go to supabase.com, sign in (GitHub works) and click **New project**.
-2. Give it a name, choose a **database password** (keep it somewhere safe) and a region close to you, e.g. Frankfurt.
+2. Give it a name, choose a **database password** (keep it somewhere safe) and a region. The project in use is in Singapore (ap-southeast-1), matching `region: singapore`
+   in `render.yaml`; keep the two in the same region (Render has no India region).
 3. When the project is ready, click **Connect** at the top.
 4. Under **Connection string**, pick **Session pooler** (not "Direct connection": Render cannot reach that one).
 5. Copy the string. It looks like
