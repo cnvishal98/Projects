@@ -67,6 +67,17 @@ export default function App() {
     }).catch((e: Error) => toast("error", e.message));
   }, [rev, planReady]);  // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Hosted app with nothing loaded yet: ask again when a step is opened and every 10 s, so the screens appear as soon
+  // as a load on the Data screen makes a cycle calculable (without a page reload).
+  const noData = !!info?.no_data;
+  useEffect(() => {
+    if (!noData) return;
+    const check = () => plan.workspace().then((w) => { if (!w.no_data) setRev((r) => r + 1); }).catch(() => { /* next time */ });
+    check();                                   // on opening a step
+    const id = setInterval(check, 10000);
+    return () => clearInterval(id);
+  }, [noData, tab]);
+
   const toast = useCallback((kind: Toast["kind"], text: string) => {
     const id = Date.now() + Math.random();
     setToasts((t) => [...t, { id, kind, text }]);
