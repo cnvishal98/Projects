@@ -25,6 +25,7 @@ export interface WorkspaceInfo {
   states: { id: State; label: string }[];
   roles: Record<Role, string>;
   open_for: Record<string, State[]>;
+  no_data?: boolean;   // hosted app with nothing loaded on the Data screen: no demo figures are shown
 }
 export interface TableInfo {
   name: string; label: string; kind: Kind; owners: Role[]; rows: number; columns: string[]; nk: string[];

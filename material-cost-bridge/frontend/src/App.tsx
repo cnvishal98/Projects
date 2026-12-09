@@ -111,7 +111,9 @@ export default function App() {
         {!DEMO && <UpdateBanner />}
         {!DEMO && <RecalcBanner onDone={() => setRev((r) => r + 1)} />}
 
-        {tab === "reports" ? <BridgePage rev={rev} buyer={actor.buyer ?? ""} /> : (
+        {info?.no_data && (tab === "home" || tab === "reports" || tab === "input") ? (
+          <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6"><NoData onLoad={() => go("master")} /></main>
+        ) : tab === "reports" ? <BridgePage rev={rev} buyer={actor.buyer ?? ""} /> : (
           <main className={cx("mx-auto px-4 sm:px-6", tab === "input" ? "max-w-[1920px] py-3" : "max-w-[1440px] py-6")}>
             {!planReady || !info ? <PageSkeleton text="Loading the workspace…" /> : (
               <Suspense fallback={<PageSkeleton text="Loading…" />}>
@@ -243,6 +245,23 @@ function EngineBanner({ s }: { s: EngineStatus }) {
         {s.state === "failed"
           ? <span>This preview can show every screen but can't save changes: the page it runs in blocks the calculation engine. To save and recalculate, run the app on your computer: double-click <b>start.bat</b> (Windows) or <b>start.command</b> (Mac) in the project folder.</span>
           : <span><b className="font-semibold">All screens are open.</b> The calculation engine is starting in your browser ({(s.stage ?? "starting").toLowerCase()}…); a change you save waits until it is ready, usually under a minute the first time.</span>}
+      </div>
+    </div>
+  );
+}
+
+/** The hosted app before anything is loaded: no made-up figures, just the way to step 1. */
+function NoData({ onLoad }: { onLoad: () => void }) {
+  return (
+    <div className="mx-auto max-w-xl rounded-2xl border border-line bg-surface p-8 text-center">
+      <Database className="mx-auto size-8 text-muted" />
+      <h1 className="mt-3 text-[20px] font-semibold tracking-[-0.01em]">No data loaded yet</h1>
+      <p className="mt-2 text-[14px] text-muted">
+        Load the master data and this cycle's transaction data (at least forecast volume and exchange rates) on the Data
+        screen. Home, Buyer input and Reports fill in as soon as a cycle can be calculated.
+      </p>
+      <div className="mt-5 flex justify-center">
+        <Button variant="primary" onClick={onLoad}>Go to step 1: Load the data <ArrowRight className="size-4" /></Button>
       </div>
     </div>
   );

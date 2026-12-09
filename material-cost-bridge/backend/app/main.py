@@ -50,6 +50,7 @@ async def time_requests(request, call_next):
 
 MAX_UPLOAD = 50 * 1024 * 1024
 HOSTED = os.environ.get("MCB_HOSTED") == "1"   # on a server (e.g. Render): no Edit in Excel, no files opened on this machine
+NO_DEMO = os.environ.get("MCB_NO_DEMO") == "1"  # no made-up demo figures on screen (see no_data)
 ROOT = Path(os.environ.get("MCB_WORKSPACE", Path(__file__).resolve().parents[1] / ".workspace"))
 
 
@@ -88,7 +89,16 @@ def ws() -> Workspace:
     return state["ws"]
 
 
+def no_data() -> bool:
+    """MCB_NO_DEMO=1 (the hosted app): until the Data screen has a cycle that can be calculated, the screens show
+    "no data loaded" instead of the made-up demo figures. The demo workspace stays underneath: its settings and cycles
+    are what Data screen loads use."""
+    return NO_DEMO and state["report"] is None and not ws().on_master
+
+
 def ds() -> service.Dataset:
+    if no_data():
+        raise HTTPException(status_code=409, detail="No data loaded yet: load master and transaction data on the Data screen.")
     return state["report"] or ws().dataset(wait=False)   # never wait for a recalculation once there is a result
 
 
@@ -193,7 +203,7 @@ def template():
 
 @app.get("/api/workspace")
 def workspace_info():
-    return guard(ws().info)
+    return {**guard(ws().info), "no_data": no_data()}
 
 
 @app.get("/api/tables")

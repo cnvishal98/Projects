@@ -29,9 +29,13 @@ The app creates its own tables on the first start; there is nothing to set up in
 ## What to expect
 
 - **Free Render plan:** the app sleeps after about 15 minutes without visits; the first visit then takes up to a minute.
-  It has about 0.5 GB of memory: fine for small or demo files, too little for a full 100k-key extract (a paid plan with
-  2 GB, about $25 a month, is needed for that). The first screen after a wake-up recalculates the figures once.
+  It has about 0.5 GB of memory and 0.15 of a CPU: fine for a few thousand keys, far too little for a full 100k-key
+  extract (that needs a server with 4 GB or more). The first screen after a wake-up recalculates the figures once.
 - **Free Supabase plan:** 500 MB of data; the project pauses after a week without use (restart it from the Supabase page).
+- **No demo figures online:** until a cycle on the Data screen has forecast volume and exchange rates, Home, Buyer
+  input and Reports say "No data loaded yet".
+- **Size:** the free plan (512 MB) handles roughly 5k keys; ~100k keys need several GB (the finished figures alone are
+  about 2.2 GB in memory), so the app runs out of memory and restarts.
 - **Edit in Excel is hidden** online (it needs the app on your own computer); buyers use Download and Upload overrides.
 - **Updates:** each push to `main` redeploys; an open page offers **Refresh** when the new version is live.
 

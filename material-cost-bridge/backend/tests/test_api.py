@@ -75,3 +75,14 @@ def test_planning_endpoints():
     assert f["validation_on"] and f["flags"] and "status" not in f["flags"][0]
     assert c.post("/api/cycles/Oct-26/decide", json={}).status_code in (404, 405)    # no approvals any more
     c.post("/api/reset")
+
+
+def test_no_demo_mode(monkeypatch):
+    """Hosted app (MCB_NO_DEMO=1) with nothing on the Data screen: no demo figures, the workspace still answers."""
+    from app import main
+    monkeypatch.setattr(main, "NO_DEMO", True)
+    assert c.get("/api/workspace").json()["no_data"] is True
+    assert c.get("/api/meta").status_code == 409
+    monkeypatch.setattr(main, "NO_DEMO", False)
+    assert c.get("/api/workspace").json()["no_data"] is False
+    assert c.get("/api/meta").status_code == 200

@@ -1,5377 +1,5377 @@
-(function(){var e=`"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).
-
-For a cycle, every key in the 5 Key master gets a price for each quarter:
-
-    actualised quarter   the actual OC price of that quarter (read-only)
-    forecast quarter     the first that applies, in this order (PRECEDENCE):
-                         Override        the buyer's override price for that key and quarter
-                         CPE             the CPE price of this cycle (non-zero)
-                         Previous cycle  the forecast price of the previous cycle for the same quarter (when that cycle's
-                                         data is loaded and its price was not Missing)
-                         Last actual     first forecast quarter only: the latest non-zero actual price
-                         Previous quarter later quarters: the price of the quarter before
-                         Missing         none of the above
-
-Actualised quarters are the quarters in the cycle's actuals; forecast quarters run from the next quarter to Q4 of the
-following year. Prices are in the key's original currency (OC).
-
-Exceptions on a key (any forecast quarter):
-    Missing price     the price source is Missing
-    QoQ exception     the price moves more than the QoQ limit against the quarter before (first forecast quarter: the
-                      latest actual price)
-    CoC exception     the price differs more than the CoC limit from the previous cycle's price for that quarter
-
-    Missing price     the price source is Missing; "with demand" when that quarter has forecast volume (its forecast
-                      exposure is valued at the latest actual price, else at a CPE or previous-cycle price of another
-                      quarter, else at the median latest actual EUR price of the same GLI and unit at other keys),
-                      "no demand" otherwise
-
-Lines: Top / Tail from the key's GLI classification; "No recent actual volume" = no actual volume in the last four
-actualised quarters, otherwise "Recent actual volume".
-
-Missing data is returned as None (an actual quarter with no actual, a quarter with no volume loaded, no CPE or no
-previous-cycle price), a loaded zero as 0.
-
-Money (EUR), per forecast quarter with forecast volume (table \`volume\`) and the key's OC -> EUR rate (rates at 5 Key,
-else the ratio of EUR to OC actual spend, else 1 for EUR keys):
-    forecast spend    price x volume x rate
-    price impact      (price - latest actual price) x volume x rate: what the forecast prices cost against today's price
-    override impact   (override price - price the key would have without the override) x volume x rate
-
-Review: a buyer marks a key as reviewed (table md_bi_review); a key with an override counts as reviewed. Keys with a QoQ
-or CoC exception or a missing price with demand that are not reviewed are "pending".
-
-Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when
-and why; every change is also logged (md_bi_override_log: old and new price). Unsaved overrides can be previewed
-(preview): prices before and after, later quarters that change because they carry the price forward, and the money. Results per cycle are cached until the data or an override changes.
-"""
-
-from __future__ import annotations
-
-import csv
-import gc
-import io
-import re
-import threading
-
-from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter, snapshot_cycles
-
-PRECEDENCE = [
-    ("Override", "The buyer's override price for the key and quarter."),
-    ("CPE", "The CPE price loaded for this cycle (non-zero)."),
-    ("Previous cycle", "The previous cycle's forecast price for the same quarter."),
-    ("Last actual", "First forecast quarter only: the latest non-zero actual price."),
-    ("Previous quarter", "Later quarters: the price of the quarter before."),
-    ("Missing", "No price from any of the above."),
-]
-SOURCES = ["Actual", *[p[0] for p in PRECEDENCE]]
-ATTRS = ["key", "gli_code", "description", "site_code", "site", "country", "supplier", "buyer", "network", "pt", "pc",
-         "uom", "incoterm_code", "oc", "gli_classification"]
-FILTERS = ["buyer", "network", "pt", "pc", "site", "country", "supplier", "gli_classification"]
-EXCEPTIONS = {"missing": "Missing price", "missing_demand": "Missing price with forecast demand",
-              "missing_nodemand": "Missing price, no forecast demand", "qoq": "QoQ exception", "coc": "CoC exception",
-              "override": "Has an override", "pending": "Pending review", "reviewed": "Reviewed", "unvalued": "No exchange rate"}
-REVIEW_FLAGS = {"qoq", "coc", "missing_demand"}
-STATUS = {True: "No recent actual volume", False: "Recent actual volume"}   # no actual volume in the last 4 actualised quarters
-DEFAULT_LIMIT = 0.10
-MAX_FORECAST_QUARTERS = 9
-
-
-class InputError(Exception):
-    pass
-
-
-def qlabel(y: int, q: int) -> str:
-    return f"FY{y % 100:02d}-Q{q}"
-
-
-def qnext(qs: str, n: int = 1) -> str:
-    y, q = _qkey(qs)
-    i = y * 4 + (q - 1) + n
-    return qlabel(i // 4, i % 4 + 1)
-
-
-def _num(v) -> float | None:
-    """'1.234,5' / '1,234.5' / '12,5' / 12.5 -> float; '' -> None."""
-    if v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip().replace("\\xa0", "").replace(" ", "")
-    if not s:
-        return None
-    if "," in s and "." in s:
-        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".") if s.count(",") == 1 else s.replace(",", "")
-    try:
-        return float(s)
-    except ValueError:
-        raise InputError(f"'{v}' is not a number.") from None
-
-
-def _rel(a: float, b: float) -> float | None:
-    return (a / b - 1) if a and b else None
-
-
-class Cockpit:
-    def __init__(self, db: MasterDB):
-        self.db = db
-        self._cache: dict[tuple, dict] = {}
-        self._cycles: tuple | None = None
-        self._lock = threading.RLock()
-        self._cycles_lock = threading.Lock()   # the cycle list never waits for a calculation (which holds _lock)
-        with db.tx() as s:
-            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
-                 "reason text, by_user text, at text)")
-            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")
-            s.ex("CREATE TABLE IF NOT EXISTS md_bi_review (cycle text, key text, by_user text, at text)")
-            s.ex("CREATE INDEX IF NOT EXISTS md_bi_review_ck ON md_bi_review (cycle, key)")
-            # every override change ever saved (md_bi_override keeps only the current price)
-            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override_log (cycle text, key text, quarter text, old_price double precision, "
-                 "new_price double precision, reason text, by_user text, at text)")
-            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_log_ck ON md_bi_override_log (cycle, key)")
-
-    # ----- data -----
-    def _stamp(self) -> tuple:
-        """Changes whenever a table is loaded. Overrides are applied to the cached result as they are saved."""
-        return tuple(self.db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0])
-
-    def cycles(self) -> list[str]:
-        stamp = self._stamp()
-        with self._cycles_lock:
-            if self._cycles is None or self._cycles[0] != stamp:
-                self._cycles = (stamp, self.db.cycles())
-            return self._cycles[1]
-
-    def compute(self, cycle: str) -> dict:
-        with self._lock:
-            stamp = self._stamp()
-            if self._cache.get("stamp") != stamp:
-                self._cache = {"stamp": stamp}
-            if cycle not in self._cache:
-                # millions of small objects: the garbage collector would scan them again and again while they are built
-                # and on every later request; build without it and then freeze them (they are freed normally later)
-                was = gc.isenabled()
-                gc.disable()
-                try:
-                    self._cache[cycle] = self._compute(cycle)
-                finally:
-                    if was:
-                        gc.enable()
-                gc.freeze()
-            return self._cache[cycle]
-
-    def _previous_cycle(self, cycle: str) -> str | None:
-        """The latest earlier cycle: a loaded cycle, or a loaded previous cycle snapshot."""
-        earlier = [c for c in {*self.db.cycles(), *snapshot_cycles(self.db)} if _ckey(c) < _ckey(cycle)]
-        return max(earlier, key=_ckey) if earlier else None
-
-    def _snapshot(self, prev: str, fq: list[str]) -> tuple[dict, dict]:
-        """Prices of a loaded previous cycle snapshot (it wins over recalculating that cycle: it is its final forecast)."""
-        prices: dict[str, dict[str, float]] = {}
-        want = set(fq)
-        for k, q, p in self.db._q("SELECT key, quarter, price_oc FROM md_snapshot WHERE cycle = ?", (prev,)):
-            if p and q in want:
-                prices.setdefault(k, {})[q] = p
-        return prices, {k: {q: ("Snapshot", q, prev) for q in d} for k, d in prices.items()}
-
-    def _compute(self, cycle: str) -> dict:
-        db = self.db
-        acts: dict[str, dict[str, tuple[float, float, float, float]]] = {}
-        for k, q, vol, price, spend, oc_spend in db._q(
-                "SELECT key, quarter, volume, oc_price, eur_spend, oc_spend FROM md_actuals WHERE cycle = ?", (cycle,)):
-            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0, oc_spend or 0.0)
-        cpe: dict[str, dict[str, float]] = {}
-        for k, q, p in db._q("SELECT key, quarter, cpe_price_oc FROM md_cpe WHERE cycle = ?", (cycle,)):
-            if p:
-                cpe.setdefault(k, {})[q] = p
-        ovr: dict[str, dict[str, float]] = {}
-        for k, q, p in db._q("SELECT key, quarter, price_oc FROM md_bi_override WHERE cycle = ?", (cycle,)):
-            ovr.setdefault(k, {})[q] = p
-        vol: dict[str, dict[str, float]] = {}
-        for k, q, v in db._q("SELECT key, quarter, volume FROM md_volume WHERE cycle = ?", (cycle,)):
-            if v is not None:                    # a loaded zero is kept (shown as 0, not as 'no data')
-                vol.setdefault(k, {})[q] = v or 0.0
-        rev = {k: (by, at) for k, by, at in db._q("SELECT key, by_user, at FROM md_bi_review WHERE cycle = ?", (cycle,))}
-
-        act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)
-        cpe_q = sorted({q for d in cpe.values() for q in d}, key=_qkey)
-        first = qnext(act_q[-1]) if act_q else cpe_q[0] if cpe_q else None
-        fq: list[str] = []
-        if first:
-            last = qlabel(_qkey(first)[0] + 1, 4)
-            if cpe_q and _qkey(cpe_q[-1]) > _qkey(last):
-                last = cpe_q[-1]
-            q = first
-            while _qkey(q) <= _qkey(last) and len(fq) < MAX_FORECAST_QUARTERS:
-                fq.append(q)
-                q = qnext(q)
-        hist = act_q[-4:]
-
-        prev = self._previous_cycle(cycle)
-        prev_prices: dict[str, dict[str, float]] = {}
-        prev_origin: dict[str, dict[str, tuple]] = {}
-        if prev and prev in snapshot_cycles(db):
-            prev_prices, prev_origin = self._snapshot(prev, fq)
-        elif prev:
-            pr = self.compute(prev)
-            idx = {q: i for i, q in enumerate(pr["quarters"])}
-            for k, row in pr["rows"].items():
-                d = {q: row["price"][idx[q]] for q in fq if q in idx and row["src"][idx[q]] not in ("Missing", "Actual")
-                     and row["price"][idx[q]]}
-                if d:
-                    prev_prices[k] = d
-                    prev_origin[k] = {q: row["fo"][idx[q] - len(pr["actualised"])] for q in d}
-
-        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "prev_origin": prev_origin, "act_q": act_q, "hist": hist, "fq": fq,
-               "quarters": [*hist, *fq], "vol": vol, "rev": rev, "cycle": cycle, "fx": self._fx(cycle, fq)}
-        attrs = [dict(zip(ATTRS, rec)) for rec in db._q(f"SELECT {', '.join(ATTRS)} FROM md_five_key")]
-        # reference EUR price per GLI and unit (median of each key's latest actual EUR price), to value missing prices of
-        # keys that have no price of their own
-        by_gli: dict[tuple[str, str], list[float]] = {}
-        for a in attrs:
-            ka = acts.get(a["key"])
-            if not ka:
-                continue
-            for q in reversed(act_q):
-                x = ka.get(q)
-                if x and x[0] and x[2]:
-                    by_gli.setdefault((a["gli_code"], a["uom"]), []).append(x[2] / x[0])
-                    break
-        ctx["gli_ref"] = {g: sorted(v)[len(v) // 2] for g, v in by_gli.items()}
-        rows = {a["key"]: self._row(ctx, a) for a in attrs}
-        return {"cycle": cycle, "previous": prev if prev_prices else None, "previous_cycle": prev,
-                "quarters": ctx["quarters"], "actualised": hist, "forecast": fq, "rows": rows, "ctx": ctx}
-
-    def _fx(self, cycle: str, fq: list[str]) -> dict[str, list[float]]:
-        """OC -> EUR rate per key for the forecast quarters, from the rates at 5 Key (a quarter without a rate takes the
-        latest earlier one, else the first later one)."""
-        sets: dict[str, dict[str, float]] = {}
-        for sid, q, v in self.db._q("SELECT rate_set, quarter, rate FROM md_fx_rates WHERE cycle = ? AND rate_type = ?",
-                                    (cycle, "oc_to_eur")):
-            sets.setdefault(sid, {})[q] = v or 0.0
-        vecs: dict[str, list[float]] = {}
-        for sid, d in sets.items():
-            have = sorted((q for q, v in d.items() if v), key=_qkey)
-            vec = []
-            for q in fq:
-                if d.get(q):
-                    vec.append(d[q])
-                    continue
-                earlier = [x for x in have if _qkey(x) <= _qkey(q)]
-                vec.append(d[earlier[-1]] if earlier else d[have[0]] if have else 0.0)
-            vecs[sid] = vec
-        return {k: vecs[sid] for k, sid in self.db._q("SELECT key, oc_to_eur FROM md_fx_key WHERE cycle = ?", (cycle,))
-                if sid in vecs}
-
-    @staticmethod
-    def _row(ctx: dict, a: dict) -> dict:
-        k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]
-        ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})
-        ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})
-        price: list = []                                             # None: no actual for that quarter
-        is_new, spend_4q, volume_4q = True, 0.0, 0.0
-        for q in hist:
-            x = ka.get(q)
-            if x is None:
-                price.append(None)
-                continue
-            price.append(x[1])
-            if x[0]:
-                is_new = False
-            volume_4q += x[0]
-            spend_4q += x[2]
-        src = ["Actual"] * len(hist)
-        latest_q = None
-        if ka:
-            for q in reversed(ctx["act_q"]):
-                x = ka.get(q)
-                if x is not None and x[1]:
-                    latest_q = q
-                    break
-        latest = ka[latest_q][1] if latest_q else 0.0
-        cyc = ctx.get("cycle", "")
-        ko_origin = ctx.get("prev_origin", {}).get(k, {})
-        flags = set()
-
-        def track(use_override: bool) -> tuple[list[float], list[str], list]:
-            """Price, source and origin per forecast quarter. The origin is where the price first came from,
-            (source, quarter, cycle): for a carried price the quarter it was carried from, for a previous-cycle price
-            that cycle's own origin."""
-            before, ps, ss, os_ = latest, [], [], []
-            org = ("Actual", latest_q, cyc) if latest_q else None
-            for i, q in enumerate(fq):
-                if use_override and q in ko:
-                    p, s, org = ko[q], "Override", ("Override", q, cyc)
-                elif kc.get(q):
-                    p, s, org = kc[q], "CPE", ("CPE", q, cyc)
-                elif kp.get(q):
-                    p, s = kp[q], "Previous cycle"
-                    org = ko_origin.get(q) or ("Previous cycle", q, cyc)
-                elif before:
-                    p, s = before, ("Last actual" if i == 0 else "Previous quarter")
-                else:
-                    p, s, org = 0.0, "Missing", None
-                ps.append(p)
-                ss.append(s)
-                os_.append(org)
-                before = p
-            return ps, ss, os_
-
-        fp, fs, fo = track(True)
-        calc = track(False)[0] if ko else fp
-        price += fp
-        src += fs
-        if ko:
-            flags.add("override")
-
-        # money, EUR
-        kv = ctx["vol"].get(k, {})
-        vols = [kv.get(q, 0.0) for q in fq] if kv else [0.0] * len(fq)
-        rate = ctx["fx"].get(k)
-        if not rate:
-            eur = ocs = 0.0
-            for x in ka.values():
-                eur += x[2]
-                ocs += x[3]
-            r0 = eur / ocs if eur and ocs else 1.0 if (a["oc"] or "").upper() == "EUR" else 0.0
-            rate = [r0] * len(fq)
-        ref = latest or next((x for x in kc.values() if x), 0.0) or next((x for x in kp.values() if x), 0.0)
-        ref_eur = 0.0 if ref else ctx.get("gli_ref", {}).get((a["gli_code"], a["uom"]), 0.0)   # same GLI elsewhere, EUR
-        fc_spend = impact = ovr_impact = exposure = miss_vol = 0.0
-        demand_q = priced_q = 0
-        miss_demand = miss_any = unvalued = False
-        for i, q in enumerate(fq):
-            p, v, x = fp[i], vols[i], rate[i]
-            if fs[i] == "Missing":
-                miss_any = True
-            if not v:
-                continue
-            demand_q += 1
-            if not x:
-                unvalued = True
-            if fs[i] == "Missing":
-                miss_demand = True
-                miss_vol += v
-                exposure += v * ref * x if ref else v * ref_eur
-                continue
-            priced_q += 1
-            fc_spend += p * v * x
-            if latest:
-                impact += (p - latest) * v * x
-            if fs[i] == "Override" and calc[i]:
-                ovr_impact += (p - calc[i]) * v * x
-        # key level: the largest move against the quarter before, and the change against the previous cycle (weighted by
-        # forecast volume where there is some)
-        qoq_max, before = None, latest
-        for p in fp:
-            m = _rel(p, before)
-            if m is not None and (qoq_max is None or abs(m) > abs(qoq_max)):
-                qoq_max = m
-            before = p
-        coc_pct = None
-        if kp:
-            both = [i for i in range(len(fq)) if fp[i] and kp.get(fq[i])]
-            w = [vols[i] for i in both] if any(vols[i] for i in both) else [1.0] * len(both)
-            den = sum(kp[fq[i]] * wi for i, wi in zip(both, w))
-            coc_pct = sum(fp[i] * wi for i, wi in zip(both, w)) / den - 1 if den else None
-        if miss_any:
-            flags.add("missing")
-            flags.add("missing_demand" if miss_demand else "missing_nodemand")
-        if unvalued:
-            flags.add("unvalued")
-        reviewed = ctx["rev"].get(k)
-        cls = (a["gli_classification"] or "").upper()
-        return {
-            **{c: a[c] for c in ATTRS},
-            "tier": "Top" if "TOP" in cls else "Tail" if "TAIL" in cls else "",
-            "new": is_new, "spend_4q": spend_4q, "volume_4q": volume_4q,
-            "latest_actual": latest, "latest_q": latest_q,
-            "price": price, "src": src, "fo": fo,
-            # the per-quarter detail is built only for the rows shown or downloaded (_detail)
-            "_kc": kc, "_kp": kp, "_ko": ko, "_kv": kv, "_rate": rate, "_calc": calc, "_hist": hist, "_fq": fq,
-            "fc_volume": (sum(vols) if any(q in kv for q in fq) else None) if kv else None, "qoq_max": qoq_max, "coc_pct": coc_pct,
-            "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,
-            "exposure": exposure, "exposure_valued": bool(ref or ref_eur),
-            "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,
-            "demand_q": demand_q, "priced_q": priced_q,
-            "reviewed_by": reviewed,
-            "flags": flags,
-        }
-
-    def _apply_overrides(self, cycle: str, changes: list[dict]) -> None:
-        """Updates the cached result for the changed keys only; later cycles (which read this one) are recalculated."""
-        with self._lock:
-            res = self._cache.get(cycle)
-            if res is None:
-                return
-            ctx = res["ctx"]
-            for c in changes:
-                d = ctx["ovr"].setdefault(c["key"], {})
-                if c["new"] is None:
-                    d.pop(c["quarter"], None)
-                else:
-                    d[c["quarter"]] = c["new"]
-            ks = {c["key"] for c in changes}
-            for k in ks:
-                res["rows"][k] = self._row(ctx, res["rows"][k])
-            self._changed(res, ks)
-            for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:
-                del self._cache[other]
-
-    def set_review(self, cycle: str, keys: list[str], reviewed: bool, user: str) -> list[str]:
-        """Marks keys as reviewed (or not). Returns the keys that changed."""
-        res = self.compute(cycle)
-        unknown = [k for k in keys if k not in res["rows"]]
-        if unknown:
-            raise InputError(f"Not in the 5 Key master: {', '.join(unknown[:5])}.")
-        ctx = res["ctx"]
-        changed = [k for k in dict.fromkeys(keys) if (k in ctx["rev"]) != reviewed]
-        if not changed:
-            return []
-        at = now()
-        with self.db.tx() as s:
-            for k in changed:
-                s.ex("DELETE FROM md_bi_review WHERE cycle = ? AND key = ?", (cycle, k))
-                if reviewed:
-                    s.ex("INSERT INTO md_bi_review VALUES (?, ?, ?, ?)", (cycle, k, user, at))
-        with self._lock:
-            for k in changed:
-                if reviewed:
-                    ctx["rev"][k] = (user, at)
-                else:
-                    ctx["rev"].pop(k, None)
-                res["rows"][k] = self._row(ctx, res["rows"][k])
-            self._changed(res, changed)
-        return changed
-
-    # ----- exceptions with limits -----
-    @staticmethod
-    def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:
-        f = set(r["flags"])
-        before = r["latest_actual"]
-        kp, fq, price = r["_kp"], r["_fq"], r["price"]
-        for i, q in enumerate(fq):
-            p = price[nh + i]
-            if before and p and abs(p / before - 1) > qoq_lim:
-                f.add("qoq")
-            c = kp.get(q) if kp else None
-            if c and p and abs(p / c - 1) > coc_lim:
-                f.add("coc")
-            before = p
-        if r["reviewed_by"] or "override" in f:
-            f.add("reviewed")
-        elif f & REVIEW_FLAGS:
-            f.add("pending")
-        return f
-
-    def _select(self, cycle: str, filters: dict[str, str] | None, q: str, exception: str, source: str, tier: str,
-                status: str, qoq_limit: float, coc_limit: float):
-        """The keys in the attribute filters and search (base, which the KPIs count) and of those the keys the grid
-        shows (shown), each with its exception flags."""
-        if cycle not in self.cycles():
-            raise InputError(f"No transaction data is loaded for cycle '{cycle}'.")
-        res = self.compute(cycle)
-        nh = len(res["actualised"])
-        filters = {k: v for k, v in (filters or {}).items() if k in FILTERS and v}
-        terms = [t for t in q.lower().split() if t]
-        with self._lock:
-            fc = res.setdefault("flags", {}).setdefault((qoq_limit, coc_limit), {})   # flags per limits, kept
-        fl = list(filters.items())
-        base = []           # keys that pass the attribute filters (the KPIs count these)
-        for k, r in res["rows"].items():
-            if fl and any((r[a] or "") != v for a, v in fl):
-                continue
-            if terms:
-                hay = r.get("_hay")
-                if hay is None:
-                    hay = r["_hay"] = " ".join(str(r[c] or "") for c in ATTRS).lower()
-                if not all(t in hay for t in terms):
-                    continue
-            f = fc.get(k)
-            if f is None:
-                f = fc[k] = self._flags(r, nh, qoq_limit, coc_limit)
-            base.append((r, f))
-        shown = [(r, f) for r, f in base
-                 if (not exception or exception in f)
-                 and (not source or source in r["src"][nh:])
-                 and (not tier or r["tier"] == tier)
-                 and (not status or (status == "new") == r["new"])]
-        return res, nh, filters, base, shown
-
-    def _query(self, cycle: str, filters, q: str, exception: str, source: str, tier: str, status: str, sort: str,
-               qoq_limit: float, coc_limit: float, figures: bool = True):
-        """The keys for one set of filters, sorted, with the KPIs: kept until something changes, so paging, going back
-        to a filter and downloading do not calculate again."""
-        res = self.compute(cycle) if cycle in self.cycles() else None
-        fkey = (tuple(sorted((k, v) for k, v in (filters or {}).items() if k in FILTERS and v)), q, exception, source,
-                tier, status, sort, qoq_limit, coc_limit)
-        if res is not None:
-            with self._lock:
-                hit = res.setdefault("queries", {}).get(fkey)
-            if hit and (hit["kpi"] is not None or not figures):
-                return res, len(res["actualised"]), dict(fkey[0]), hit
-        res, nh, filters, base, shown = self._select(cycle, filters, q, exception, source, tier, status, qoq_limit,
-                                                     coc_limit)
-        self._sort(shown, sort)
-        hit = {"shown": shown, "kpi": None, "summary": None, "mix": None}
-        if figures:
-            # the figures depend on the attribute filters, search and limits only, not on focus or sort
-            bkey = (fkey[0], q, qoq_limit, coc_limit)
-            with self._lock:
-                fig = res.setdefault("figures", {}).get(bkey)
-            if fig is None:
-                kpi, mix = self._kpis(base, nh)
-                fig = {"kpi": kpi, "mix": mix, "summary": self._summary(base)}
-                with self._lock:
-                    res["figures"][bkey] = fig
-                    while len(res["figures"]) > 16:
-                        res["figures"].pop(next(iter(res["figures"])))
-            hit.update(fig)
-        with self._lock:
-            qs = res.setdefault("queries", {})
-            qs[fkey] = hit
-            while len(qs) > 16:                                   # keep the most recent ones
-                qs.pop(next(iter(qs)))
-        return res, nh, filters, hit
-
-    def _changed(self, res: dict, keys) -> None:
-        """Rows of these keys were recalculated: drop what was kept for them."""
-        for fc in res.get("flags", {}).values():
-            for k in keys:
-                fc.pop(k, None)
-        res.get("queries", {}).clear()
-        res.get("figures", {}).clear()
-
-    # ----- the screen -----
-    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",
-             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,
-             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:
-        res, nh, filters, qr = self._query(cycle, filters, q, exception, source, tier, status, sort, qoq_limit, coc_limit)
-        shown, kpi, summary, mix = qr["shown"], qr["kpi"], qr["summary"], qr["mix"]
-        limit = max(1, min(int(limit), 200))
-        page = shown[max(0, offset): offset + limit]
-        return {
-            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,
-            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
-            "kpis": kpi, "summary": summary, "source_mix": mix, "has_volume": bool(res["ctx"]["vol"]), "total": len(shown), "offset": offset,
-            "rows": [self._out(r, f) for r, f in page],
-            "options": self._options_cached(res, filters),
-            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],
-            "limits": {"qoq": qoq_limit, "coc": coc_limit},
-        }
-
-    @staticmethod
-    def _sort(shown: list, sort: str) -> None:
-        if sort == "key":
-            shown.sort(key=lambda x: x[0]["key"])
-        elif sort == "exceptions":
-            shown.sort(key=lambda x: (-len(x[1] & (REVIEW_FLAGS | {"missing_nodemand"})), -x[0]["fc_spend"]))
-        elif sort == "impact":
-            shown.sort(key=lambda x: -abs(x[0]["impact"]))
-        elif sort == "qoq":
-            shown.sort(key=lambda x: -abs(x[0]["qoq_max"] or 0))
-        elif sort == "coc":
-            shown.sort(key=lambda x: -abs(x[0]["coc_pct"] or 0))
-        elif sort == "volume":
-            shown.sort(key=lambda x: -(x[0]["fc_volume"] or 0))
-        elif sort == "override_impact":
-            shown.sort(key=lambda x: -abs(x[0]["ovr_impact"]))
-        elif sort == "exposure":
-            shown.sort(key=lambda x: (-x[0]["exposure"], -x[0]["missing_volume"], -x[0]["spend_4q"]))
-        elif sort == "spend_4q":
-            shown.sort(key=lambda x: -x[0]["spend_4q"])
-        else:
-            shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))
-
-    @staticmethod
-    def _detail(r: dict, name: str) -> list:
-        """A per-quarter list over all quarters (actualised + forecast) for one row."""
-        hist, fq = r["_hist"], r["_fq"]
-        nh = len(hist)
-        if name == "origin":
-            return [*([None] * nh), *r["fo"]]
-        if name == "calc":
-            return [*([0.0] * nh), *r["_calc"]]
-        if name == "rate":
-            return [*([0.0] * nh), *r["_rate"]]
-        if name == "vol":
-            kv = r["_kv"]
-            return [*([None] * nh), *[kv.get(q) for q in fq]]           # None: no volume loaded
-        d = {"cpe": r["_kc"], "prev": r["_kp"], "override": r["_ko"]}[name]
-        return [d.get(q) for q in (*hist, *fq)]
-
-    @staticmethod
-    def _out(r: dict, f: set[str]) -> dict:
-        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": STATUS[r["new"]],
-                "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],
-                "latest_q": r["latest_q"], "price": r["price"], "src": r["src"],
-                **{n: Cockpit._detail(r, n) for n in ("origin", "cpe", "prev", "override", "calc", "vol", "rate")},
-                "fc_volume": r["fc_volume"],
-                "qoq_max": r["qoq_max"], "coc_pct": r["coc_pct"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),
-                "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),
-                "exposure_valued": r["exposure_valued"], "exposure_basis": r["exposure_basis"], "missing_volume": r["missing_volume"],
-                "reviewed_by": list(r["reviewed_by"]) if r["reviewed_by"] else None, "flags": sorted(f)}
-
-    @staticmethod
-    def _kpis(base: list[tuple[dict, set[str]]], nh: int) -> tuple[list[dict], dict[str, int]]:
-        """Line counts and spend per group, and how often each price source is used, in one pass."""
-        names = ["Total lines", STATUS[True], STATUS[False], "Top lines", "Tail lines", "QoQ exception", "CoC exception",
-                 "Missing price", "Overridden"]
-        n = [0] * 9
-        s4 = [0.0] * 9
-        fc = [0.0] * 9
-        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}
-        for r, f in base:
-            hit = (True, r["new"], not r["new"], r["tier"] == "Top", r["tier"] == "Tail", "qoq" in f, "coc" in f,
-                   "missing" in f, "override" in f)
-            a, b = r["spend_4q"], r["fc_spend"]
-            for i, h in enumerate(hit):
-                if h:
-                    n[i] += 1
-                    s4[i] += a
-                    fc[i] += b
-            for x in r["src"][nh:]:
-                mix[x] += 1
-        return [{"name": names[i], "lines": n[i], "spend_4q": round(s4[i], 2), "fc_spend": round(fc[i], 2)}
-                for i in range(9)], mix
-
-    @staticmethod
-    def _summary(base: list[tuple[dict, set[str]]]) -> dict:
-        """The headline figures for the keys in the current filters."""
-        rs = [r for r, _ in base]
-        demand_q = sum(r["demand_q"] for r in rs)
-        priced_q = sum(r["priced_q"] for r in rs)
-        miss = [r for r, f in base if "missing_demand" in f]
-        miss.sort(key=lambda r: (-r["exposure"], -r["missing_volume"]))
-        by_basis = lambda b: sum(1 for r in miss if r["exposure_basis"] == b)  # noqa: E731
-        count = lambda flag: sum(1 for _, f in base if flag in f)  # noqa: E731
-        up = sum(r["impact"] for r in rs if r["impact"] > 0)
-        return {
-            "forecast_spend": round(sum(r["fc_spend"] for r in rs), 2),
-            "lines_with_demand": sum(1 for r in rs if r["demand_q"]),
-            "spend_4q": round(sum(r["spend_4q"] for r in rs), 2),
-            "coverage": {"priced": priced_q, "with_demand": demand_q,
-                         "pct": round(priced_q / demand_q, 4) if demand_q else None},
-            "impact": round(sum(r["impact"] for r in rs), 2), "impact_up": round(up, 2),
-            "impact_down": round(sum(r["impact"] for r in rs if r["impact"] < 0), 2),
-            "override_impact": round(sum(r["ovr_impact"] for r in rs), 2), "overridden": count("override"),
-            "reviewed": count("reviewed"), "pending": count("pending"),
-            "missing_demand": {"lines": len(miss), "exposure": round(sum(r["exposure"] for r in miss), 2),
-                               "not_valued": sum(1 for r in miss if not r["exposure_valued"]),
-                               "valued_same_gli": by_basis("same GLI"),
-                               "top": [{"key": r["key"], "description": r["description"], "exposure": round(r["exposure"], 2),
-                                        "valued": r["exposure_valued"], "basis": r["exposure_basis"],
-                                        "missing_volume": r["missing_volume"], "uom": r["uom"]}
-                                       for r in miss[:5]]},
-            "missing_nodemand": count("missing_nodemand"),
-            "unvalued": count("unvalued"),
-        }
-
-    def _options_cached(self, res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
-        cache = res.setdefault("options", {})
-        k = tuple(sorted(filters.items()))
-        if k not in cache:
-            cache[k] = self._options(res, filters)
-        return cache[k]
-
-    @staticmethod
-    def _options(res: dict, filters: dict[str, str]) -> dict[str, list[str]]:
-        """Values for each filter among keys matching the *other* filters, so the lists narrow as you pick."""
-        out: dict[str, set[str]] = {k: set() for k in FILTERS}
-        for r in res["rows"].values():
-            for k in FILTERS:
-                if all((r[o] or "") == v for o, v in filters.items() if o != k):
-                    if r[k]:
-                        out[k].add(r[k])
-        return {k: sorted(v) for k, v in out.items()}
-
-    def key_detail(self, cycle: str, key: str) -> dict:
-        res = self.compute(cycle)
-        r = res["rows"].get(key)
-        if not r:
-            raise InputError(f"Key '{key}' is not in the 5 Key master.")
-        hist = {q: v for q, v in self.db._q("SELECT quarter, oc_price FROM md_actuals WHERE cycle = ? AND key = ?",
-                                                (cycle, key))}
-        log = [dict(zip(["quarter", "price_oc", "reason", "by", "at"], x)) for x in self.db._q(
-            "SELECT quarter, price_oc, reason, by_user, at FROM md_bi_override WHERE cycle = ? AND key = ?", (cycle, key))]
-        history = [dict(zip(["quarter", "old", "new", "reason", "by", "at"], x)) for x in self.db._q(
-            "SELECT quarter, old_price, new_price, reason, by_user, at FROM md_bi_override_log WHERE cycle = ? AND key = ?",
-            (cycle, key))]
-        history.sort(key=lambda h: (h["at"] or "", _qkey(h["quarter"])), reverse=True)
-        return {**self._out(r, self._flags(r, len(res["actualised"]), DEFAULT_LIMIT, DEFAULT_LIMIT)),
-                "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],
-                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log,
-                "history": history}
-
-    # ----- overrides -----
-    def _validate(self, cycle: str, rows: list[dict]) -> tuple[list[dict], list[dict]]:
-        """rows: {key, quarter, price}; an empty price removes the override. Returns the real changes
-        ({key, quarter, old, new}) and the rows in error ({key, quarter, error})."""
-        res = self.compute(cycle)
-        fq = set(res["forecast"])
-        latest: dict[tuple[str, str], dict] = {}
-        for i, r in enumerate(rows, 1):
-            k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())
-            latest[(k, q)] = {**r, "_i": r.get("_row") or i}      # the last value given for a cell wins
-        changes, errors = [], []
-
-        def err(k: str, q: str, r: dict, problem: str) -> None:
-            v = r.get("price")
-            errors.append({"row": r["_i"], "key": k, "quarter": q, "value": "" if v is None else str(v), "problem": problem,
-                           "error": f"{'Row ' + str(r['_i']) + ': ' if r.get('_row') else ''}{k or '(no 5 Key)'} {q}: {problem}"})
-
-        for (k, q), r in latest.items():
-            try:
-                p = _num(r.get("price"))
-            except InputError as e:
-                err(k, q, r, str(e))
-                continue
-            if k not in res["rows"]:
-                err(k, q, r, "not in the 5 Key master.")
-                continue
-            if q not in fq:
-                err(k, q, r, f"not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")
-                continue
-            if p is not None and p <= 0:
-                err(k, q, r, "a price must be above zero (write 'remove' to go back to the calculated price).")
-                continue
-            old = res["rows"][k]["_ko"].get(q)
-            if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):
-                continue
-            changes.append({"key": k, "quarter": q, "old": old, "new": p})
-        errors.sort(key=lambda e: (e["row"] if isinstance(e["row"], int) else 0))
-        return changes, errors
-
-    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:
-        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""
-        if not (reason or "").strip():
-            raise InputError("Write a reason for these changes.")
-        changes, errors = self._validate(cycle, rows)
-        if errors:
-            more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""
-            raise InputError("Nothing was saved. " + " · ".join(e["error"] for e in errors[:5]) + more)
-        if changes:
-            at = now()
-            with self.db.tx() as s:
-                for c in changes:
-                    s.ex("DELETE FROM md_bi_override WHERE cycle = ? AND key = ? AND quarter = ?", (cycle, c["key"], c["quarter"]))
-                    if c["new"] is not None:
-                        s.ex("INSERT INTO md_bi_override VALUES (?, ?, ?, ?, ?, ?, ?)",
-                             (cycle, c["key"], c["quarter"], c["new"], reason.strip(), user, at))
-                    s.ex("INSERT INTO md_bi_override_log VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                         (cycle, c["key"], c["quarter"], c["old"], c["new"], reason.strip(), user, at))
-            self._apply_overrides(cycle, changes)
-        return changes
-
-    def preview(self, cycle: str, rows: list[dict], detail: int = 300, max_errors: int = 200,
-                with_rows: bool = False) -> dict:
-        """What unsaved override prices would do, without saving them: for each key its forecast prices before and
-        after (quarters typed in, and later quarters that change because they carry the price forward), and the
-        forecast spend, price impact and override impact before and after, in EUR."""
-        changes, errors = self._validate(cycle, rows)
-        res = self.compute(cycle)
-        ctx, nh, fq = res["ctx"], len(res["actualised"]), res["forecast"]
-        by_key: dict[str, dict[str, float | None]] = {}
-        for c in changes:
-            by_key.setdefault(c["key"], {})[c["quarter"]] = c["new"]
-        ovr = dict(ctx["ovr"])
-        for k, d in by_key.items():
-            o = dict(ovr.get(k, {}))
-            for q, p in d.items():
-                if p is None:
-                    o.pop(q, None)
-                else:
-                    o[q] = p
-            ovr[k] = o
-        ctx2 = {**ctx, "ovr": ovr}
-        keys, tot = [], {"spend_before": 0.0, "spend_after": 0.0, "impact_before": 0.0, "impact_after": 0.0,
-                         "ovr_before": 0.0, "ovr_after": 0.0}
-        cells = downstream = 0
-        for k, d in by_key.items():
-            b = res["rows"][k]
-            a = self._row(ctx2, b)
-            edited = [q in d for q in fq]
-            moved = [not edited[i] and abs(a["price"][nh + i] - b["price"][nh + i]) > 1e-12 for i in range(len(fq))]
-            cells += sum(edited)
-            downstream += sum(moved)
-            spend = lambda r: [r["price"][nh + i] * (r["_kv"].get(q) or 0) * r["_rate"][i]  # noqa: E731
-                               if r["src"][nh + i] != "Missing" else 0.0 for i, q in enumerate(fq)]
-            for x, y in (("spend", "fc_spend"), ("impact", "impact"), ("ovr", "ovr_impact")):
-                tot[f"{x}_before"] += b[y]
-                tot[f"{x}_after"] += a[y]
-            keys.append({"key": k, "description": b["description"], "oc": b["oc"], "uom": b["uom"],
-                         "before": b["price"][nh:], "after": a["price"][nh:], "src_before": b["src"][nh:],
-                         "src_after": a["src"][nh:], "edited": edited, "downstream": moved, "vol": [b["_kv"].get(q) for q in fq],
-                         "spend_q_before": spend(b), "spend_q_after": spend(a),
-                         "spend_before": round(b["fc_spend"], 2), "spend_after": round(a["fc_spend"], 2),
-                         "impact_before": round(b["impact"], 2), "impact_after": round(a["impact"], 2),
-                         "ovr_before": round(b["ovr_impact"], 2), "ovr_after": round(a["ovr_impact"], 2),
-                         "no_volume": not any(b["_kv"].get(q) for q in fq)})
-        keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))
-        return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,
-                "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},
-                "keys": keys[:detail], "errors": errors[:max_errors], "error_count": len(errors),
-                "unchanged": len(rows) - len(changes) - len(errors),
-                **({"rows": [{"key": c["key"], "quarter": c["quarter"], "price": "" if c["new"] is None else c["new"]}
-                             for c in changes]} if with_rows else {})}
-
-    def cells(self, cycle: str, quarters: list[str], limit: int = 500_000, **select) -> dict:
-        """The current forecast price of every key in the filters for the given quarters (for a bulk change on all of
-        them; the screen applies the change to its own draft)."""
-        res, nh, _f, qr = self._query(cycle, select.get("filters"), select.get("q", ""), select.get("exception", ""),
-                                      select.get("source", ""), select.get("tier", ""), select.get("status", ""), "key",
-                                      select.get("qoq_limit", DEFAULT_LIMIT), select.get("coc_limit", DEFAULT_LIMIT),
-                                      figures=False)
-        shown = qr["shown"]
-        qs = [q for q in res["forecast"] if q in set(quarters)]
-        if len(shown) * len(qs) > limit:
-            raise InputError(f"That is {len(shown) * len(qs):,} prices, more than {limit:,} at once: narrow the filters.")
-        idx = [res["quarters"].index(q) for q in qs]
-        return {"quarters": qs, "keys": [{"key": r["key"], "price": [r["price"][i] for i in idx],
-                                          "src": [r["src"][i] for i in idx]} for r, _ in shown]}
-
-    def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:
-        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price;
-        the override template) or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or
-        dot. An empty cell changes nothing; 'remove' (or 'calculated') takes the override off. Each row carries its
-        row number in the file (_row)."""
-        res = self.compute(cycle)
-        table = _read_table(filename, raw)
-        if not table:
-            raise InputError(f"{filename} is empty.")
-        head = [_norm(h) for h in table[0]]
-        kcol = next((i for i, h in enumerate(head) if h in ("5 key", "key", "5key")), None)
-        if kcol is None:
-            raise InputError(f"{filename}: no '5 Key' column in the first row.")
-        qcol = next((i for i, h in enumerate(head) if h in ("quarter", "time", "period")), None)
-        pcol = next((i for i, h in enumerate(head) if h == "override price"), None)
-        if pcol is None:
-            pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)
-
-        def value(v):
-            t = "" if v is None else str(v).strip()
-            if not t:
-                return None                                   # empty: no change
-            return "" if t.lower() in ("remove", "calculated", "delete", "clear") else v
-
-        out = []
-        if qcol is not None and pcol is not None:
-            for n, r in enumerate(table[1:], 2):
-                if len(r) > max(kcol, qcol) and str(r[kcol] or "").strip():
-                    v = value(r[pcol] if pcol < len(r) else None)
-                    if v is not None:
-                        out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol] or "").strip(), "price": v, "_row": n})
-            return out
-        fq = set(res["forecast"])
-        cols = {}
-        only_ovr = any("override" in h for h in head)       # the download: take the override columns only
-        for i, h in enumerate(table[0]):
-            raw_h = str(h or "").strip()
-            m = re.search(r"(FY\\d{2}-Q[1-4]|Q[1-4]\\s*FY\\d{2})", raw_h, re.I)
-            if only_ovr and "override" not in raw_h.lower():
-                continue
-            if m and i != kcol and not re.search(r"cpe|actual|previous|source|calculated|forecast", raw_h, re.I):
-                q = anaplan_quarter(re.sub(r"\\s+", " ", m.group(1).upper()))
-                if q in fq:
-                    cols[i] = q
-        if not cols:
-            raise InputError(f"{filename}: no override columns. Use the override template (5 Key, Quarter, Override "
-                             f"price), or one column per forecast quarter ({', '.join(res['forecast'])}).")
-        for n, r in enumerate(table[1:], 2):
-            if len(r) <= kcol or not str(r[kcol] or "").strip():
-                continue
-            for i, q in cols.items():
-                v = value(r[i] if i < len(r) else None)
-                if v is not None:
-                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v, "_row": n})
-        return out
-
-    def _rows_for_download(self, cycle: str, **kw) -> tuple[dict, list[dict]]:
-        sort = kw.pop("sort", "spend")
-        for k in ("offset", "limit"):
-            kw.pop(k, None)
-        res, _nh, _f, qr = self._query(cycle, kw.get("filters"), kw.get("q", ""), kw.get("exception", ""),
-                                       kw.get("source", ""), kw.get("tier", ""), kw.get("status", ""), sort,
-                                       kw.get("qoq_limit", DEFAULT_LIMIT), kw.get("coc_limit", DEFAULT_LIMIT), figures=False)
-        return res, [self._out(r, f) for r, f in qr["shown"]]
-
-    def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
-        """The grid for the keys in the filters (all keys without filters), one row per key."""
-        res, rows = self._rows_for_download(cycle, **kw)
-        qs, nh = res["quarters"], len(res["actualised"])
-        head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",
-                "Recent actual volume", "Spend last 4 quarters (EUR)", "Forecast volume", "Forecast spend (EUR)",
-                "Price impact vs last actual (EUR)", "Largest QoQ move", "CoC vs previous cycle",
-                "Override impact (EUR)", "Missing price exposure (EUR)", "Reviewed by", "Exceptions"]
-        head += [f"{q} Actual price" for q in qs[:nh]]
-        head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]
-        head += [f"{q} Override price" for q in qs[nh:]]
-        out = []
-        for r in rows:
-            out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],
-                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"], r["fc_volume"], r["fc_spend"],
-                        r["impact"], r["qoq_max"], r["coc_pct"], r["ovr_impact"], r["exposure"],
-                        (r["reviewed_by"] or [""])[0],
-                        ", ".join(EXCEPTIONS[f] for f in r["flags"] if f not in ("missing", "reviewed")),
-                        *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],
-                        *["" if x is None else x for x in r["override"][nh:]]])
-        return head, out
-
-    def template_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:
-        """The override template: one row per key and forecast quarter, with today's price and source; fill
-        'Override price' (empty = no change, 'remove' = back to the calculated price) and load it back."""
-        res, rows = self._rows_for_download(cycle, **kw)
-        nh = len(res["actualised"])
-        head = ["5 Key", "Description", "Supplier", "Buyer", "UOM", "OC", "Quarter", "Current price", "Current source",
-                "Saved override", "Forecast volume", "Override price"]
-        out = []
-        for r in rows:
-            for i, q in enumerate(res["forecast"]):
-                j = nh + i
-                out.append([r["key"], r["description"], r["supplier"], r["buyer"], r["uom"], r["oc"], q,
-                            r["price"][j] or "", r["src"][j], "" if r["override"][j] is None else r["override"][j],
-                            "" if r["vol"][j] is None else r["vol"][j], ""])
-        return head, out
-
-
-def _norm(h) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(h or "").lower()).strip()
-
-
-def _read_table(filename: str, raw: bytes) -> list[list]:
-    if filename.lower().endswith((".xlsx", ".xlsm")):
-        from openpyxl import load_workbook
-        try:
-            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        except Exception as e:  # noqa: BLE001
-            raise InputError(f"{filename}: could not open as an Excel workbook.") from e
-        found: list[list] = []
-        for ws in wb.worksheets:                 # the sheet with a 5 Key column (a download also has an 'About' sheet)
-            rows = [list(r) for r in ws.iter_rows(values_only=True)]
-            rows = [r for r in rows if any(c not in (None, "") for c in r)]
-            if rows and any(_norm(h) in ("5 key", "key", "5key") for h in rows[0]):
-                found = rows
-                break
-        wb.close()
-        return found
-    text = raw.decode("utf-8-sig", errors="replace")
-    first = text.splitlines()[0] if text else ""
-    delim = "\\t" if "\\t" in first else ";" if first.count(";") > first.count(",") else ","
-    return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
-
-
-def snapshot_sample(cp: "Cockpit", cycle: str) -> tuple[str, bytes]:
-    """A made-up previous cycle snapshot to try the feature: for the cycle two months before \`cycle\`, each key's current
-    forecast price moved by -6 % to +4 % and its forecast volume by -10 % to +10 % (fixed per key, so the file is the same
-    each time). Returns (snapshot cycle, xlsx bytes) in the layout the Data screen loads (master._read_snapshot)."""
-    import random
-    import zlib
-
-    from openpyxl import Workbook
-
-    from app.master import SNAPSHOT_TITLE, cycle_name
-
-    mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    y, m = _ckey(cycle)
-    m -= 2
-    if m < 0:
-        y, m = y - 1, m + 12
-    snap = f"{mon[m]}-{y:02d}"
-    res = cp.compute(cycle)
-    qs, fq, vol = res["quarters"], res["forecast"], res["ctx"]["vol"]
-    at = {q: qs.index(q) for q in fq}
-    label = lambda q: f"Q{q[-1]} FY{q[2:4]}"  # noqa: E731  FY27-Q1 -> Q1 FY27
-    wb = Workbook(write_only=True)
-    ws = wb.create_sheet("Snapshot")
-    ws.append([SNAPSHOT_TITLE.format(cycle=snap.replace("-", " ")), "Forecast price (OC)", *[None] * (len(fq) - 1),
-               "Forecast volume", *[None] * (len(fq) - 1)])
-    ws.append(["5 Key", *[label(q) for q in fq], *[label(q) for q in fq]])
-    for k, r in res["rows"].items():
-        prices = [r["price"][at[q]] if r["src"][at[q]] not in ("Missing", "Actual") else None for q in fq]
-        if not any(prices):
-            continue
-        rnd = random.Random(zlib.crc32(k.encode()))
-        pf, vf = 1 + rnd.uniform(-0.06, 0.04), 1 + rnd.uniform(-0.10, 0.10)
-        kv = vol.get(k, {})
-        ws.append([k, *[round(p * pf, 4) if p else None for p in prices],
-                   *[round(kv[q] * vf, 2) if kv.get(q) else None for q in fq]])
-    buf = io.BytesIO()
-    wb.save(buf)
-    assert cycle_name(snap) == snap
-    return snap, buf.getvalue()
-`,t=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the
-Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""
-
-COUNTRY_CURRENCY = {
-    # euro area
-    "austria": "EUR", "belgium": "EUR", "croatia": "EUR", "cyprus": "EUR", "estonia": "EUR", "finland": "EUR",
-    "france": "EUR", "germany": "EUR", "greece": "EUR", "ireland": "EUR", "italy": "EUR", "latvia": "EUR",
-    "lithuania": "EUR", "luxembourg": "EUR", "malta": "EUR", "netherlands": "EUR", "the netherlands": "EUR",
-    "portugal": "EUR", "slovakia": "EUR", "slovenia": "EUR", "spain": "EUR", "montenegro": "EUR", "kosovo": "EUR",
-    # rest of Europe
-    "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "england": "GBP", "switzerland": "CHF",
-    "norway": "NOK", "sweden": "SEK", "denmark": "DKK", "iceland": "ISK", "poland": "PLN", "czech republic": "CZK",
-    "czechia": "CZK", "hungary": "HUF", "romania": "RON", "bulgaria": "BGN", "serbia": "RSD", "bosnia and herzegovina": "BAM",
-    "north macedonia": "MKD", "albania": "ALL", "moldova": "MDL", "ukraine": "UAH", "belarus": "BYN", "russia": "RUB",
-    "russian federation": "RUB", "turkey": "TRY", "turkiye": "TRY", "türkiye": "TRY", "georgia": "GEL",
-    "armenia": "AMD", "azerbaijan": "AZN", "kazakhstan": "KZT", "uzbekistan": "UZS",
-    # Americas
-    "united states": "USD", "united states of america": "USD", "usa": "USD", "us": "USD", "canada": "CAD",
-    "mexico": "MXN", "brazil": "BRL", "argentina": "ARS", "chile": "CLP", "colombia": "COP", "peru": "PEN",
-    "ecuador": "USD", "bolivia": "BOB", "paraguay": "PYG", "uruguay": "UYU", "venezuela": "VES",
-    "guatemala": "GTQ", "costa rica": "CRC", "panama": "PAB", "honduras": "HNL", "nicaragua": "NIO",
-    "el salvador": "USD", "dominican republic": "DOP", "jamaica": "JMD", "trinidad and tobago": "TTD",
-    "puerto rico": "USD", "cuba": "CUP", "haiti": "HTG",
-    # Middle East and Africa
-    "united arab emirates": "AED", "uae": "AED", "saudi arabia": "SAR", "qatar": "QAR", "kuwait": "KWD",
-    "bahrain": "BHD", "oman": "OMR", "jordan": "JOD", "lebanon": "LBP", "israel": "ILS", "iraq": "IQD",
-    "iran": "IRR", "egypt": "EGP", "morocco": "MAD", "algeria": "DZD", "tunisia": "TND", "libya": "LYD",
-    "nigeria": "NGN", "ghana": "GHS", "ivory coast": "XOF", "cote d'ivoire": "XOF", "côte d'ivoire": "XOF",
-    "senegal": "XOF", "mali": "XOF", "burkina faso": "XOF", "benin": "XOF", "togo": "XOF", "niger": "XOF",
-    "cameroon": "XAF", "gabon": "XAF", "congo": "XAF", "chad": "XAF", "democratic republic of the congo": "CDF",
-    "kenya": "KES", "uganda": "UGX", "tanzania": "TZS", "rwanda": "RWF", "ethiopia": "ETB", "south africa": "ZAR",
-    "namibia": "NAD", "botswana": "BWP", "zambia": "ZMW", "zimbabwe": "ZWL", "mozambique": "MZN", "angola": "AOA",
-    "madagascar": "MGA", "mauritius": "MUR", "sudan": "SDG",
-    # Asia Pacific
-    "china": "CNY", "hong kong": "HKD", "taiwan": "TWD", "japan": "JPY", "south korea": "KRW", "korea": "KRW",
-    "india": "INR", "pakistan": "PKR", "bangladesh": "BDT", "sri lanka": "LKR", "nepal": "NPR",
-    "indonesia": "IDR", "malaysia": "MYR", "singapore": "SGD", "thailand": "THB", "vietnam": "VND", "viet nam": "VND",
-    "philippines": "PHP", "myanmar": "MMK", "cambodia": "KHR", "laos": "LAK", "mongolia": "MNT",
-    "australia": "AUD", "new zealand": "NZD", "papua new guinea": "PGK", "fiji": "FJD",
-}
-
-
-def currency_of(country: str | None) -> str | None:
-    return COUNTRY_CURRENCY.get((country or "").strip().lower())
-`,n=`"""PostgreSQL storage for the planning workspace.
-
-Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads
-stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a
-stage change) runs inside \`atomic()\`: its writes are committed together or not at all.
-
-Schema (created on first connect; \`mcb_schema\` records its version):
-    mcb_table   one row per input table: name, column order, when and how many rows
-    mcb_row     the table's rows, one JSONB object per row ({"column": "value"}), in their original order
-    mcb_doc     small JSON documents: cycle stages and history, reviews, frozen results, settings
-    mcb_log     append-only logs (the audit log), one JSONB record per entry
-
-Connection: MCB_DATABASE_URL, e.g. postgresql://user:password@host:5432/dbname (keep it in backend/.env, git-ignored).
-"""
-
-from __future__ import annotations
-
-import json
-import threading
-from contextlib import contextmanager
-
-import pandas as pd
-
-SCHEMA_VERSION = 1
-DDL = """
-CREATE TABLE IF NOT EXISTS mcb_schema (version int NOT NULL);
-CREATE TABLE IF NOT EXISTS mcb_table (
-    name        text PRIMARY KEY,
-    columns     jsonb NOT NULL,
-    row_count   int NOT NULL,
-    updated_at  timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS mcb_row (
-    table_name  text NOT NULL REFERENCES mcb_table(name) ON DELETE CASCADE,
-    ord         int NOT NULL,
-    data        jsonb NOT NULL,
-    PRIMARY KEY (table_name, ord)
-);
-CREATE TABLE IF NOT EXISTS mcb_doc (
-    name        text PRIMARY KEY,
-    body        jsonb NOT NULL,
-    updated_at  timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS mcb_log (
-    id          bigserial PRIMARY KEY,
-    name        text NOT NULL,
-    rec         jsonb NOT NULL,
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS mcb_log_name ON mcb_log (name, id);
-"""
-
-
-def pg_connect(url: str):
-    """A PostgreSQL connection that also works through a hosted pooler (e.g. Supabase): no server-side prepared
-    statements (a transaction pooler does not keep them) and TCP keep-alives so an idle connection is not dropped."""
-    import psycopg
-
-    return psycopg.connect(url, autocommit=True, prepare_threshold=None,
-                           keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5)
-
-
-class PostgresStore:
-    def __init__(self, url: str):
-        import psycopg  # only needed when a database is configured
-
-        self._psycopg = psycopg
-        self.url = url
-        self.conn = pg_connect(url)
-        self._lock = threading.RLock()
-        self._depth = 0
-        with self.conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_lock(727001)")          # one start-up at a time creates the schema
-            cur.execute(DDL)
-            cur.execute("SELECT version FROM mcb_schema")
-            if cur.fetchone() is None:
-                cur.execute("INSERT INTO mcb_schema VALUES (%s)", (SCHEMA_VERSION,))
-            cur.execute("SELECT pg_advisory_unlock(727001)")
-        self._load()
-
-    # ----- in-memory copy -----
-    def _load(self) -> None:
-        self.tables: dict[str, str] = {}
-        self.docs: dict[str, object] = {}
-        self.logs: dict[str, list[dict]] = {}
-        with self.conn.cursor() as cur:
-            cur.execute("SELECT name, columns FROM mcb_table")
-            cols = dict(cur.fetchall())
-            rows: dict[str, list[dict]] = {n: [] for n in cols}
-            cur.execute("SELECT table_name, data FROM mcb_row ORDER BY table_name, ord")
-            for n, d in cur:
-                rows[n].append(d)
-            for n, c in cols.items():
-                self.tables[n] = pd.DataFrame(rows[n], columns=c).fillna("").to_csv(index=False)
-            cur.execute("SELECT name, body FROM mcb_doc")
-            self.docs = {n: b for n, b in cur.fetchall()}
-            cur.execute("SELECT name, rec FROM mcb_log ORDER BY id")
-            for n, r in cur:
-                self.logs.setdefault(n, []).append(r)
-
-    # ----- transactions -----
-    @contextmanager
-    def atomic(self):
-        """Writes inside commit together; on an error they are rolled back and the memory copy is reloaded."""
-        with self._lock:
-            outer = self._depth == 0
-            if outer:
-                self.conn.execute("BEGIN")
-            self._depth += 1
-            try:
-                yield
-            except BaseException:
-                self._depth -= 1
-                if outer:
-                    self.conn.execute("ROLLBACK")
-                    self._load()
-                raise
-            self._depth -= 1
-            if outer:
-                self.conn.execute("COMMIT")
-
-    # ----- the store interface (as MemoryStore) -----
-    def clear(self) -> None:
-        with self.atomic():
-            self.conn.execute("TRUNCATE mcb_row, mcb_table, mcb_doc, mcb_log")
-        self._load()
-
-    def read_tables(self) -> dict[str, pd.DataFrame]:
-        from app.workspace import _parse
-        return {n: _parse(t) for n, t in self.tables.items()}
-
-    def write_table(self, name: str, df: pd.DataFrame) -> None:
-        df = df.astype(str)
-        recs = df.to_dict(orient="records")
-        with self.atomic(), self.conn.cursor() as cur:
-            cur.execute("""INSERT INTO mcb_table (name, columns, row_count) VALUES (%s, %s, %s)
-                           ON CONFLICT (name) DO UPDATE SET columns = EXCLUDED.columns, row_count = EXCLUDED.row_count,
-                           updated_at = now()""", (name, json.dumps(list(df.columns)), len(recs)))
-            cur.execute("DELETE FROM mcb_row WHERE table_name = %s", (name,))
-            with cur.copy("COPY mcb_row (table_name, ord, data) FROM STDIN") as cp:
-                for i, r in enumerate(recs):
-                    cp.write_row((name, i, json.dumps(r)))
-        self.tables[name] = df.to_csv(index=False)
-
-    def read_doc(self, name: str, default):
-        return json.loads(json.dumps(self.docs.get(name, default)))
-
-    def write_doc(self, name: str, obj) -> None:
-        body = json.dumps(obj)
-        with self.atomic():
-            self.conn.execute("""INSERT INTO mcb_doc (name, body) VALUES (%s, %s)
-                                 ON CONFLICT (name) DO UPDATE SET body = EXCLUDED.body, updated_at = now()""", (name, body))
-        self.docs[name] = json.loads(body)
-
-    def append(self, name: str, rec: dict) -> None:
-        with self.atomic():
-            self.conn.execute("INSERT INTO mcb_log (name, rec) VALUES (%s, %s)", (name, json.dumps(rec)))
-        self.logs.setdefault(name, []).append(json.loads(json.dumps(rec)))
-
-    def read_log(self, name: str) -> list[dict]:
-        return list(self.logs.get(name, []))
-`,r=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.
-
-Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as
-"0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.
-"""
-
-from __future__ import annotations
-
-import csv
-import io
-import re
-from datetime import date, datetime
-
-import pandas as pd
-
-from app import service
-
-_NUM = re.compile(r"-?(\\d+\\.?\\d*|\\.\\d+)([eE][-+]?\\d+)?")
-SHEET_MAX = 31
-
-
-def _cell(v):
-    if v is None or (isinstance(v, float) and pd.isna(v)):
-        return None
-    if isinstance(v, (bool,)):
-        return v
-    if isinstance(v, (int, float)):
-        return v
-    s = str(v)
-    if _NUM.fullmatch(s) and not (len(s) > 1 and s[0] == "0" and s[1] != "."):   # keep leading-zero codes as text
-        try:
-            f = float(s)
-            return int(f) if f.is_integer() and "." not in s and "e" not in s.lower() and abs(f) < 1e15 else f
-        except ValueError:
-            return s
-    return s
-
-
-def sheet_name(name: str, used: set[str]) -> str:
-    base = re.sub(r"[\\[\\]:*?/\\\\]", "_", name)[:SHEET_MAX] or "Sheet"
-    n, out = 1, base
-    while out.lower() in used:
-        n += 1
-        out = f"{base[:SHEET_MAX - len(str(n)) - 1]}~{n}"
-    used.add(out.lower())
-    return out
-
-
-def to_xlsx(sheets: dict[str, pd.DataFrame], notes: list[tuple[str, str]] | None = None) -> bytes:
-    """One sheet per DataFrame, in order; \`notes\` (label, value) become an 'About' sheet at the front."""
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill
-    from openpyxl.utils import get_column_letter
-
-    wb = Workbook(write_only=False)
-    wb.remove(wb.active)
-    bold, fill = Font(bold=True), PatternFill("solid", fgColor="EEF1F5")
-    if notes:
-        ws = wb.create_sheet("About")
-        for label, value in notes:
-            ws.append([label, value])
-            ws.cell(ws.max_row, 1).font = bold
-        ws.column_dimensions["A"].width = 22
-        ws.column_dimensions["B"].width = 90
-    used: set[str] = {"about"} if notes else set()
-    for name, df in sheets.items():
-        ws = wb.create_sheet(sheet_name(name, used))
-        cols = [str(c) for c in df.columns]
-        ws.append(cols)
-        for c in ws[1]:
-            c.font, c.fill = bold, fill
-        for row in df.itertuples(index=False, name=None):
-            ws.append([_cell(v) for v in row])
-        ws.freeze_panes = "A2"
-        if len(cols):
-            ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{max(ws.max_row, 1)}"
-        for i, c in enumerate(cols, 1):
-            sample = [len(str(v)) for v in df.iloc[:200, i - 1]] if len(df) else []
-            ws.column_dimensions[get_column_letter(i)].width = min(max([len(c), *sample]) + 2, 50)
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def _text(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, bool):
-        return "TRUE" if v else "FALSE"
-    if isinstance(v, datetime):
-        return v.date().isoformat() if v.time() == datetime.min.time() else v.isoformat(sep=" ")
-    if isinstance(v, date):
-        return v.isoformat()
-    if isinstance(v, float):
-        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
-    return str(v).strip()
-
-
-def _sheet_csv(ws) -> bytes:
-    rows = [[_text(v) for v in r] for r in ws.iter_rows(values_only=True)]
-    while rows and not any(rows[-1]):
-        rows.pop()
-    if not rows:
-        raise service.DataError(f"The sheet '{ws.title}' is empty.")
-    width = max(i + 1 for i, h in enumerate(rows[0]) if h) if any(rows[0]) else 0
-    buf = io.StringIO()
-    w = csv.writer(buf, lineterminator="\\n")
-    for r in rows:
-        if any(r):
-            w.writerow((r + [""] * width)[:width])
-    return buf.getvalue().encode()
-
-
-def _open(raw: bytes):
-    from openpyxl import load_workbook
-    try:
-        return load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-    except Exception as e:  # noqa: BLE001
-        raise service.DataError(f"This doesn't look like an Excel workbook (.xlsx) that can be read ({type(e).__name__}).") from e
-
-
-def is_xlsx(filename: str) -> bool:
-    return filename.lower().endswith((".xlsx", ".xlsm"))
-
-
-def table_csv(raw: bytes, table: str, label: str = "") -> bytes:
-    """The sheet for one table: named after the table (or its label), else the only sheet, else the first one."""
-    wb = _open(raw)
-    names = [s for s in wb.sheetnames if s.lower() != "about"]
-    pick = next((s for s in names if s.lower() in {table.lower(), label.lower()[:SHEET_MAX]}), None) or (names[0] if names else None)
-    if pick is None:
-        raise service.DataError("The workbook has no sheets.")
-    return _sheet_csv(wb[pick])
-
-
-def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:
-    """Every sheet named after a known table, as CSV text (a 'Download everything' workbook loads back in)."""
-    wb = _open(raw)
-    out = {s: _sheet_csv(wb[s]) for s in wb.sheetnames if s in known}
-    if not out:
-        raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")
-    return out
-`,i=`"""Edit in Excel: the Buyer input grid is saved as a workbook on this computer and opened in Excel; each time the buyer
-saves it there, the changed override prices are picked up (the screen polls \`changes\`) and go into the on-screen draft.
-
-Only for the app running on the buyer's own computer (start.bat): a hosted app cannot open or watch a local file, and
-uses download and upload instead.
-
-What counts as a change: an override cell whose value differs from the last time the file was read. A cell that held a
-price and is cleared means "back to the calculated price"; 'remove' works as in an upload.
-"""
-
-from __future__ import annotations
-
-import os
-import subprocess
-import sys
-import threading
-from pathlib import Path
-
-
-class ExcelLink:
-    def __init__(self, folder: Path, open_files: bool = True):
-        self.folder = folder
-        self.open_files = open_files and not os.environ.get("MCB_NO_OPEN")
-        self._links: dict[str, dict] = {}       # cycle -> {"path", "mtime", "snap"}
-        self._lock = threading.Lock()
-
-    def start(self, cockpit, cycle: str, data: bytes) -> dict:
-        """Writes the workbook (another name if the previous one is still open in Excel), remembers its override cells
-        and opens it."""
-        self.folder.mkdir(parents=True, exist_ok=True)
-        safe = "".join(ch if ch.isalnum() or ch in "-_ " else "-" for ch in cycle)
-        path = None
-        for n in range(1, 50):
-            p = self.folder / (f"Buyer input {safe}.xlsx" if n == 1 else f"Buyer input {safe} ({n}).xlsx")
-            try:
-                p.write_bytes(data)
-                path = p
-                break
-            except PermissionError:          # open in Excel (Windows locks it): use the next name
-                continue
-        if path is None:
-            raise OSError("Could not write the workbook: close it in Excel and try again.")
-        snap = _snap(cockpit.parse_upload(cycle, path.name, data))
-        with self._lock:
-            self._links[cycle] = {"path": path, "mtime": path.stat().st_mtime, "snap": snap}
-        opened = self._open(path) if self.open_files else False
-        return {"path": str(path), "file": path.name, "opened": opened}
-
-    def stop(self, cycle: str) -> None:
-        with self._lock:
-            self._links.pop(cycle, None)
-
-    def active(self, cycle: str) -> dict | None:
-        link = self._links.get(cycle)
-        return {"path": str(link["path"]), "file": link["path"].name} if link else None
-
-    def changes(self, cockpit, cycle: str) -> dict:
-        """The override cells changed since the file was last read, checked like an upload (cockpit.preview), or
-        changed=False when the file was not saved again. busy=True while Excel is writing it."""
-        with self._lock:
-            link = self._links.get(cycle)
-            if not link:
-                return {"active": False}
-            path: Path = link["path"]
-            try:
-                mtime = path.stat().st_mtime
-            except FileNotFoundError:
-                self._links.pop(cycle, None)
-                return {"active": False, "gone": True}
-            if mtime == link["mtime"]:
-                return {"active": True, "changed": False}
-            try:
-                data = path.read_bytes()
-                rows = cockpit.parse_upload(cycle, path.name, data)
-            except PermissionError:
-                return {"active": True, "changed": False, "busy": True}
-            except Exception as e:  # noqa: BLE001  (half-written file or headers changed: try again on the next save)
-                link["mtime"] = mtime
-                return {"active": True, "changed": False, "problem": str(e)}
-            new = _snap(rows)
-            old = link["snap"]
-            diff = [{"key": k, "quarter": q, "price": v, "_row": r} for (k, q), (v, r) in new.items()
-                    if (k, q) not in old or old[(k, q)][0] != v]
-            diff += [{"key": k, "quarter": q, "price": "", "_row": r} for (k, q), (_v, r) in old.items() if (k, q) not in new]
-            link["mtime"], link["snap"] = mtime, new
-        if not diff:
-            return {"active": True, "changed": False}
-        return {"active": True, "changed": True, "read": len(diff), "file": path.name,
-                **cockpit.preview(cycle, diff, max_errors=50_000, with_rows=True)}
-
-    @staticmethod
-    def _open(path: Path) -> bool:
-        try:
-            if sys.platform == "win32":
-                os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])  # noqa: S603, S607
-            else:
-                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603, S607
-            return True
-        except Exception:  # noqa: BLE001  (no program for .xlsx: the screen shows where the file is)
-            return False
-
-
-def _snap(rows: list[dict]) -> dict[tuple[str, str], tuple[str, int]]:
-    """(key, quarter) -> (value as text, row in the file). The last row wins when a key appears twice."""
-    out = {}
-    for r in rows:
-        v = r["price"]
-        t = "" if v == "" else (repr(float(v)) if isinstance(v, (int, float)) else str(v).strip())
-        out[(r["key"], r["quarter"])] = (t, r.get("_row", 0))
-    return out
-`,a=`"""The calculation's inputs built from the Data screen's tables (app/master.py), so every screen runs on loaded data.
-
-Mapping (Data screen -> calculation input):
-
-    five_key + gli + site   keys            material = GLI code + description; payment term = Incoterm; LC = the site's
-                                            currency, else its country's, else the OC (as for the rates at 5 Key);
-                                            pam_key (WAP pool) = GLI · Site · UOM
-    actuals                 actuals         actuals carry no cycle in the calculation: for each key and quarter the
-                                            latest cycle's row is used
-    volume                  forecast_volume
-    cpe                     cpe_prices
-    fx_currency             fx              rate types pivoted to avg_eur / end_eur / avg_usd / end_usd
-    md_bi_override          overrides       the buyers' override prices (Buyer input)
-    (derived)               cycles          one per loaded cycle with forecast volume and rates; actualised quarters =
-                                            the quarters in its actuals; heavy, churn and price validation on
-    (derived)               currencies      EU = euro and the other EU currencies
-
-Before the first loaded cycle an "Opening" snapshot is built (it is not shown): the actual price and volume for the
-actualised quarters, and for later quarters the first cycle's CPE price, else the latest actual price, with its forecast
-volume. It is the "previous cycle" the first loaded cycle's forecast falls back on. When a previous cycle snapshot is
-loaded for an earlier cycle (Data screen, table "snapshot"), the latest one is used instead: it gives the opening its name
-and month, and its prices and volumes replace the made-up forecast part.
-
-Settings that are not on the Data screen yet come from the Calculation inputs: GLI parameters, price limits,
-deviation bands, embedded exposure and the cost model index (rows for other keys or cycles are simply not used).
-"""
-
-from __future__ import annotations
-
-import re
-
-import pandas as pd
-
-from app.currencies import currency_of
-
-OPENING = "Opening"
-EU = {"EUR", "DKK", "SEK", "PLN", "CZK", "HUF", "RON", "BGN"}
-SETTINGS = ["gli_parameters", "validation_limits", "deviation_bands", "embedded_exposure", "cost_model_index"]
-RATE_COLS = {"AVG EUR": "avg_eur", "END EUR": "end_eur", "AVG USD": "avg_usd", "END USD": "end_usd"}
-MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-
-
-def _month(cycle: str) -> tuple[int, int] | None:
-    m = re.match(r"([A-Za-z]{3})-(\\d{2})$", cycle or "")
-    return (2000 + int(m.group(2)), MONTHS.index(m.group(1).lower()) + 1) if m and m.group(1).lower() in MONTHS else None
-
-
-def _qi(q: str) -> int:
-    m = re.match(r"FY(\\d{2})-Q([1-4])$", q or "")
-    return int(m.group(1)) * 4 + int(m.group(2)) - 1 if m else -1
-
-
-def _frame(db, sql: str, cols: list[str]) -> pd.DataFrame:
-    return pd.DataFrame(db._q(sql), columns=cols)
-
-
-def stamp(db) -> tuple:
-    """Changes whenever a Data screen table is loaded or an override is saved."""
-    t = db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0]
-    try:
-        o = db._q("SELECT COUNT(*), COALESCE(MAX(at), ''), COALESCE(SUM(price_oc), 0) FROM md_bi_override")[0]
-    except Exception:  # noqa: BLE001  (no override table yet)
-        o = (0, "", 0)
-    return tuple(t) + tuple(o)
-
-
-def buyers(db) -> dict[str, str]:
-    """5 Key -> buyer label ("Buyer N"), for limiting screens to one buyer's keys."""
-    return {k: b for k, b in db._q("SELECT key, buyer FROM md_five_key") if b}
-
-
-def usable_cycles(db) -> list[str]:
-    """Loaded cycles the calculation can run: forecast volume and exchange rates loaded, and a readable name."""
-    vol = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_volume")}
-    fx = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}
-    keys = db._q("SELECT COUNT(*) FROM md_five_key")[0][0]
-    return sorted((c for c in vol & fx if _month(c)), key=_month) if keys else []
-
-
-def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | None:
-    """All calculation inputs from the Data screen, or None when no cycle there can be calculated yet."""
-    cycles = usable_cycles(db)
-    if not cycles:
-        return None
-
-    # ----- keys -----
-    fk = _frame(db, "SELECT key, gli_code, site_code, uom, incoterm_code, oc, description, country, site, supplier "
-                    "FROM md_five_key", ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description",
-                                         "country", "site", "supplier"])
-    gli = _frame(db, "SELECT gli_code, description, market, category FROM md_gli", ["gli_code", "gli_desc", "market", "category"])
-    site = _frame(db, "SELECT site_code, name, country, currency FROM md_site", ["site_code", "site_name", "site_country", "site_currency"])
-    k = fk.merge(gli.drop_duplicates("gli_code"), on="gli_code", how="left").merge(site.drop_duplicates("site_code"), on="site_code", how="left")
-    k = k.fillna("")
-    country = k["site_country"].where(k["site_country"] != "", k["country"])
-    lc = [sc or currency_of(c) or oc for sc, c, oc in zip(k["site_currency"], country, k["oc"])]
-    desc = k["gli_desc"].where(k["gli_desc"] != "", k["description"])
-    keys = pd.DataFrame({
-        "key": k["key"], "material_code": k["gli_code"], "material": (k["gli_code"] + " " + desc).str.strip(),
-        "category": k["category"].where(k["category"] != "", "Unassigned"),
-        "site": (k["site_code"] + " " + k["site_name"].where(k["site_name"] != "", k["site"])).str.strip(),
-        "country": country.where(country != "", "Unassigned"), "country_code": "", "uom": k["uom"],
-        "payment_term": k["incoterm_code"], "oc": k["oc"], "lc": lc,
-        "supplier": k["supplier"].where(k["supplier"] != "", "Unassigned"), "supplier_code": k["supplier"],
-        "market": k["market"], "pam_key": k["gli_code"] + "-" + k["site_code"] + "-" + k["uom"], "creation_date": "",
-        "purchase_commodity": "", "muc": "", "gli_excluded": False,
-    }).drop_duplicates("key")
-    known = set(keys["key"])
-
-    # ----- transactions -----
-    act = _frame(db, "SELECT cycle, key, quarter, volume, oc_spend, eur_spend FROM md_actuals",
-                 ["cycle", "key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"])
-    act = act[act["key"].isin(known)]
-    act_q = {c: sorted(set(g["quarter"]), key=_qi) for c, g in act.groupby("cycle")}
-    act["_c"] = act["cycle"].map(lambda c: _month(c) or (0, 0))
-    actuals = (act.sort_values("_c").drop_duplicates(["key", "quarter"], keep="last")
-               .drop(columns=["cycle", "_c"]).reset_index(drop=True))
-    vol = _frame(db, "SELECT cycle, key, quarter, volume FROM md_volume", ["cycle", "key", "quarter", "forecast_volume"])
-    vol = vol[vol["key"].isin(known) & vol["cycle"].isin(cycles)]
-    cpe = _frame(db, "SELECT cycle, key, quarter, cpe_price_oc FROM md_cpe", ["cycle", "key", "quarter", "cpe_price_oc"])
-    cpe = cpe[cpe["key"].isin(known) & cpe["cycle"].isin(cycles)]
-    try:
-        ovr = _frame(db, "SELECT cycle, key, quarter, price_oc FROM md_bi_override", ["cycle", "key", "quarter", "override_price_oc"])
-    except Exception:  # noqa: BLE001
-        ovr = pd.DataFrame(columns=["cycle", "key", "quarter", "override_price_oc"])
-    ovr = ovr[ovr["key"].isin(known) & ovr["cycle"].isin(cycles)]
-
-    fxl = _frame(db, "SELECT cycle, currency, rate_type, quarter, rate FROM md_fx_currency", ["cycle", "currency", "rate_type", "quarter", "rate"])
-    fxl = fxl[fxl["cycle"].isin(cycles) & fxl["rate_type"].isin(RATE_COLS)]
-    fx = (fxl.pivot_table(index=["cycle", "currency", "quarter"], columns="rate_type", values="rate", aggfunc="last")
-          .rename(columns=RATE_COLS).reset_index())
-    for c in RATE_COLS.values():
-        if c not in fx:
-            fx[c] = 0.0
-    fx = fx[["cycle", "currency", "quarter", *RATE_COLS.values()]].fillna(0.0)
-
-    # ----- cycles: the quarters list the calculation uses starts at the earliest quarter seen -----
-    quarters = sorted(set(actuals["quarter"]) | set(vol["quarter"]), key=_qi)
-    pos = {q: i for i, q in enumerate(quarters)}
-
-    def n_act(c: str) -> int:
-        qs = act_q.get(c, [])
-        return pos[qs[-1]] + 1 if qs and qs[-1] in pos else 0
-
-    try:
-        snaps = [c for c in {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}
-                 if _month(c) and _month(c) < _month(cycles[0])]
-    except Exception:  # noqa: BLE001  (older database without the table)
-        snaps = []
-    loaded = max(snaps, key=_month) if snaps else None
-    opening = loaded or OPENING
-    y, m = _month(loaded or cycles[0])
-    opening_month = f"{y}-{m:02d}" if loaded else f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
-    rows = [{"cycle": opening, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,
-             "consider_gli_code_churn": True, "snapshot_only": True, "apply_price_validation": True, "model_logic": True,
-             "segregation_cycle": ""}]
-    for c in cycles:
-        y, m = _month(c)
-        rows.append({"cycle": c, "cycle_month": f"{y}-{m:02d}", "actualised_quarters": n_act(c), "heavy": True,
-                     "consider_gli_code_churn": True, "snapshot_only": False, "apply_price_validation": True,
-                     "model_logic": True, "segregation_cycle": ""})
-    cyc = pd.DataFrame(rows)
-    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=opening), fx], ignore_index=True)
-
-    # ----- the opening snapshot -----
-    first = cycles[0]
-    n0 = n_act(first)
-    a0 = actuals[actuals["quarter"].isin(quarters[:n0])].copy()
-    a0["price_oc"] = (a0["actual_spend_oc"] / a0["actual_volume"]).where(a0["actual_volume"] != 0, 0.0)
-    a0 = a0[a0["price_oc"] != 0]
-    snap_act = a0.assign(volume=a0["actual_volume"], source="Actualized Price", gli_type="Existing")[
-        ["key", "quarter", "price_oc", "volume", "source", "gli_type"]]
-    last = a0.sort_values("quarter", key=lambda s: s.map(_qi)).drop_duplicates("key", keep="last").set_index("key")["price_oc"]
-    v1 = vol[(vol["cycle"] == first) & vol["quarter"].isin(quarters[n0:])][["key", "quarter", "forecast_volume"]]
-    c1 = cpe[cpe["cycle"] == first].set_index(["key", "quarter"])["cpe_price_oc"]
-    fc = v1.copy()
-    idx = pd.MultiIndex.from_frame(fc[["key", "quarter"]])
-    cp = pd.Series(c1.reindex(idx).to_numpy(), index=fc.index).fillna(0.0)
-    fc["price_oc"] = cp.where(cp != 0, fc["key"].map(last).fillna(0.0))
-    fc = fc.assign(volume=fc["forecast_volume"], source="Previous Cycle Price", gli_type="Existing")
-    if loaded:   # the loaded snapshot's final forecast, for the quarters after the first cycle's actuals
-        ls = pd.DataFrame(db._q("SELECT key, quarter, price_oc, volume FROM md_snapshot WHERE cycle = ?", (loaded,)),
-                          columns=["key", "quarter", "price_oc", "volume"])
-        cut = _qi(quarters[n0 - 1]) if n0 else -1
-        ls = ls[ls["key"].isin(known) & (ls["quarter"].map(_qi) > cut)].fillna({"volume": 0.0})
-        fc = ls.assign(source="Previous Cycle Price", gli_type="Existing")
-    snap = pd.concat([snap_act, fc[fc["price_oc"] != 0][["key", "quarter", "price_oc", "volume", "source", "gli_type"]]],
-                     ignore_index=True)
-
-    currencies = sorted(set(fx["currency"]) | set(keys["oc"]) | set(keys["lc"]))
-    out = {
-        "cycles": cyc,
-        "currencies": pd.DataFrame({"currency": currencies, "eu_segment": ["EU" if c in EU else "Non EU" for c in currencies]}),
-        "fx": fx, "keys": keys, "actuals": actuals, "forecast_volume": vol, "cpe_prices": cpe, "overrides": ovr,
-        "snapshot_first_cycle": snap,
-    }
-    for n in SETTINGS:
-        df = settings[n]
-        if "cycle" in df.columns:
-            df = df[df["cycle"].isin(cycles)]
-        if "key" in df.columns:
-            df = df[df["key"].isin(known)]
-        out[n] = df.reset_index(drop=True)
-    return out
-`,o=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).
-
-Tables:
-
-    site        Site master             site_code, name, country, bu
-    gli         GLI / FG master         gli_code, description, network, pt, pc, market, category, ...
-    five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes
-    actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)
-    cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)
-    volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)
-    snapshot    Previous cycle snapshot cycle, key, quarter, price_oc, volume: the final forecast of an earlier cycle,
-                                        loaded as a file; it is the "previous cycle" for the next cycle (file format in
-                                        _read_snapshot)
-    fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate
-    fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)
-    fx_rates                            rate_set, rate_type, cycle, quarter, rate
-
-Loading (\`load_file\`):
-- each workbook is recognised from its sheets and headers;
-- **full** load: master tables are replaced; transaction tables replace the chosen cycle only;
-- **incremental** load: the rows in the file are added or updated (by site code, GLI code or 5 Key; transaction data by
-  5 Key within the chosen cycle) and everything else is kept;
-- transaction data is loaded for one cycle, chosen on the screen (a CPE file names its cycle and must match; an
-  exchange-rate file may hold several cycles, and only the chosen one is read);
-- a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing
-  master rows are never overwritten by it).
-
-Exchange rates at 5 Key level are calculated from the currency rates (\`calc_fx_key\`), per cycle, after every load
-of exchange rates, sites or 5 Keys. A key's local currency (LC) is its site's currency, else the currency of the
-site's country (app/currencies.py), else its order currency (OC):
-
-    End Rate to LC  = 1 if OC = LC, else END EUR[LC] / END EUR[OC]
-    LC to EUR       = 1 / AVG EUR[LC]
-    OC to EUR       = End Rate to LC x LC to EUR
-    OC to EUR (w/o triangulation) = 1 / AVG EUR[OC]
-    (rates are units of currency per 1 EUR; a division by zero gives 0)
-
-They repeat a few hundred patterns across 100k+ keys (one per OC / LC pair), so each pattern is stored once
-(fx_rates) and every key points at its patterns (fx_key). The large exchange-rates-at-5-Key-level file is no longer
-needed and is skipped if loaded.
-
-Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of
-the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....
-
-Storage: SQLite at backend/.workspace/master.sqlite (nothing to install), or PostgreSQL when MCB_DATABASE_URL is set.
-"""
-
-from __future__ import annotations
-
-import hashlib
-import io
-import re
-import sqlite3
-import threading
-import time
-from contextlib import contextmanager
-from datetime import datetime, timezone
-from pathlib import Path
-
-SCHEMA_VERSION = 2
-SCHEMA = {
-    "site": ("Site master", "master", ["site_code", "name", "country", "bu", "currency"]),
-    "gli": ("GLI / FG master", "master",
-            ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",
-             "interspec_description"]),
-    "five_key": ("5 Key master", "master",
-                 ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description", "network", "pt", "pc",
-                  "incoterm", "buyer", "net_productivity_l1", "net_productivity_l2", "bu", "country", "site", "supplier",
-                  "gli_classification"]),
-    "actuals": ("Actuals", "transaction",
-                ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),
-    "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),
-    "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),
-    "snapshot": ("Previous cycle snapshot", "transaction", ["cycle", "key", "quarter", "price_oc", "volume"]),
-    "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),
-    "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",
-               ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),
-    "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),
-}
-NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "snapshot": "key", "fx_key": "key",
-      "fx_currency": "currency"}
-RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}
-NUMERIC = {"volume", "price_oc", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}
-FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",
-            "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}
-SKIPPED_SHEETS = {"mapping", "sheet 1"}
-MODES = ("auto", "full", "incremental")
-FULL_SHARE = 0.95   # a file holding at least this share of the stored codes is a full extract
-
-
-class LoadError(Exception):
-    pass
-
-
-ImportError_ = LoadError   # older name
-
-
-# ---------- helpers ----------
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _txt(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, float):
-        return str(int(v)) if v.is_integer() else repr(v)
-    s = str(v).strip()
-    return "" if s == "None" else s
-
-
-def _num(v) -> float:
-    if v is None or v == "":
-        return 0.0
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _is_total(v) -> bool:
-    """Exports carry a top-level total row ('All'); it is not a real key."""
-    return _txt(v).lower() in {"all", "total"}
-
-
-def _norm(h) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", _txt(h).lower()).strip()
-
-
-def quarter(label) -> str:
-    """'Q1 FY25' -> 'FY25-Q1' (the app's quarter format)."""
-    m = re.fullmatch(r"Q([1-4])\\s*FY(\\d{2})", _txt(label).replace("\\xa0", " "))
-    return f"FY{m.group(2)}-Q{m.group(1)}" if m else _txt(label)
-
-
-def cycle_name(label) -> str:
-    """'Oct 26 Cycle' or 'oct-26' -> 'Oct-26'."""
-    m = re.match(r"\\s*([A-Za-z]{3})[\\s\\-_]*(\\d{2})", _txt(label))
-    return f"{m.group(1).title()}-{m.group(2)}" if m else _txt(label)
-
-
-def _qkey(q: str):
-    m = re.match(r"FY(\\d{2})-Q(\\d)", q or "")
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-
-
-def _ckey(c: str):
-    mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    m = re.match(r"([A-Za-z]{3})-(\\d{2})", c or "")
-    return (int(m.group(2)), mon.index(m.group(1).lower())) if m and m.group(1).lower() in mon else (0, 0)
-
-
-# ---------- database ----------
-class _Sql:
-    def __init__(self, cur, kind: str):
-        self.cur, self.kind = cur, kind
-
-    def ex(self, sql: str, args=()):
-        self.cur.execute(sql.replace("?", "%s") if self.kind == "postgres" else sql, args)
-        return self.cur
-
-    def insert(self, table: str, cols: list[str], rows: list[tuple]) -> None:
-        if not rows:
-            return
-        if self.kind == "sqlite":
-            self.cur.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", rows)
-        else:
-            with self.cur.copy(f"COPY {table} ({', '.join(cols)}) FROM STDIN") as cp:
-                for r in rows:
-                    cp.write_row(r)
-
-
-class MasterDB:
-    def __init__(self, path: Path | None = None, url: str | None = None):
-        self.decision = ""                     # how the last write was done, for the load log
-        self.lock = threading.RLock()          # writes: one at a time, on self.conn
-        self.read_lock = threading.Lock()      # reads use their own connection, so a long load never blocks the screen
-        self._local = threading.local()
-        self.path, self.url = path, url
-        if url:
-            from app.db import pg_connect
-            self.conn = pg_connect(url)
-            self.kind = "postgres"
-        else:
-            path = Path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.kind = "sqlite"
-        self._reader = None
-        self._ddl()
-
-    def _read_conn(self):
-        """SQLite: one connection per thread (WAL lets them read while a load writes). PostgreSQL: one shared reader."""
-        if self.kind == "sqlite":
-            c = getattr(self._local, "conn", None)
-            if c is None:
-                c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)
-            return c
-        if self._reader is None:
-            from app.db import pg_connect
-            self._reader = pg_connect(self.url)
-        return self._reader
-
-    @contextmanager
-    def tx(self):
-        with self.lock:
-            if self.kind == "sqlite":
-                with self.conn:
-                    yield _Sql(self.conn.cursor(), "sqlite")
-            else:
-                with self.conn.transaction(), self.conn.cursor() as cur:
-                    yield _Sql(cur, "postgres")
-
-    def _q(self, sql: str, args=()) -> list[tuple]:
-        if self.kind == "sqlite":
-            cur = self._read_conn().cursor()
-            try:
-                return _Sql(cur, "sqlite").ex(sql, args).fetchall()
-            finally:
-                cur.close()
-        with self.read_lock, self._read_conn().cursor() as cur:
-            return _Sql(cur, "postgres").ex(sql, args).fetchall()
-
-    def _ddl(self) -> None:
-        with self.tx() as s:
-            s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")
-            v = s.ex("SELECT version FROM md_meta").fetchone()
-            # the first layout had no version row: tables without one are old too
-            had_tables = s.ex("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'md_tables'" if self.kind == "sqlite"
-                              else "SELECT 1 FROM information_schema.tables WHERE table_name = 'md_tables'").fetchone()
-            if (v is not None and v[0] != SCHEMA_VERSION) or (v is None and had_tables):   # older layout: start again (files are reloaded)
-                for name in [*SCHEMA, "tables"]:
-                    s.ex(f"DROP TABLE IF EXISTS md_{name}")
-                s.ex("DELETE FROM md_meta")
-                v = None
-            if v is None:
-                s.ex("INSERT INTO md_meta VALUES (?)", (SCHEMA_VERSION,))
-            s.ex("CREATE TABLE IF NOT EXISTS md_tables (name text PRIMARY KEY, rows integer, source text, loaded_at text, mode text)")
-            for name, (_, _, cols) in SCHEMA.items():
-                coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)
-                s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")
-                have = ({r[1] for r in s.ex(f"PRAGMA table_info(md_{name})").fetchall()} if self.kind == "sqlite" else
-                        {r[0] for r in s.ex("SELECT column_name FROM information_schema.columns WHERE table_name = ?",
-                                            (f"md_{name}",)).fetchall()})
-                for c in cols:   # columns added since the table was made (e.g. the site's currency)
-                    if c not in have:
-                        s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")
-            for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),
-                         ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),
-                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),
-                         ("volume", "cycle, key"), ("volume", "key"), ("snapshot", "cycle, key"), ("fx_currency", "cycle, currency"),
-                         ("fx_rates", "rate_set")]:
-                s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")
-
-    # ----- writing -----
-    def write(self, name: str, rows: list[tuple], source: str, mode: str, cycle: str | None = None) -> int:
-        """Full: replace the table (transaction tables: the cycle). Incremental: replace only the rows for the
-        site codes / GLI codes / 5 Keys in the file (transaction tables: within the cycle), keep the rest."""
-        if mode not in MODES:
-            raise LoadError(f"Unknown load type '{mode}'.")
-        cols = SCHEMA[name][2]
-        scoped = "cycle" in cols
-        if scoped and not cycle:
-            raise LoadError(f"{SCHEMA[name][0]} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
-        where, args = (" WHERE cycle = ?", (cycle,)) if scoped else ("", ())
-        with self.tx() as s:
-            if mode == "auto":
-                mode, self.decision = self._decide(s, name, rows, where, args)
-            if mode == "full":
-                s.ex(f"DELETE FROM md_{name}{where}", args)
-            else:
-                k = cols.index(NK[name])
-                s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")
-                s.ex("DELETE FROM md_inc")
-                s.insert("md_inc", ["k"], [(x,) for x in {r[k] for r in rows}])
-                s.ex(f"DELETE FROM md_{name} WHERE {NK[name]} IN (SELECT k FROM md_inc)"
-                     + (" AND cycle = ?" if scoped else ""), args)
-            s.insert(f"md_{name}", cols, rows)
-            self._count(s, name, source, mode)
-        return len(rows)
-
-    def _decide(self, s: _Sql, name: str, rows: list[tuple], where: str, args) -> tuple[str, str]:
-        """Full or incremental, worked out from the file: a file that holds (nearly) every stored code is a full
-        extract, so codes missing from it are removed; a smaller file only adds and updates."""
-        k = SCHEMA[name][2].index(NK[name])
-        stored = {r[0] for r in s.ex(f"SELECT DISTINCT {NK[name]} FROM md_{name}{where}", args).fetchall()}
-        if not stored:
-            return "full", "first load"
-        in_file = {r[k] for r in rows}
-        both = len(stored & in_file)
-        if both >= FULL_SHARE * len(stored):
-            gone = len(stored) - both
-            return "full", (f"full load: the file holds {both:,} of the {len(stored):,} stored codes"
-                            + (f"; {gone:,} not in the file were removed" if gone else ""))
-        return "incremental", (f"update: the file holds {len(in_file):,} codes ({len(in_file - stored):,} new); "
-                               f"the other {len(stored) - both:,} stored codes were kept")
-
-    def add_missing(self, name: str, rows: list[tuple], source: str) -> int:
-        """Adds rows whose code is not in the table yet; never changes an existing row."""
-        k = SCHEMA[name][2].index(NK[name])
-        with self.tx() as s:
-            have = {r[0] for r in s.ex(f"SELECT {NK[name]} FROM md_{name}").fetchall()}
-            new, seen = [], set()
-            for r in rows:
-                if r[k] and r[k] not in have and r[k] not in seen:
-                    seen.add(r[k])
-                    new.append(r)
-            s.insert(f"md_{name}", SCHEMA[name][2], new)
-            if new:
-                self._count(s, name, source, "added from 5 Key")
-        return len(new)
-
-    def add_rate_sets(self, rows: list[tuple]) -> None:
-        with self.tx() as s:
-            have = {r[0] for r in s.ex("SELECT DISTINCT rate_set FROM md_fx_rates").fetchall()}
-            s.insert("md_fx_rates", SCHEMA["fx_rates"][2], [r for r in rows if r[0] not in have])
-
-    def _count(self, s: _Sql, name: str, source: str, mode: str) -> None:
-        total = s.ex(f"SELECT COUNT(*) FROM md_{name}").fetchone()[0]
-        s.ex("DELETE FROM md_tables WHERE name = ?", (name,))
-        s.ex("INSERT INTO md_tables VALUES (?, ?, ?, ?, ?)", (name, total, source, now(), mode))
-
-    # ----- reading -----
-    def cycles(self) -> list[str]:
-        out: set[str] = set()
-        for t in ("actuals", "cpe", "volume", "fx_currency", "fx_key"):
-            out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}
-        return sorted(out, key=_ckey)
-
-    def tables(self) -> list[dict]:
-        info = {r[0]: r for r in self._q("SELECT name, rows, source, loaded_at, mode FROM md_tables")}
-        out = []
-        for name, (label, section, cols) in SCHEMA.items():
-            if section == "hidden":
-                continue
-            r = info.get(name)
-            by_cycle = ({c: int(n) for c, n in self._q(f"SELECT cycle, COUNT(*) FROM md_{name} GROUP BY cycle")}
-                        if "cycle" in cols else None)
-            out.append({"name": name, "label": label, "section": section, "rows": int(r[1]) if r else 0,
-                        "source": r[2] if r else None, "loaded_at": r[3] if r else None, "mode": r[4] if r else None,
-                        "by_cycle": by_cycle})
-        return out
-
-    def _where(self, name: str, q: str, cycle: str | None) -> tuple[str, list]:
-        parts, args = [], []
-        if cycle and "cycle" in SCHEMA[name][2]:
-            parts.append("cycle = ?")
-            args.append(cycle)
-        cols = ["key"] if name == "fx_key" else [c for c in SCHEMA[name][2] if c not in NUMERIC and c != "cycle"]
-        like = "ILIKE" if self.kind == "postgres" else "LIKE"
-        for t in [t for t in (q or "").split() if t][:5]:
-            parts.append("(" + " OR ".join(f"{c} {like} ?" for c in cols) + ")")
-            args += [f"%{t}%"] * len(cols)
-        return (" WHERE " + " AND ".join(parts) if parts else ""), args
-
-    def page(self, name: str, q: str = "", offset: int = 0, limit: int = 100, cycle: str | None = None) -> dict:
-        if name not in SCHEMA or SCHEMA[name][1] == "hidden":
-            raise KeyError(name)
-        limit = max(1, min(int(limit), 500))
-        where, args = self._where(name, q, cycle)
-        total = self._q(f"SELECT COUNT(*) FROM md_{name}{where}", args)[0][0]
-        rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {limit} OFFSET {max(0, int(offset))}", args)
-        recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]
-        if name == "fx_key":
-            recs = self._fx_view(recs)
-        return {"name": name, "total": int(total), "offset": offset, "rows": recs}
-
-    def _fx_view(self, recs: list[dict]) -> list[dict]:
-        types = list(FX_TYPES.values())
-        ids = {r[t] for r in recs for t in types if r[t]}
-        sets: dict[str, dict[str, float]] = {}
-        if ids:
-            marks = ", ".join("?" * len(ids))
-            for sid, _, _, qtr, v in self._q(f"SELECT * FROM md_fx_rates WHERE rate_set IN ({marks})", list(ids)):
-                sets.setdefault(sid, {})[qtr] = v
-        return [{"cycle": r["cycle"], "key": r["key"], "rate_type": t,
-                 **dict(sorted(sets.get(r[t], {}).items(), key=lambda kv: _qkey(kv[0])))} for r in recs for t in types]
-
-    def iter_rows(self, name: str, cycle: str | None = None, batch: int = 20000):
-        where, args = self._where(name, "", cycle)
-        off = 0
-        while True:
-            rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {batch} OFFSET {off}", args)
-            if not rows:
-                return
-            recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]
-            yield from (self._fx_view(recs) if name == "fx_key" else recs)
-            off += batch
-
-    def columns(self, name: str, cycle: str | None = None) -> list[str]:
-        if name != "fx_key":
-            return SCHEMA[name][2]
-        where, args = (" WHERE cycle = ?", [cycle]) if cycle else ("", [])
-        qs = sorted({r[0] for r in self._q(f"SELECT DISTINCT quarter FROM md_fx_rates{where}", args)}, key=_qkey)
-        return ["cycle", "key", "rate_type", *qs]
-
-    # ----- checks before a cycle -----
-    def checks(self) -> list[dict]:
-        """Cross-table checks a data maintainer runs before a cycle opens. Each: what, how many fail, a few examples."""
-        loaded = {t["name"]: t["rows"] for t in self.tables()}
-        out = []
-
-        def check(title: str, needs: list[str], sql_from: str, col: str, why: str) -> None:
-            if not all(loaded.get(n) for n in needs):
-                out.append({"title": title, "status": "waiting", "count": None, "examples": [], "why": why,
-                            "needs": [SCHEMA[n][0] for n in needs if not loaded.get(n)]})
-                return
-            n = self._q(f"SELECT COUNT(*) FROM (SELECT DISTINCT {col} {sql_from}) t")[0][0]
-            ex = [r[0] for r in self._q(f"SELECT DISTINCT {col} {sql_from} LIMIT 5")]
-            out.append({"title": title, "status": "ok" if n == 0 else "issue", "count": int(n), "examples": ex, "why": why,
-                        "needs": []})
-
-        check("Every 5 Key's site is in the Site master", ["five_key", "site"],
-              "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_site s WHERE s.site_code = k.site_code)", "k.site_code",
-              "Sites missing from the Site master get no country or BU in reports.")
-        check("Every 5 Key's GLI is in the GLI / FG master", ["five_key", "gli"],
-              "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_gli g WHERE g.gli_code = k.gli_code)", "k.gli_code",
-              "GLIs missing from the GLI / FG master get no network, PT or PC.")
-        check("Every key with actuals is in the 5 Key master", ["actuals", "five_key"],
-              "FROM md_actuals a WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = a.key)", "a.key",
-              "Actuals on unknown keys are left out of every report.")
-        check("Every key with a CPE price is in the 5 Key master", ["cpe", "five_key"],
-              "FROM md_cpe c WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = c.key)", "c.key",
-              "CPE prices on unknown keys are never used.")
-        check("Every key with actuals or a CPE price has exchange rates for that cycle", ["fx_key", "five_key"],
-              "FROM (SELECT cycle, key FROM md_actuals UNION SELECT cycle, key FROM md_cpe) u "
-              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.cycle = u.cycle AND f.key = u.key)",
-              "u.cycle || ': ' || u.key", "Without rates for the cycle the key cannot be shown in EUR.")
-        check("Every 5 Key has a buyer", ["five_key"],
-              "FROM md_five_key k WHERE k.buyer IS NULL OR k.buyer = ''", "k.key",
-              "Lines without a buyer do not appear in anyone's cockpit.")
-        check("Every 5 Key has a GLI classification (Top / Tail)", ["five_key"],
-              "FROM md_five_key k WHERE k.gli_classification IS NULL OR k.gli_classification = ''", "k.key",
-              "Price precedence differs for Top and Tail lines.")
-        return out
-
-    def summary(self) -> dict:
-        one = lambda sql: self._q(sql)[0][0]  # noqa: E731
-        if not one("SELECT COUNT(*) FROM md_five_key"):
-            return {}
-        return {
-            "keys": int(one("SELECT COUNT(*) FROM md_five_key")),
-            "keys_with_actuals": int(one("SELECT COUNT(DISTINCT key) FROM md_actuals")),
-            "keys_with_cpe": int(one("SELECT COUNT(DISTINCT key) FROM md_cpe")),
-            "buyers": int(one("SELECT COUNT(DISTINCT buyer) FROM md_five_key")),
-            "currencies": int(one("SELECT COUNT(DISTINCT oc) FROM md_five_key")),
-            "sites": int(one("SELECT COUNT(DISTINCT site_code) FROM md_five_key")),
-        }
-
-
-# ---------- loading files ----------
-class Job:
-    """One load at a time, in the background; the screen polls \`status()\`."""
-
-    def __init__(self):
-        self.state: dict = {"running": False, "log": [], "error": None, "finished": None}
-        self.lock = threading.Lock()
-
-    def status(self) -> dict:
-        with self.lock:
-            return {**self.state, "log": list(self.state["log"][-40:])}
-
-    def say(self, msg: str) -> None:
-        with self.lock:
-            self.state["log"].append({"time": now(), "msg": msg})
-
-    def start(self, db: MasterDB, files: list[tuple[str, Path]], mode: str, cycle: str | None) -> dict:
-        if mode not in MODES:
-            raise LoadError(f"Unknown load type '{mode}'.")
-        with self.lock:
-            if self.state["running"]:
-                raise LoadError("A load is already running. Wait for it to finish.")
-            self.state = {"running": True, "log": [], "error": None, "finished": None}
-        threading.Thread(target=self._run, args=(db, files, mode, cycle), daemon=True).start()
-        return self.status()
-
-    def _run(self, db, files, mode, cycle) -> None:
-        try:
-            changed: set[str] = set()
-            for name, path in files:
-                changed |= set(load_file(db, name, path, mode, cycle, self.say))
-            if changed & FX_INPUTS:
-                recalc_fx(db, self.say)
-            self.say("Done.")
-        except Exception as e:  # noqa: BLE001
-            with self.lock:
-                self.state["error"] = str(e) if isinstance(e, LoadError) else f"{type(e).__name__}: {e}"
-        finally:
-            for _, p in files:
-                p.unlink(missing_ok=True)
-            with self.lock:
-                self.state["running"], self.state["finished"] = False, now()
-
-
-def _open(path: Path):
-    from openpyxl import load_workbook
-    try:
-        return load_workbook(str(path), read_only=True, data_only=True)
-    except Exception as e:  # noqa: BLE001
-        raise LoadError(f"Could not open as an Excel workbook ({type(e).__name__}).") from e
-
-
-def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle: str | None = None, say=print) -> list[str]:
-    """Works out what each sheet is from its headers and loads it. Returns the tables written."""
-    cycle = cycle_name(cycle) if cycle else None
-    wb = _open(path)
-    done: list[str] = []
-    sheets = {s.lower(): s for s in wb.sheetnames}
-    how = {"full": " (full load)", "incremental": " (update)"}.get(mode, "")
-    found = []
-    for low, real in sheets.items():
-        if low in SKIPPED_SHEETS and "5 key - new" in sheets:
-            say(f"{filename}: skipped sheet '{real}' (original codes / code mapping, not needed).")
-            continue
-        it = wb[real].iter_rows(values_only=True)
-        kind = _detect(low, [next(it, ()) for _ in range(2)], filename)
-        if kind == "fx":
-            say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "
-                "not needed. Skipped.")
-            done.append("skipped")
-            continue
-        if kind is None:
-            say(f"{filename}: sheet '{real}' not recognised, skipped.")
-        else:
-            found.append((ORDER.index(kind), real, kind))
-    # site and GLI masters first, so a 5 Key sheet in the same workbook only fills the gaps they leave
-    for _, real, kind in sorted(found):
-        rows = wb[real].iter_rows(values_only=True)
-        head = [next(rows, ()) for _ in range(2)]
-        table = kind
-        scoped = "cycle" in SCHEMA[table][2] and kind != "snapshot"   # a snapshot names its own cycle
-        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")
-        t0 = time.time()
-        db.decision = ""
-        n = READERS[kind](db, head, rows, filename, mode, cycle, say)
-        say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")
-        done.append(table)
-    wb.close()
-    done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])
-    if not done:
-        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume, Previous cycle snapshot or Exchange rate file.")
-    return done
-
-
-def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:
-    h0 = [_norm(x) for x in head[0]]
-    h1 = [_norm(x) for x in head[1]] if len(head) > 1 else []
-    is_q = lambda xs: any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in xs)  # noqa: E731
-    if sheet == "5 key - new" or (h0[:1] == ["5 key"] and "gli code" in h0):
-        return "five_key"
-    if "code" in h0 and "interspec code" in h0:
-        return "gli"
-    if {"site code", "name", "country", "bu"} <= set(h0) and len([x for x in h0 if x]) <= 6:
-        return "site"
-    if "volume" in h0 and "oc spend" in h0:
-        return "actuals"
-    if "oc price" in h0 and "network" in h1:
-        return "cpe"
-    if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h0):
-        return "fx_currency"
-    if any("snapshot" in x for x in h0) and is_q(h1):
-        return "snapshot"
-    # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns
-    # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume
-    if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):
-        return "volume"
-    if is_q(h0) and ("volume" in sheet or "volume" in filename.lower()):
-        return "volume"
-    if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h1):
-        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped
-    return None
-
-
-def _cols(header: tuple) -> dict[str, list[int]]:
-    out: dict[str, list[int]] = {}
-    for i, h in enumerate(header):
-        out.setdefault(_norm(h), []).append(i)
-    return out
-
-
-def _need_cycle(cycle, what):
-    if not cycle:
-        raise LoadError(f"{what} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")
-    return cycle
-
-
-def _read_site(db, head, rows, src, mode, cycle, say):
-    c = _cols(head[0])
-    get = lambda r, k: _txt(r[c[k][0]]) if k in c and c[k][0] < len(r) else ""  # noqa: E731
-    out, seen = [], set()
-    for r in [head[1], *rows]:
-        code = get(r, "site code") if r else ""
-        if not code or code in seen or _is_total(r[0]):
-            continue
-        seen.add(code)
-        ccy = get(r, "currency") or get(r, "local currency") or get(r, "lc")
-        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu"), ccy.upper()))
-    return db.write("site", out, src, mode)
-
-
-def _read_gli(db, head, rows, src, mode, cycle, say):
-    c = _cols(head[0])
-    names = {"gli_code": "code", "description": "description", "network": "network", "pt": "pt", "pc": "pc",
-             "market": "market", "category": "category", "interspec_code": "interspec code",
-             "interspec_description": "interspec description"}
-    idx = {k: c.get(v, [None])[0] for k, v in names.items()}
-    if idx["interspec_description"] is None:        # long headers may be cut short
-        idx["interspec_description"] = next((c[k][0] for k in c if k.startswith("interspec desc")), None)
-    out = []
-    for r in [head[1], *rows]:
-        if not r:
-            continue
-        rec = tuple(_txt(r[i]) if i is not None and i < len(r) else "" for i in idx.values())
-        if rec[0] and not _is_total(rec[0]):
-            out.append(rec)
-    return db.write("gli", out, src, mode)
-
-
-def _read_five_key(db, head, rows, src, mode, cycle, say):
-    c = _cols(head[0])
-    col = lambda k: c.get(k, [None])[0]  # noqa: E731
-    npl = [i for k, v in c.items() if k.startswith("net productivity") for i in v]
-    pick = {"key": col("5 key") if col("5 key") is not None else 0, "gli_code": col("gli code"), "site_code": col("site code"),
-            "uom": col("uom"), "incoterm_code": col("incoterm code"), "oc": col("oc"), "description": col("description"),
-            "network": col("network"), "pt": col("pt"), "pc": col("pc"), "incoterm": col("incoterm"), "buyer": col("buyer"),
-            "net_productivity_l1": npl[0] if npl else None, "net_productivity_l2": npl[1] if len(npl) > 1 else None,
-            "bu": col("bu"), "country": col("country"), "site": col("site"), "supplier": col("supplier"),
-            "gli_classification": col("gli classification")}
-    buyers: dict[str, str] = {}
-    out = []
-    names = list(pick)
-    bi = names.index("buyer")
-    for r in [head[1], *rows]:
-        if not r:
-            continue
-        rec = [_txt(r[i]) if i is not None and i < len(r) else "" for i in pick.values()]
-        if not rec[0] or _is_total(rec[0]):
-            continue
-        if rec[bi]:   # people's e-mail addresses are not stored: a stable label per buyer instead
-            rec[bi] = buyers.setdefault(rec[bi], f"Buyer {len(buyers) + 1}")
-        out.append(tuple(rec))
-    if buyers:
-        say(f"{src}: {len(buyers)} buyers stored as 'Buyer 1' … 'Buyer {len(buyers)}' (no e-mail addresses kept).")
-    n = db.write("five_key", out, src, mode)
-    # the masters this file implies: add the sites and GLIs that are not there yet
-    f = {k: names.index(k) for k in names}
-    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]], "") for r in out]
-    glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]
-    ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)
-    if ns or ng:
-        say(f"{src}: added {ns:,} new sites to the Site master and {ng:,} new GLIs to the GLI / FG master.")
-    return n
-
-
-def _read_volume(db, head, rows, src, mode, cycle, say):
-    """Forecast volume per 5 Key and quarter (year columns are ignored); zero quarters are not stored."""
-    in_file = cycle_name(head[0][0]) if head[0] and _norm(head[0][0]).endswith("cycle") else None
-    if cycle and in_file and in_file != cycle:
-        raise LoadError(f"{src} holds forecast volume for {in_file}, but the current cycle is {cycle}. Load the {cycle} volume file.")
-    cycle = _need_cycle(cycle or in_file, "Forecast volume")
-    on_h0 = any(re.fullmatch(r"q[1-4] fy\\d\\d", _norm(x)) for x in head[0])
-    qrow = head[0] if on_h0 else head[1]
-    cols = [(i, quarter(q)) for i, q in enumerate(qrow) if i and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
-    out, seen = [], set()
-    for r in ([head[1]] if on_h0 else []) + list(rows):
-        if not r or not _txt(r[0]) or _is_total(r[0]) or _norm(r[0]) in ("5 key", "key"):
-            continue
-        k = _txt(r[0])
-        seen.add(k)
-        for i, q in cols:
-            v = _num(r[i]) if i < len(r) else 0.0
-            if v:
-                out.append((cycle, k, q, v))
-    if mode != "full":   # keys in the file with only zeros still clear their old volume
-        _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})
-    return db.write("volume", out, src, mode, cycle)
-
-
-SNAPSHOT_TITLE = "{cycle} Cycle | Snapshot"
-SNAPSHOT_MEASURES = {"forecast price oc": "price_oc", "price oc": "price_oc", "forecast price": "price_oc", "price": "price_oc",
-                     "forecast volume": "volume", "volume": "volume"}
-
-
-def _read_snapshot(db, head, rows, src, mode, cycle, say):
-    """Previous cycle snapshot: the final forecast price (order currency) and volume per 5 Key and quarter of an earlier
-    cycle. Layout (like Actuals):
-
-        row 1   'Aug 26 Cycle | Snapshot'   'Forecast price (OC)' over its quarters   'Forecast volume' over its quarters
-        row 2   '5 Key'                      Q1 FY27  Q2 FY27 ...                      Q1 FY27  Q2 FY27 ...
-        row 3+  one row per 5 Key
-
-    The file names its own cycle, which must be before the current cycle. Empty and zero cells are not stored. A file
-    always replaces that cycle's whole snapshot."""
-    snap = cycle_name(head[0][0]) if head[0] else ""
-    if not re.fullmatch(r"[A-Z][a-z]{2}-\\d{2}", snap or "") or _ckey(snap) == (0, 0):
-        raise LoadError(f"{src}: the first cell must name the snapshot's cycle, e.g. 'Aug 26 Cycle | Snapshot'.")
-    if cycle and _ckey(snap) >= _ckey(cycle):
-        raise LoadError(f"{src} is a snapshot of {snap}, but the current cycle is {cycle}: a snapshot must be of an earlier "
-                        "cycle.")
-    cur, cols = "", []
-    for i, (m, q) in enumerate(zip(head[0], head[1])):
-        if i == 0:
-            continue
-        cur = SNAPSHOT_MEASURES.get(_norm(m), cur) if _norm(m) else cur
-        if cur and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):
-            cols.append((i, cur, quarter(q)))
-    if not any(m == "price_oc" for _, m, _ in cols):
-        raise LoadError(f"{src}: no 'Forecast price (OC)' columns found in the snapshot.")
-    out = []
-    for r in rows:
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        by_q: dict[str, dict] = {}
-        for i, m, q in cols:
-            v = _num(r[i]) if i < len(r) else 0.0
-            if v:
-                by_q.setdefault(q, {})[m] = v
-        for q, d in sorted(by_q.items(), key=lambda x: _qkey(x[0])):
-            if d.get("price_oc"):
-                out.append((snap, _txt(r[0]), q, d["price_oc"], d.get("volume", 0.0)))
-    db.decision = f"snapshot of {snap}, replaced"
-    return db.write("snapshot", out, src, "full", snap)
-
-
-def snapshot_cycles(db: MasterDB) -> list[str]:
-    return sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}, key=_ckey)
-
-
-def _read_actuals(db, head, rows, src, mode, cycle, say):
-    cycle = _need_cycle(cycle, "Actuals")
-    measures = {"volume": "volume", "oc price": "oc_price", "oc spend": "oc_spend", "eur price": "eur_price",
-                "eur spend": "eur_spend"}
-    cur, cols = "", []
-    for i, (m, q) in enumerate(zip(head[0], head[1])):
-        cur = _norm(m) or cur
-        if i and cur in measures:
-            cols.append((i, measures[cur], quarter(q)))
-    qs = sorted({q for _, _, q in cols}, key=_qkey)
-    out, seen = [], set()
-    for r in rows:
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        k = _txt(r[0])
-        seen.add(k)
-        by_q: dict[str, dict] = {}
-        for i, m, q in cols:
-            v = _num(r[i]) if i < len(r) else 0.0
-            if v:
-                by_q.setdefault(q, {})[m] = v
-        for q in qs:
-            d = by_q.get(q)
-            if d:
-                out.append((cycle, k, q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),
-                            d.get("eur_price", 0.0), d.get("eur_spend", 0.0)))
-    if mode != "full":   # keys in the file with only zeros still clear their old values
-        _clear_keys(db, "actuals", cycle, seen - {r[1] for r in out})
-    return db.write("actuals", out, src, mode, cycle)
-
-
-def _clear_keys(db: MasterDB, name: str, cycle: str, keys: set[str]) -> None:
-    if not keys:
-        return
-    with db.tx() as s:
-        s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")
-        s.ex("DELETE FROM md_inc")
-        s.insert("md_inc", ["k"], [(k,) for k in keys])
-        s.ex(f"DELETE FROM md_{name} WHERE cycle = ? AND key IN (SELECT k FROM md_inc)", (cycle,))
-
-
-def _read_cpe(db, head, rows, src, mode, cycle, say):
-    in_file = cycle_name(head[0][0]) if head[0] and _txt(head[0][0]) else None
-    if cycle and in_file and in_file != cycle:
-        raise LoadError(f"{src} holds CPE prices for {in_file}, but the current cycle is {cycle}. Load the {cycle} CPE file.")
-    cycle = _need_cycle(cycle or in_file, "CPE")
-    cols = [(i, quarter(q)) for i, q in enumerate(head[1]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]
-    out, seen = [], set()
-    for r in rows:
-        if not r or not _txt(r[0]) or _is_total(r[0]):
-            continue
-        seen.add(_txt(r[0]))
-        for i, q in cols:
-            v = _num(r[i]) if i < len(r) else 0.0
-            if v:
-                out.append((cycle, _txt(r[0]), q, v))
-    if mode != "full":
-        _clear_keys(db, "cpe", cycle, seen - {r[1] for r in out})
-    return db.write("cpe", out, src, mode, cycle)
-
-
-def _read_fx_currency(db, head, rows, src, mode, cycle, say):
-    """Rates per currency: one row per cycle x currency x rate type (AVG EUR, END EUR, AVG USD, END USD), one column
-    per quarter (year columns are ignored). Only the rows of the cycle being loaded are read."""
-    qcols = [(i, quarter(h)) for i, h in enumerate(head[0]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(h))]
-    found: list[str] = []
-    out = []
-    for r in [head[1], *rows]:
-        if not r or len(r) < 3 or not _txt(r[0]) or not _txt(r[1]):
-            continue
-        c = cycle_name(r[0])
-        if c not in found:
-            found.append(c)
-        rt = RATE_TYPES.get(_norm(r[2]))
-        if rt is None or c != cycle:
-            continue
-        out += [(c, _txt(r[1]).upper(), rt, q, _num(r[i]) if i < len(r) else 0.0) for i, q in qcols]
-    if not cycle:
-        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")
-    if not out:
-        raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")
-    return db.write("fx_currency", out, src, "full", cycle)
-
-
-def _div(a: float, b: float) -> float:
-    return a / b if b else 0.0
-
-
-def calc_fx_key(db: MasterDB, cycle: str) -> int:
-    """Exchange rates at 5 Key for one cycle, from the currency rates and each key's OC and LC (formulas in the
-    module docstring). Replaces the cycle's rates at 5 Key. Returns the number of keys."""
-    from app.currencies import currency_of
-    rates: dict[tuple[str, str], dict[str, float]] = {}
-    for ccy, rt, q, v in db._q("SELECT currency, rate_type, quarter, rate FROM md_fx_currency WHERE cycle = ?", (cycle,)):
-        rates.setdefault((ccy, rt), {})[q] = v or 0.0
-    qs = sorted({q for d in rates.values() for q in d}, key=_qkey)
-    rate = lambda ccy, rt, q: rates.get((ccy, rt), {}).get(q, 0.0)  # noqa: E731
-    keys = db._q("SELECT k.key, k.oc, s.currency, COALESCE(NULLIF(s.country, ''), k.country) "
-                 "FROM md_five_key k LEFT JOIN md_site s ON s.site_code = k.site_code")
-    pairs: dict[tuple[str, str], dict[str, str]] = {}
-    sets: list[tuple] = []
-    rows = []
-    for key, oc, site_ccy, country in keys:
-        oc = (oc or "").upper()
-        lc = (site_ccy or "").upper() or currency_of(country) or oc
-        ids = pairs.get((oc, lc))
-        if ids is None:
-            vecs = {
-                "end_rate_to_lc": [1.0 if oc == lc else _div(rate(lc, "END EUR", q), rate(oc, "END EUR", q)) for q in qs],
-                "lc_to_eur": [_div(1.0, rate(lc, "AVG EUR", q)) for q in qs],
-                "oc_to_eur_no_triangulation": [_div(1.0, rate(oc, "AVG EUR", q)) for q in qs],
-            }
-            vecs["oc_to_eur"] = [a * b for a, b in zip(vecs["end_rate_to_lc"], vecs["lc_to_eur"])]
-            ids = {}
-            for col, vec in vecs.items():
-                sid = f"{cycle}:{col}:{hashlib.sha1(repr(tuple(round(x, 12) for x in vec)).encode()).hexdigest()[:12]}"
-                ids[col] = sid
-                sets += [(sid, col, cycle, q, v) for q, v in zip(qs, vec)]
-            pairs[(oc, lc)] = ids
-        rows.append((cycle, key, ids["oc_to_eur"], ids["oc_to_eur_no_triangulation"], ids["lc_to_eur"], ids["end_rate_to_lc"]))
-    with db.tx() as s:
-        s.ex("DELETE FROM md_fx_rates WHERE cycle = ?", (cycle,))
-    db.add_rate_sets(sets)
-    db.write("fx_key", rows, "calculated from the exchange rates", "full", cycle)
-    return len(rows)
-
-
-def recalc_fx(db: MasterDB, say=print) -> None:
-    """Recalculates the rates at 5 Key for every cycle that has currency rates."""
-    for c in sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}, key=_ckey):
-        t0 = time.time()
-        n = calc_fx_key(db, c)
-        say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")
-
-
-ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "snapshot", "fx_currency"]
-READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,
-           "cpe": _read_cpe, "volume": _read_volume, "snapshot": _read_snapshot, "fx_currency": _read_fx_currency}
-FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key
-
-
-def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape
-    return load_file(db, filename, path, mode, cycle, say)
-
-
-# ---------- downloads ----------
-def to_csv_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
-    import csv
-    buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=db.columns(name, cycle), extrasaction="ignore", lineterminator="\\n")
-    w.writeheader()
-    for r in db.iter_rows(name, cycle):
-        w.writerow(r)
-    return ("﻿" + buf.getvalue()).encode("utf-8")
-
-
-def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
-    from openpyxl import Workbook
-    wb = Workbook(write_only=True)
-    ws = wb.create_sheet(name)
-    cols = db.columns(name, cycle)
-    ws.append(cols)
-    for r in db.iter_rows(name, cycle):
-        ws.append([r.get(c) for c in cols])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-`,s=`"""Keeps the big calculation from slowing the app, and from being repeated after every restart.
-
-- The calculation runs in a separate worker process (\`calculate\`): Python runs one thing at a time inside a process, so a
-  calculation of several minutes in the app's own process made every screen wait behind it. The worker is started once and
-  fresh for each calculation, so its memory (gigabytes on a large data set) is given back; it stops when the app stops. MCB_CALC_PROCESS=0 runs it in the app's process (tests).
-- Results are saved to disk (\`Saved\`): the calculated figures and the comparisons the screens asked for, each under a
-  fingerprint of the inputs and of the calculation code. At start-up the saved figures are shown at once; when the inputs or
-  the code changed since, they are recalculated in the background (the screens say so) and saved again.
-  On Windows the files go to %LOCALAPPDATA% (not a synced folder such as OneDrive); elsewhere to .workspace/results.
-"""
-
-from __future__ import annotations
-
-import hashlib
-import os
-import pickle
-import threading
-import time
-import zlib
-from pathlib import Path
-
-import pandas as pd
-
-_pool = None
-_pool_lock = threading.Lock()
-KEEP_FRAMES = 6
-CODE = [Path(__file__).resolve().parents[1] / p for p in ("engine", "app/service.py", "app/from_master.py")]
-
-
-# ---------- the worker process ----------
-def _watch_parent(pid: int) -> None:
-    """In the worker: stop when the app stops (it is not always told, e.g. when the window is closed)."""
-    def run():
-        if os.name == "nt":
-            import ctypes
-            k = ctypes.windll.kernel32
-            h = k.OpenProcess(0x00100000, False, pid)       # SYNCHRONIZE
-            if h:
-                k.WaitForSingleObject(h, 0xFFFFFFFF)       # until the app's process ends
-            os._exit(0)
-        while True:
-            time.sleep(2)
-            if os.getppid() != pid:
-                os._exit(0)
-    threading.Thread(target=run, daemon=True).start()
-
-
-def _run_model(files: dict[str, bytes]) -> pd.DataFrame:
-    from app import service
-    return service.run_model(service.read_model_inputs(files))
-
-
-def calculate(files: dict[str, bytes]) -> pd.DataFrame:
-    """The calculation on these inputs (table name -> CSV bytes), in the worker process when it is switched on."""
-    if os.environ.get("MCB_CALC_PROCESS", "1") == "0":
-        return _run_model(files)
-    global _pool
-    from concurrent.futures import ProcessPoolExecutor
-    from concurrent.futures.process import BrokenProcessPool
-    import multiprocessing as mp
-    with _pool_lock:
-        if _pool is None:
-            _pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"), max_tasks_per_child=1,
-                                        initializer=_watch_parent, initargs=(os.getpid(),))   # a new worker each time:
-                                                                                              # its memory is given back
-        pool = _pool
-    try:
-        return pool.submit(_run_model, files).result()
-    except BrokenProcessPool:          # the worker died (e.g. out of memory): start a new one next time, run here now
-        with _pool_lock:
-            _pool = None
-        print("The calculation worker stopped; calculating in the app instead.", flush=True)
-        return _run_model(files)
-
-
-# ---------- saved results ----------
-def default_dir(workspace: Path) -> Path:
-    base = os.environ.get("LOCALAPPDATA")
-    return Path(base) / "MaterialCostPlanning" / "results" if os.name == "nt" and base else workspace / "results"
-
-
-def _code_hash() -> str:
-    h = hashlib.blake2b(digest_size=8)
-    for p in CODE:
-        for f in sorted(p.rglob("*.py")) if p.is_dir() else [p]:
-            h.update(f.read_bytes())
-    return h.hexdigest()
-
-
-def fingerprint(files: dict[str, bytes], extra: str = "") -> str:
-    h = hashlib.blake2b(digest_size=16)
-    h.update(_code_hash().encode())
-    for n in sorted(files):
-        h.update(n.encode())
-        h.update(files[n])
-    h.update(extra.encode())
-    return h.hexdigest()
-
-
-class Saved:
-    def __init__(self, folder: Path):
-        self.dir = folder
-
-    def _write(self, path: Path, obj) -> None:
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            with open(tmp, "wb") as f:     # compressed: about a tenth of the size, under a second
-                f.write(zlib.compress(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), 1))
-            os.replace(tmp, path)
-        except Exception as e:  # noqa: BLE001  (saving is a speed-up only)
-            print(f"Could not save results: {e}", flush=True)
-
-    def _read(self, path: Path):
-        try:
-            with open(path, "rb") as f:
-                return pickle.loads(zlib.decompress(f.read()))
-        except Exception:  # noqa: BLE001  (missing, partly written or from an older version: calculate again)
-            return None
-
-    # the figures: one file, the latest
-    def save_figures(self, fp: str, rows: pd.DataFrame, source: str, is_demo: bool) -> None:
-        self._write(self.dir / "figures.pkl", {"fp": fp, "rows": rows, "source": source, "is_demo": is_demo})
-        for f in self.dir.glob("frame-*.pkl"):          # comparisons of older figures
-            if not f.name.startswith(f"frame-{fp[:12]}-"):
-                f.unlink(missing_ok=True)
-
-    def figures(self) -> dict | None:
-        d = self._read(self.dir / "figures.pkl")
-        return d if isinstance(d, dict) and {"fp", "rows"} <= set(d) else None
-
-    # the comparisons the screens asked for, per figures
-    def _frame_path(self, fp: str, key: tuple) -> Path:
-        k = hashlib.blake2b(repr(key).encode(), digest_size=6).hexdigest()
-        return self.dir / f"frame-{fp[:12]}-{k}.pkl"
-
-    def frame(self, fp: str, key: tuple) -> pd.DataFrame | None:
-        p = self._frame_path(fp, key)
-        return self._read(p) if p.exists() else None
-
-    def save_frame(self, fp: str, key: tuple, df: pd.DataFrame) -> None:
-        self._write(self._frame_path(fp, key), df)
-        old = sorted(self.dir.glob("frame-*.pkl"), key=lambda f: f.stat().st_mtime)[:-KEEP_FRAMES]
-        for f in old:
-            f.unlink(missing_ok=True)
-`,c=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP
-server. The FastAPI routes in app/main.py call the same Workspace methods."""
-
-from __future__ import annotations
-
-import json
-
-from app import service
-from app.workspace import Denied, MemoryStore, Workspace
-
-_ws: dict = {}
-
-
-def ws() -> Workspace:
-    if "w" not in _ws:
-        _ws["w"] = Workspace(MemoryStore())
-    return _ws["w"]
-
-
-def call(op: str, args_json: str) -> str:
-    a = json.loads(args_json or "{}")
-    user, role = a.pop("user", "unknown"), a.pop("role", "viewer")
-    w = ws()
-    try:
-        if op == "meta":
-            out = w.dataset().meta()
-        elif op == "lines":
-            out = w.dataset().lines(a["mode"], a["current"], a.get("base"))
-        elif op == "agg":
-            kw = {k: a.get(k) for k in ("quarters", "filters", "by", "metric", "top", "cap")}
-            out = w.dataset().agg(a.get("mode", "coc"), a["current"], a.get("base") if a.get("mode", "coc") == "coc" else None, **kw)
-        elif op == "workspace":
-            out = w.info()
-        elif op == "tables":
-            out = w.table_list()
-        elif op == "table":
-            out = w.table_rows(a["name"], a.get("cycle"))
-        elif op == "csv":
-            df = w._table(a["name"])
-            if a.get("cycle") and "cycle" in df.columns and a["name"] != "cycles":
-                df = df[df["cycle"] == a["cycle"]]
-            out = df.to_csv(index=False)
-        elif op == "preview":
-            out = w.preview(a["name"], a["filename"], a["text"].encode("utf-8"), user, role)
-        elif op == "accept":
-            out = w.accept(a["id"], user, role)
-        elif op == "discard":
-            w.discard(a["id"])
-            out = {"ok": True}
-        elif op == "upsert":
-            out = w.upsert_many(a["name"], a.get("rows") or [a["row"]], a.get("reason", ""), user, role)
-        elif op == "delete":
-            out = w.delete_row(a["name"], a["row"], a.get("reason", ""), user, role)
-        elif op == "flags":
-            out = w.flags(a["cycle"])
-        elif op == "act":
-            out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))
-        elif op == "audit":
-            out = w.audit()
-        elif op == "reset":
-            _ws.clear()
-            out = ws().dataset().meta()
-        else:
-            raise service.DataError(f"Unknown operation '{op}'.")
-        return json.dumps({"ok": True, "data": out}, default=str)
-    except Denied as e:
-        return json.dumps({"ok": False, "status": 403, "error": str(e)})
-    except service.DataError as e:
-        return json.dumps({"ok": False, "status": 400, "error": str(e)})
-`,l=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.
-
-A dataset is either
-  * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine
-    (04.02) + price validation run here, then the impact modules; or
-  * engine-ready rows: one CSV with the impacts.py input columns (forecast price already computed elsewhere).
-"""
-
-from __future__ import annotations
-
-import io
-import re
-import threading
-import zipfile
-from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
-
-from engine import impacts, nmci_breakdown, pipeline
-from engine.embedded import embedded_key
-
-ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency", "buyer"]
-# buyer: not a calculation input; added to the results per 5 Key from the Data screen (Workspace._run), else "Unassigned"
-REQUIRED = [
-    "cycle", "key", "quarter", "actualised", "last_actualised",
-    "actual_price", "actual_volume", "actual_spend", "forecast_price", "forecast_volume",
-    "display_fx", "fx", "avg_eur_rate_lc", "oc_eq_lc",
-    "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "price_validation",
-    "churn_coc", "churn_yoy", "wap_price",
-]
-BOOLS = ["actualised", "last_actualised", "oc_eq_lc", "churn_coc", "churn_yoy"]
-NUMERIC = [c for c in REQUIRED if c not in ("cycle", "key", "quarter", *BOOLS)]
-TRACE_STR = ["price_source"]
-TRACE_NUM = ["forecast_price_rmpm", "final_net_index", "embedded_factor", "forecast_price", "prev_price_oc",
-             "coc_movement", "qoq_movement", "nmci_pre_validation"]
-TRACE_BOOL = ["coc_outlier", "nmci_outlier", "approved"]
-MODES = ("coc", "yoy", "qoq")
-ID_COLS = {c: str for c in [
-    "cycle", "key", "quarter", "currency", "table", "group", "category", "country", "market", "source", "month",
-    "embedded_key", "pam_key", "country_code", "supplier_code", "muc",
-    "purchase_commodity", "oc", "lc", "creation_date", "classification", "eu_segment", "type", "material_code",
-    "cycle_month", "gli_type", "uom", "payment_term", "supplier", "site", "material", "segregation_cycle",
-    "segregation_basis", "new_gli_after"]}
-
-DEMO_DIR = Path(__file__).resolve().parents[2] / "samples" / "beverages"
-
-
-class DataError(ValueError):
-    pass
-
-
-def _to_bool(s: pd.Series) -> pd.Series:
-    if s.dtype == bool:
-        return s
-    return s.astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y", "t"])
-
-
-def _cycle_sort_key(name: str, order: int):
-    for fmt, rx in (("%b-%y", r"^[A-Za-z]{3}-\\d{2}"), ("%Y-%m", r"^\\d{4}-\\d{2}")):
-        m = re.match(rx, str(name))
-        if m:
-            try:
-                return (0, datetime.strptime(m.group(0), fmt), order)
-            except ValueError:
-                pass
-    return (1, datetime.min, order)
-
-
-def _read(raw: bytes, name: str) -> pd.DataFrame:
-    try:
-        return pd.read_csv(io.BytesIO(raw), dtype=dict(ID_COLS), encoding="utf-8-sig", keep_default_na=False, na_values=[""])
-    except Exception as e:  # noqa: BLE001
-        raise DataError(f"{name}: could not read as CSV ({e})") from e
-
-
-# ---------- model inputs ----------
-
-def read_model_inputs(files: dict[str, bytes]) -> dict[str, pd.DataFrame]:
-    tables = {}
-    for name, cols in pipeline.INPUTS.items():
-        raw = files.get(name)
-        if raw is None:
-            raise DataError(f"Missing file: {name}.csv")
-        df = _read(raw, f"{name}.csv")
-        df.columns = [c.strip().lower() for c in df.columns]
-        missing = [c for c in cols if c not in df.columns]
-        if missing:
-            raise DataError(f"{name}.csv is missing columns: {', '.join(missing)}")
-        if "quarter" in df.columns and len(df):
-            bad = ~df["quarter"].astype(str).str.match(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", case=False)
-            if bad.any():
-                raise DataError(f"{name}.csv row {int(bad.idxmax()) + 2}: quarter must look like FY26-Q1.")
-        tables[name] = df
-    for name, cols in pipeline.OPTIONAL.items():          # optional tables: used when present
-        raw = files.get(name)
-        if raw is None:
-            continue
-        df = _read(raw, f"{name}.csv")
-        df.columns = [c.strip().lower() for c in df.columns]
-        missing = [c for c in cols if c not in df.columns]
-        if missing:
-            raise DataError(f"{name}.csv is missing columns: {', '.join(missing)}")
-        tables[name] = df
-    dup = tables["keys"]["key"].duplicated()
-    if dup.any():
-        raise DataError(f"keys.csv row {int(dup.idxmax()) + 2}: duplicate key {tables['keys']['key'][dup].iloc[0]}.")
-    unknown = set(tables["actuals"]["key"]) - set(tables["keys"]["key"])
-    if unknown:
-        raise DataError(f"actuals.csv has {len(unknown)} key(s) not in keys.csv, e.g. {sorted(unknown)[0]}.")
-    return tables
-
-
-def run_model(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    try:
-        return pipeline.run(tables)
-    except Exception as e:  # noqa: BLE001
-        raise DataError(f"The model could not run on these inputs: {e}") from e
-
-
-def files_from_zip(raw: bytes) -> dict[str, bytes]:
-    try:
-        z = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile as e:
-        raise DataError("The file is not a valid .zip.") from e
-    out = {}
-    for info in z.infolist():
-        if info.is_dir() or not info.filename.lower().endswith(".csv") or "__macosx" in info.filename.lower():
-            continue
-        out[Path(info.filename).stem.lower()] = z.read(info)
-    return out
-
-
-# ---------- engine-ready rows ----------
-
-def parse_rows(raw: bytes) -> pd.DataFrame:
-    df = _read(raw, "file")
-    df.columns = [c.strip().lower() for c in df.columns]
-    missing = [c for c in REQUIRED if c not in df.columns]
-    if missing:
-        raise DataError("Missing columns: " + ", ".join(missing))
-    if df.empty:
-        raise DataError("The file has a header but no data rows.")
-    for c in NUMERIC:
-        num = pd.to_numeric(df[c], errors="coerce")
-        bad = num.isna() & df[c].notna()
-        if bad.any():
-            raise DataError(f"Row {int(bad.idxmax()) + 2}: '{c}' is not a number.")
-        df[c] = num.fillna(0.0)
-    for c in BOOLS:
-        df[c] = _to_bool(df[c])
-    bad_q = ~df["quarter"].astype(str).str.match(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", case=False)
-    if bad_q.any():
-        raise DataError(f"Row {int(bad_q.idxmax()) + 2}: quarter must look like FY27-Q1.")
-    dup = df.duplicated(["cycle", "key", "quarter"])
-    if dup.any():
-        raise DataError(f"Row {int(dup.idxmax()) + 2}: duplicate cycle × key × quarter.")
-    return df
-
-
-def _plain(df: pd.DataFrame) -> pd.DataFrame:
-    """Category columns back to plain text, for the calculations that compare and merge them."""
-    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
-    return df.astype({c: object for c in cat}) if cat else df
-
-
-def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
-    df = rows.copy(deep=False)
-    for c in ATTRS:
-        if c not in df.columns:
-            df[c] = "Unassigned"
-        elif isinstance(df[c].dtype, pd.CategoricalDtype):      # kept compact (see engine/pipeline._compact)
-            col = df[c].cat.rename_categories(lambda v: v if v not in ("", "nan") else "Unassigned") if df[c].cat.categories.isin(["", "nan"]).any() and "Unassigned" not in df[c].cat.categories else df[c]
-            df[c] = col.cat.add_categories("Unassigned").fillna("Unassigned") if col.isna().any() and "Unassigned" not in col.cat.categories else col.fillna("Unassigned") if col.isna().any() else col
-        else:
-            df[c] = df[c].fillna("Unassigned").astype(str)
-    for c in TRACE_STR:
-        if c not in df.columns:
-            df[c] = ""
-        elif isinstance(df[c].dtype, pd.CategoricalDtype):
-            if df[c].isna().any():          # rows of a snapshot cycle have no trail
-                col = df[c] if "" in df[c].cat.categories else df[c].cat.add_categories("")
-                df[c] = col.fillna("")
-        else:
-            df[c] = df[c].fillna("").astype(str)
-    for c in TRACE_NUM:
-        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0) if c in df.columns else 0.0
-    for c in TRACE_BOOL:
-        df[c] = _to_bool(df[c]) if c in df.columns else False
-    return df
-
-
-@dataclass
-class Dataset:
-    rows: pd.DataFrame
-    source: str
-    is_demo: bool
-    model_run: bool
-    loaded_at: datetime = field(default_factory=datetime.now)
-
-    def __post_init__(self):
-        self.rows = _normalise(self.rows)
-
-    @property
-    def cycles(self) -> list[str]:
-        seen = list(dict.fromkeys(self.rows["cycle"]))
-        return sorted(seen, key=lambda c: _cycle_sort_key(c, seen.index(c)))
-
-    @property
-    def snapshot_cycles(self) -> list[str]:
-        """Loaded previous cycle snapshots: a base for cycle on cycle, never the current cycle (they have no impacts)."""
-        if "snapshot_cycle" not in self.rows.columns:
-            return []
-        s = self.rows["snapshot_cycle"].fillna(False).astype(bool)
-        return [c for c in self.cycles if c in set(self.rows.loc[s, "cycle"].astype(str))]
-
-    @property
-    def quarters(self) -> list[str]:
-        return sorted(self.rows["quarter"].unique(), key=impacts.quarter_index)
-
-    def meta(self) -> dict:
-        r = self.rows
-        return {
-            "source": self.source,
-            "is_demo": self.is_demo,
-            "model_run": self.model_run,
-            "loaded_at": self.loaded_at.isoformat(timespec="seconds"),
-            "row_count": int(len(r)),
-            "key_count": int(r["key"].nunique()),
-            "cycles": self.cycles,
-            "snapshot_cycles": self.snapshot_cycles,
-            "quarters": self.quarters,
-            "dimensions": {a: sorted(r[a].unique().tolist()) for a in ATTRS},
-            "actualised": {c: sorted(r[(r.cycle == c) & r.actualised]["quarter"].unique(), key=impacts.quarter_index)
-                           for c in self.cycles},
-        }
-
-    def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
-        """The comparison's lines (key x quarter) as a table, kept until the data changes."""
-        k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
-        used = self.__dict__.setdefault("used", [])      # redone in the background after the next recalculation
-        if k[2:] not in used:
-            used.append(k[2:])
-        if k in _cache:
-            return _cache[k]
-        with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once
-            if k not in _cache:
-                fp, saved = getattr(self, "fingerprint", None), getattr(self, "saved", None)
-                df = saved.frame(fp, k[2:]) if fp and saved else None
-                if df is None:
-                    df = _run(self, mode, current, base)
-                    if fp and saved:
-                        saved.save_frame(fp, k[2:], df)
-                if len(_cache) > 16:
-                    _cache.clear()
-                    _frame_locks.clear()
-                _cache[k] = df
-        return _cache[k]
-
-    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:
-        return self.frame(mode, current, base).replace({np.nan: None}).to_dict(orient="records")
-
-    def agg(self, mode: str, current: str, base: str | None, **kw) -> dict:
-        return aggregate(self.frame(mode, current, base), **kw)
-
-
-_cache: dict[tuple, pd.DataFrame] = {}
-_frame_locks: dict[tuple, threading.Lock] = {}
-
-# ---------- totals for the screens (the browser never gets every line of a large dataset) ----------
-SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",
-        "base_volume", "cur_volume", *nmci_breakdown.COLS]
-EX_KINDS = ["limits", "missing", "jump", "unexplained"]
-GROUP_BY = {*ATTRS, "key", "quarter"}
-JUMP = 0.15
-
-
-def _exceptions(L: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """What needs attention on each line (as the Home page shows it): the kind, its amount and the price move."""
-    bp, cp = L["base_price"].astype(float), L["cur_price"].astype(float)
-    move = pd.Series(np.divide(cp, bp, out=np.full(len(L), np.nan), where=bp.to_numpy() != 0) - 1, index=L.index)
-    act = L["actualised"].fillna(False).astype(bool)
-    lim = L["validation"] == 1
-    miss = ~lim & ~act & (L["price_source"] == "Missing Price") & (L["cur_volume"] > 0)
-    jump = ~lim & ~miss & ~act & move.notna() & (L["cur_spend"] > 0) & (move.abs() > JUMP)
-    unex = ~lim & ~miss & ~jump & L["cause"].notna() & (L["unexplained"].abs() >= 0.5)
-    kind = pd.Series(np.select([lim, miss, jump, unex], EX_KINDS, ""), index=L.index)
-    amt = np.select([lim, miss, jump, unex], [L["excluded_spend"], -L["base_spend"], -L["price"], -L["unexplained"]], 0.0)
-    return kind, pd.Series(np.abs(amt), index=L.index), move
-
-
-def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[str, list[str]] | None = None,
-              by: list[str] | None = None, metric: str | None = None, top: int | None = None,
-              cap: int | None = None) -> dict:
-    """Lines added up by \`by\` (attributes, key, quarter), for the chosen quarters and filters. Rows look like lines:
-    the grouped attributes are filled, the others blank; money and volumes are sums, prices EUR per unit. Each row
-    also counts what needs attention (ex_<kind>_keys, ex_<kind>_amt, ex_jump_move). \`top\` keeps the largest rows
-    by |metric| (change or a driver, as an effect on spend). With \`cap\`, a grouping by key that would give more rows
-    falls back to the other attributes (keys_omitted)."""
-    by = [b for b in (by or []) if b in GROUP_BY]
-    m = pd.Series(True, index=L.index)
-    if quarters:
-        m &= L["quarter"].isin(quarters)
-    for d, vals in (filters or {}).items():
-        if vals and d in GROUP_BY:
-            m &= L[d].isin(vals)
-    L = L[m]
-    if {"key", "quarter"} <= set(by):          # one row per line already: the lines themselves, with all their detail
-        rows = L if not cap else L.head(cap)
-        return {"rows": rows.replace({np.nan: None}).to_dict(orient="records"), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}
-    omitted = False
-    if cap and "key" in by and L.groupby([b for b in by if b != "quarter"] or ["key"], observed=True).ngroups > cap:
-        by, omitted = [b for b in by if b != "key"], True
-    sums = [c for c in SUMS if c in L.columns]
-    kind, amt, move = _exceptions(L)
-    W = L[list(dict.fromkeys([*by, "key", *sums]))].copy()
-    W["n"] = 1
-    W["flagged"] = L["cause"].notna().astype(int)
-    W["actual_spend"] = L["cur_spend"].where(L["actualised"].fillna(False).astype(bool), 0.0)
-    for k in EX_KINDS:
-        W[f"ex_{k}_amt"] = amt.where(kind == k, 0.0)
-    W["_kind"], W["_move"] = kind, move.where(kind == "jump")
-    keys = by or ["_all"]
-    if not by:
-        W["_all"] = ""
-    g = W.groupby(keys, sort=False, observed=True)
-    out = g[[*sums, "n", "flagged", "actual_spend", *[f"ex_{k}_amt" for k in EX_KINDS]]].sum()
-    for k in EX_KINDS:
-        hit = W[W["_kind"] == k]
-        out[f"ex_{k}_keys"] = (hit.groupby(keys, sort=False, observed=True)["key"].nunique().reindex(out.index).fillna(0).astype(int)
-                               if len(hit) else 0)
-    jm = W.dropna(subset=["_move"])
-    out["ex_jump_move"] = jm.loc[jm.groupby(keys, sort=False, observed=True)["_move"].apply(lambda s: s.abs().idxmax())].set_index(keys)["_move"] if len(jm) else np.nan
-    out = out.reset_index()
-    total = len(out)
-    if metric and top:
-        eff = out["cur_spend"] - out["base_spend"] if metric == "change" else -out[metric]
-        out = out.loc[eff.abs().sort_values(ascending=False).index[:top]]
-    out["base_price"] = np.divide(out["base_spend"], out["base_volume"], out=np.zeros(len(out)), where=out["base_volume"].to_numpy() != 0)
-    out["cur_price"] = np.divide(out["cur_spend"], out["cur_volume"], out=np.zeros(len(out)), where=out["cur_volume"].to_numpy() != 0)
-    for d in ATTRS:
-        if d not in by:
-            out[d] = ""
-    if "key" not in by:
-        out["key"] = out[by].astype(str).agg(" · ".join, axis=1) if by else "Total"
-    if "quarter" not in by:
-        out["quarter"] = ""
-    out = out.drop(columns=["_all"], errors="ignore")
-    out["ex_jump_move"] = out["ex_jump_move"].astype(float)
-    return {"rows": out.replace({np.nan: None}).to_dict(orient="records"), "total": total, "keys_omitted": omitted, "by": by}
-
-
-def _causes(out: pd.DataFrame) -> list[str | None]:
-    res = []
-    for u, v, ch, b, c in zip(out["unexplained"], out["validation"], out["churn"].fillna(False), out["base_spend"], out["cur_spend"]):
-        if v == 1:
-            res.append("Excluded by price validation")
-        elif abs(u) < 0.5:
-            res.append(None)
-        elif ch:
-            res.append("Code churn")
-        elif b == 0 and c != 0:
-            res.append("New key")
-        elif c == 0 and b != 0:
-            res.append("Discontinued key")
-        else:
-            res.append("Actual spend ≠ price × volume")
-    return res
-
-
-def _breakdown(ds: Dataset, mode: str, cur: pd.DataFrame, base: str | None, lines: pd.DataFrame) -> pd.DataFrame:
-    """NMCI breakdown (07.x 'Feedstock Impacts'). Needs the model-run columns; an engine-ready CSV upload has
-    none, so its whole NMCI shows as Others."""
-    need = set(pipeline.BREAKDOWN_IN) | {"price_source", "wap_oc"}
-    if not need <= set(cur.columns):
-        return lines[["key", "quarter"]].assign(**{c: 0.0 for c in nmci_breakdown.COLS}, nmci_others=lines["nmci"])
-    if mode == "coc":
-        return nmci_breakdown.coc(lines, cur, _plain(ds.rows[ds.rows.cycle == base]))
-    return (nmci_breakdown.yoy if mode == "yoy" else nmci_breakdown.qoq)(lines, cur)
-
-
-def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame:
-    if mode not in MODES:
-        raise DataError(f"Unknown comparison '{mode}'.")
-    cycles = ds.cycles
-    if current not in cycles:
-        raise DataError(f"Unknown cycle '{current}'.")
-    if current in ds.snapshot_cycles:
-        raise DataError(f"{current} is a previous cycle snapshot: it can only be the base of a comparison.")
-    cur = _plain(ds.rows[ds.rows.cycle == current])
-    if mode == "coc":
-        if not base or base not in cycles:
-            raise DataError("Cycle on cycle needs a base cycle.")
-        if base == current:
-            raise DataError("Base cycle must differ from the current cycle.")
-        out = impacts.coc(cur, _plain(ds.rows[ds.rows.cycle == base]))
-    elif mode == "yoy":
-        out = impacts.yoy(cur)
-    else:
-        out = impacts.qoq(cur)
-
-    out = out.merge(_breakdown(ds, mode, cur, base, out), on=["key", "quarter"], how="left")
-    info = cur[["key", "quarter", "price_validation", "actualised", "churn_coc", "churn_yoy", *ATTRS, *TRACE_STR, *TRACE_NUM, *TRACE_BOOL]]
-    out = out.merge(info, on=["key", "quarter"], how="left")
-    out["churn"] = out["churn_coc"] if mode == "coc" else (out["churn_yoy"] if mode == "yoy" else False)
-    out["validation"] = out["price_validation"].fillna(0).astype(int)
-    out["cause"] = _causes(out)
-    out = out.drop(columns=["price_validation", "churn_coc", "churn_yoy"])
-    num = out.select_dtypes("number").columns
-    out[num] = out[num].round(6)
-    return out.replace({np.nan: None})
-
-
-def load_demo() -> Dataset:
-    files = {p.stem: p.read_bytes() for p in DEMO_DIR.glob("*.csv")}
-    rows = run_model(read_model_inputs(files))
-    return Dataset(rows, source="Demo: soft drinks (made up)", is_demo=True, model_run=True)
-
-
-def load_upload(name: str, raw: bytes) -> Dataset:
-    if name.lower().endswith(".zip"):
-        rows = run_model(read_model_inputs(files_from_zip(raw)))
-        return Dataset(rows, source=name, is_demo=False, model_run=True)
-    if name.lower().endswith(".csv"):
-        return Dataset(parse_rows(raw), source=name, is_demo=False, model_run=False)
-    raise DataError("Upload a .zip of the model input CSVs, or one engine-ready .csv.")
-
-
-def template_zip() -> bytes:
-    """A small, self-consistent slice of the demo inputs (a few keys and everything they need), as a starting point."""
-    t = {n: pd.read_csv(DEMO_DIR / f"{n}.csv", dtype=str, keep_default_na=False) for n in pipeline.INPUTS}
-    k = t["keys"]
-    cm = k["key"].isin(set(t["cost_model_index"]["key"]))
-    pick = pd.concat([k[cm].groupby("category").head(2), k[~cm].head(2)])
-    keys = set(pick["key"])
-    emb = set(embedded_key(pick))
-    for n, df in t.items():
-        if "key" in df.columns:
-            t[n] = df[df["key"].isin(keys)]
-        elif n == "embedded_exposure":
-            t[n] = df[df["embedded_key"].isin(emb)]
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, df in t.items():
-            z.writestr(f"{name}.csv", df.to_csv(index=False))
-        for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only
-            z.writestr(f"{name}.csv", ",".join(cols) + "\\n")
-    return buf.getvalue()
-`,u=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,
-planner edits, and an audit log.
-
-Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching
-the rules here. MemoryStore keeps everything in memory (tests, and the browser demo).
-
-Who is acting comes in as (user, role). There is no sign-in yet, so the role is trusted as given.
-"""
-
-from __future__ import annotations
-
-import io
-import functools
-import json
-import threading
-from contextlib import contextmanager
-import re
-import uuid
-from datetime import datetime
-from pathlib import Path
-
-import pandas as pd
-
-from app import results, service
-from engine import pipeline
-
-# ---------- cycle workflow ----------
-
-# Roles are kept in the code for when sign-in arrives, but not enforced for now (the owner's choice, Dec 2026).
-ENFORCE_ROLES = False
-
-STATES = ["open", "locked", "closed"]
-STATE_LABEL = {"open": "Open", "locked": "Locked", "closed": "Closed"}
-# Stores written before the workflow was simplified hold the old seven stages; they read as these.
-OLD_STATES = {"setup": "open", "loading": "open", "calculated": "open", "buyer_input": "open", "validation": "open"}
-# action: (from state, to state, roles, label)
-ACTIONS = {
-    "lock": ("open", "locked", {"fpa"}, "Lock the cycle"),
-    "unlock": ("locked", "open", {"fpa"}, "Unlock"),
-    "close": ("locked", "closed", {"fpa"}, "Close and freeze"),
-}
-RUN_STATES = {"open", "locked", "closed"}   # calculated once a cycle has its data (see _ready)
-
-ROLES = {"admin": "Model owner", "data": "Data integration", "analyst": "Commodity analyst", "buyer": "Buyer",
-         "fpa": "FP&A", "viewer": "Viewer"}
-
-# ---------- tables ----------
-# kind: master (all year), transaction (loaded each cycle), planner (typed in during buyer input), parameter
-T = dict
-TABLES: dict[str, dict] = {
-    "keys": T(label="Material keys and attributes", kind="master", owners={"admin"}, nk=["key"]),
-    "currencies": T(label="Currencies", kind="master", owners={"admin"}, nk=["currency"]),
-    "gli_parameters": T(label="GLI Top/Tail cut-off by category", kind="master", owners={"admin"}, nk=["category"]),
-    "validation_limits": T(label="Price validation limits", kind="master", owners={"admin"}, nk=["table", "country", "group"]),
-    "deviation_bands": T(label="Code churn deviation bands", kind="master", owners={"admin"}, nk=["category"]),
-    "snapshot_first_cycle": T(label="Opening snapshot (first cycle)", kind="master", owners={"admin"}, nk=["key", "quarter"]),
-    "actuals": T(label="Actual purchases", kind="transaction", owners={"data"}, nk=["key", "quarter"]),
-    "forecast_volume": T(label="Forecast volume", kind="transaction", owners={"data"}, nk=["cycle", "key", "quarter"]),
-    "fx": T(label="FX rates", kind="transaction", owners={"data"}, nk=["cycle", "currency", "quarter"]),
-    "cpe_prices": T(label="Contract prices (CPE)", kind="transaction", owners={"buyer", "data"}, nk=["cycle", "key", "quarter"]),
-    "cost_model_index": T(label="Cost model index", kind="transaction", owners={"analyst", "data"}, nk=["cycle", "key", "quarter"]),
-    "embedded_exposure": T(label="Embedded currency exposure", kind="transaction", owners={"analyst"}, nk=["cycle", "embedded_key", "currency", "quarter"]),
-    "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),
-    "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),
-    "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),
-}
-COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}
-# when each kind of cycle-scoped table may change, by the cycle's state
-OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}
-# per-cycle tables a cycle needs before it can be calculated
-REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]
-# what a cycle needs on the Data screen (the first two to be calculated at all)
-MASTER_READY = [("forecast_volume", "Forecast volume"), ("fx", "Exchange rates"), ("cpe_prices", "CPE prices")]
-# Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold
-# these tables; they are ignored.
-RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",
-           "price_index", "commodity_buyer_input", "index_overrides"}
-
-NUMERIC = set(pipeline.NUMERIC)
-BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",
-           "applicable", "gli_excluded"}
-Q_RX = re.compile(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", re.I)
-M_RX = re.compile(r"^\\d{4}-\\d{2}$")
-
-
-class Denied(PermissionError):
-    pass
-
-
-def now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
-
-# ---------- storage ----------
-
-class MemoryStore:
-    def __init__(self):
-        self.tables: dict[str, str] = {}
-        self.docs: dict[str, object] = {}
-        self.logs: dict[str, list[dict]] = {}
-
-    def clear(self) -> None:
-        self.__init__()
-
-    @contextmanager
-    def atomic(self):
-        yield
-
-    def read_tables(self) -> dict[str, pd.DataFrame]:
-        return {n: _parse(t) for n, t in self.tables.items()}
-
-    def write_table(self, name: str, df: pd.DataFrame) -> None:
-        self.tables[name] = df.to_csv(index=False)
-
-    def read_doc(self, name: str, default):
-        return json.loads(json.dumps(self.docs.get(name, default)))
-
-    def write_doc(self, name: str, obj) -> None:
-        self.docs[name] = json.loads(json.dumps(obj))
-
-    def append(self, name: str, rec: dict) -> None:
-        self.logs.setdefault(name, []).append(rec)
-
-    def read_log(self, name: str) -> list[dict]:
-        return list(self.logs.get(name, []))
-
-
-class FileStore(MemoryStore):
-    """One folder: tables/<name>.csv, <doc>.json and <log>.jsonl."""
-
-    def __init__(self, root: Path):
-        super().__init__()
-        self.root = Path(root)
-        (self.root / "tables").mkdir(parents=True, exist_ok=True)
-        for p in (self.root / "tables").glob("*.csv"):
-            self.tables[p.stem] = p.read_text(encoding="utf-8")
-        for p in self.root.glob("*.json"):
-            self.docs[p.stem] = json.loads(p.read_text(encoding="utf-8"))
-        for p in self.root.glob("*.jsonl"):
-            self.logs[p.stem] = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
-
-    def clear(self) -> None:
-        # only this store's own files: the folder also holds the Data screen's database (master.sqlite)
-        import shutil
-        shutil.rmtree(self.root / "tables", ignore_errors=True)
-        for p in [*self.root.glob("*.json"), *self.root.glob("*.jsonl")]:
-            p.unlink(missing_ok=True)
-        self.__init__(self.root)
-
-    def write_table(self, name, df):
-        super().write_table(name, df)
-        (self.root / "tables" / f"{name}.csv").write_text(self.tables[name], encoding="utf-8")
-
-    def write_doc(self, name, obj):
-        super().write_doc(name, obj)
-        (self.root / f"{name}.json").write_text(json.dumps(obj, indent=1), encoding="utf-8")
-
-    def append(self, name, rec):
-        super().append(name, rec)
-        with open(self.root / f"{name}.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\\n")
-
-
-def _parse(text: str | bytes) -> pd.DataFrame:
-    raw = text.encode() if isinstance(text, str) else text
-    df = pd.read_csv(io.BytesIO(raw), dtype=str, keep_default_na=False, encoding="utf-8-sig")
-    df.columns = [c.strip().lower() for c in df.columns]
-    return df.apply(lambda s: s.str.strip())
-
-
-def _same(a: str, b: str) -> bool:
-    if a == b:
-        return True
-    try:
-        return abs(float(a) - float(b)) < 1e-9
-    except ValueError:
-        return a.strip().lower() == b.strip().lower()
-
-
-# ---------- the workspace ----------
-
-def _action(fn):
-    """A change to the workspace: one at a time (several people may save at once), and saved all-or-nothing."""
-    @functools.wraps(fn)
-    def run(self, *a, **kw):
-        with self._lock:
-            try:
-                with self.store.atomic():
-                    return fn(self, *a, **kw)
-            except (Denied, service.DataError):
-                raise
-            except Exception:
-                # an unexpected failure (for example the database went away): drop what is in memory, re-read storage
-                self.tables = self._read()
-                self._invalidate()
-                raise
-    return run
-
-
-class Workspace:
-    def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,
-                 seed_state: dict | None = None, master=None):
-        """An empty store is seeded from \`seed_files\` (table name -> CSV bytes), or from the made-up demo data.
-        \`master\` (a callable returning the Data screen's MasterDB) makes the calculation run on the Data screen's tables
-        once a cycle there has forecast volume and rates (app/from_master.py); until then it runs on these tables."""
-        self.store = store
-        self.pending: dict[str, dict] = {}
-        self._ds: service.Dataset | None = None
-        self._master = master
-        self._mstamp: tuple | None = None
-        self._mtables: dict[str, pd.DataFrame] | None = None
-        self._lock = threading.RLock()        # changes: one at a time
-        # The calculation has its own locks, so screens that only need the cycle list or settings never wait for a
-        # recalculation (one takes minutes on a large data set).
-        self._mlock = threading.RLock()       # building the calculation's inputs from the Data screen
-        self._calc_lock = threading.Lock()    # one calculation at a time (time and memory)
-        self._bg_lock = threading.Lock()
-        self._bg: threading.Thread | None = None
-        self._gen = 0                         # goes up whenever the inputs change
-        self._ds_gen = -1                     # the inputs the last finished result was calculated from
-        self.saved: results.Saved | None = None   # results kept on disk between restarts (set by the app, not in tests)
-        self._tried_saved = False
-        self._saved_lock = threading.Lock()
-        with store.atomic():
-            self._seed(seed_files, source, seed_state)
-
-    def _read(self) -> dict[str, pd.DataFrame]:
-        t = self.store.read_tables()
-        for n, cols in pipeline.OPTIONAL.items():
-            t.setdefault(n, pd.DataFrame(columns=cols))
-        return t
-
-    def _seed(self, seed_files, source, seed_state) -> None:
-        store = self.store
-        if not store.tables:
-            demo = seed_files is None
-            files = seed_files if seed_files is not None else {p.stem: p.read_bytes() for p in service.DEMO_DIR.glob("*.csv")}
-            service.read_model_inputs(files)                       # refuse an incomplete set with a clear message
-            for n, raw in sorted(files.items()):
-                if n in TABLES:
-                    store.write_table(n, _parse(raw))
-            store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),
-                                     "is_demo": demo, "created": now()})
-        self.tables = self._read()
-        # A workspace from an older version: add the new tables and never delete anything (a reset once wiped a user's
-        # loaded data). A demo workspace gets the demo's rows for the new table, an own workspace an empty table.
-        missing = [n for n in pipeline.INPUTS if n not in self.tables]
-        demo = store.read_doc("meta", {}).get("is_demo")
-        for n in missing:
-            f = service.DEMO_DIR / f"{n}.csv"
-            df = _parse(f.read_bytes()) if demo and f.exists() else pd.DataFrame(columns=pipeline.INPUTS[n])
-            store.write_table(n, df)
-            self.tables[n] = df
-        if not store.read_doc("cycle_state", {}):
-            cyc = list(self.tables["cycles"]["cycle"])
-            st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}
-            store.write_doc("cycle_state", {c: {"state": s, "history": [{"time": now(), "user": "system", "to": s}]}
-                                            for c, s in st.items()})
-
-    # ----- helpers -----
-    @property
-    def cycle_state(self) -> dict:
-        cs = self.store.read_doc(self._doc("cycle_state"), {})
-        for c in cs.values():                         # stages saved before the workflow was simplified
-            c["state"] = OLD_STATES.get(c["state"], c["state"])
-            for h in c.get("history", []):
-                h["to"] = OLD_STATES.get(h.get("to"), h.get("to"))
-        return cs
-
-    def state_of(self, cycle: str) -> str:
-        s = self.cycle_state.get(cycle)
-        if not s:
-            raise service.DataError(f"Unknown cycle '{cycle}'.")
-        return s["state"]
-
-    def _set_state(self, cycle: str, to: str, user: str, note: str = "") -> None:
-        cs = self.cycle_state
-        cs.setdefault(cycle, {"state": to, "history": []})
-        cs[cycle]["state"] = to
-        cs[cycle]["history"].append({"time": now(), "user": user, "to": to, **({"note": note} if note else {})})
-        self.store.write_doc(self._doc("cycle_state"), cs)
-
-    def _audit(self, user: str, role: str, action: str, **kw) -> None:
-        self.store.append("audit", {"time": now(), "user": user, "role": role, "action": action, **kw})
-
-    def _save(self, name: str, df: pd.DataFrame) -> None:
-        df = df.reset_index(drop=True)
-        self.tables[name] = df
-        self.store.write_table(name, df)
-        self._mstamp = None
-        self._invalidate()
-
-    def _invalidate(self) -> None:
-        """The inputs changed: the last result is out of date (it is still shown while the new one is calculated)."""
-        self._gen += 1
-
-    def _check_role(self, role: str, owners: set[str]) -> None:
-        if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything
-            return
-        if role not in ROLES:
-            raise Denied(f"Unknown role '{role}'.")
-        if role != "admin" and role not in owners:
-            names = ", ".join(sorted(ROLES[o] for o in owners | {"admin"}))
-            raise Denied(f"Your role ({ROLES[role]}) can't do this. Allowed: {names}.")
-
-    def _check_open(self, name: str, cycles: set[str]) -> None:
-        kind = TABLES[name]["kind"]
-        if kind not in OPEN_FOR:
-            return
-        for c in sorted(cycles):
-            st = self.cycle_state.get(c, {}).get("state")
-            if st is None:
-                raise service.DataError(f"Cycle '{c}' doesn't exist.")
-            if st not in OPEN_FOR[kind]:
-                need = " or ".join(STATE_LABEL[s] for s in STATES if s in OPEN_FOR[kind])
-                raise Denied(f"{TABLES[name]['label']} for {c} can't change now: the cycle is {STATE_LABEL[st]}. "
-                             f"It must be {need}.")
-
-    # ----- model run -----
-    def model_tables(self) -> dict[str, pd.DataFrame]:
-        """What the calculation reads: the Data screen's tables when a cycle there can be calculated, else this
-        workspace's own tables (the demo). Rebuilt whenever the Data screen or an override changes."""
-        if self._master is None:
-            return self.tables
-        from app import from_master
-        try:
-            db = self._master()
-            st = from_master.stamp(db)
-        except Exception:  # noqa: BLE001  (no Data screen database)
-            return self.tables
-        with self._mlock:
-            if st != self._mstamp:
-                self._mtables = from_master.build(db, {n: self.tables[n] for n in from_master.SETTINGS})
-                self._mstamp = st
-                self._invalidate()
-                if self._mtables is not None:
-                    self._add_states([c for c in self._mtables["cycles"]["cycle"]])
-        return self._mtables if self._mtables is not None else self.tables
-
-    @property
-    def on_master(self) -> bool:
-        return self.model_tables() is not self.tables
-
-    def _doc(self, name: str) -> str:
-        """Cycle states and frozen numbers are kept apart for the Data screen's cycles and the demo's (names can match)."""
-        return f"{name}_md" if self.on_master else name
-
-    def _add_states(self, cycles: list[str]) -> None:
-        """Cycles first seen on the Data screen start open. Locking is hidden for now (owner), so cycles the app itself
-        locked on first sight (earlier versions did that) are opened again; a lock someone chose stays."""
-        cs = self.store.read_doc("cycle_state_md", {})
-        changed = False
-        for c in cycles:
-            h = cs.get(c, {}).get("history", [])
-            if c not in cs or (cs[c].get("state") == "locked" and len(h) == 1 and h[0].get("user") == "system"):
-                cs[c] = {"state": "open", "history": [{"time": now(), "user": "system", "to": "open", "note": "from the Data screen"}]}
-                changed = True
-        if changed:
-            self.store.write_doc("cycle_state_md", cs)
-
-    def dataset(self, wait: bool = True) -> service.Dataset:
-        """The calculated figures. With wait=False (the screens) an out-of-date result is returned at once while the new
-        one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a
-        change that breaks the calculation is refused."""
-        if self._ds is None and not self._tried_saved and self.saved is not None:
-            with self._saved_lock:       # after a restart: show the saved figures at once (checked against the inputs later)
-                if not self._tried_saved:
-                    d = self.saved.figures()
-                    if d is not None and self._ds is None:
-                        ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")),
-                                             model_run=True)
-                        ds.fingerprint, ds.saved = d["fp"], self.saved
-                        self._ds, self._ds_gen = ds, -1
-                    self._tried_saved = True
-        if not wait and self._ds is not None and self._ds_gen == -1:
-            self._recalc_in_background()     # saved figures not checked yet: shown now, checked (and if needed recalculated)
-            return self._ds
-        self.model_tables()          # notices a Data screen load or a saved override
-        ds = self._ds
-        if ds is not None and self._ds_gen == self._gen:
-            return ds
-        if ds is not None and not wait:
-            self._recalc_in_background()
-            return ds
-        return self._calculate()
-
-    @property
-    def updating(self) -> bool:
-        """True while the figures shown are older than the data (a recalculation is running or due)."""
-        return self._ds is not None and self._ds_gen != self._gen
-
-    def _calculate(self) -> service.Dataset:
-        with self._calc_lock:
-            t = self.model_tables()
-            gen = self._gen
-            if self._ds is not None and self._ds_gen == gen:     # done meanwhile by another request
-                return self._ds
-            files = self._model_files(t)
-            fp = results.fingerprint(files, self._fp_extra(t))
-            if self._ds is not None and getattr(self._ds, "fingerprint", None) == fp:   # the saved figures are still right
-                self._ds_gen = gen
-                return self._ds
-            ds = self._run(tables=t, files=files)
-            ds.fingerprint, ds.saved = fp, self.saved
-            self._ds, self._ds_gen = ds, gen    # a change made during the run leaves it out of date: recalculated next time
-            if self.saved is not None:
-                self.saved.save_figures(fp, ds.rows, ds.source, ds.is_demo)
-            return ds
-
-    def _fp_extra(self, t) -> str:
-        """What else the figures depend on: frozen cycles, and the Data screen's state (buyers)."""
-        extra = json.dumps(self.store.read_doc(self._doc("frozen"), {}), sort_keys=True)
-        if t is not self.tables and self._master is not None:
-            from app import from_master
-            extra += repr(from_master.stamp(self._master()))
-        return extra
-
-    def _model_files(self, src: dict, extra: str | None = None) -> dict[str, bytes]:
-        cs = self.cycle_state
-        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))
-               or c == extra]
-        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model
-        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]
-        return {n: df.to_csv(index=False).encode() for n, df in t.items()}
-
-    def _recalc_in_background(self) -> None:
-        with self._bg_lock:
-            if self._bg is not None and self._bg.is_alive():
-                return
-
-            def run():
-                try:
-                    old = self._ds
-                    new = self._calculate()
-                    if old is not None and new is not old:   # the comparisons the screens used, ready before they ask again
-                        for key in list(getattr(old, "used", []))[-4:]:
-                            if key[1] in new.cycles and (key[2] is None or key[2] in new.cycles):
-                                new.frame(*key)
-                except Exception as e:  # noqa: BLE001  (the previous figures stay; the next change shows the error)
-                    print(f"recalculation failed: {e}", flush=True)
-            self._bg = threading.Thread(target=run, daemon=True, name="recalculation")
-            self._bg.start()
-
-    def _run(self, extra: str | None = None, tables: dict | None = None, files: dict | None = None) -> service.Dataset:
-        src = tables if tables is not None else self.model_tables()
-        rows = results.calculate(files if files is not None else self._model_files(src, extra))
-        # closed cycles show their frozen numbers, not a recalculation
-        frozen = self.store.read_doc(self._doc("frozen"), {})
-        keep = [rows[~rows["cycle"].isin(frozen)]]
-        for c, csv in frozen.items():
-            if c in set(rows["cycle"]):
-                f = pd.read_csv(io.StringIO(csv), dtype={k: str for k in ["cycle", "key", "quarter", *service.ATTRS]})
-                keep.append(f)
-        rows = pd.concat(keep, ignore_index=True)
-        m = self.store.read_doc("meta", {})
-        if src is not self.tables:
-            from app import from_master
-            rows = rows[rows["cycle"].astype(str) != from_master.OPENING].reset_index(drop=True)   # made up: not shown
-            try:                                 # who buys each key: screens can be limited to one buyer's keys
-                b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)
-                rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")
-            except Exception:  # noqa: BLE001
-                pass
-            return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)
-        return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),
-                               model_run=True)
-
-    # ----- reads -----
-    def info(self) -> dict:
-        t = self.model_tables()
-        cs = self.cycle_state
-        cyc = t["cycles"]
-        need = MASTER_READY if t is not self.tables else [(n, TABLES[n]["label"]) for n in REQUIRED_FOR_RUN]
-        out = []
-        for _, r in cyc.iterrows():
-            c = r["cycle"]
-            s = cs.get(c, {"state": "open", "history": []})
-            out.append({
-                "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],
-                "settings": {k: r[k] for k in cyc.columns if k != "cycle"},
-                "readiness": [{"table": n, "label": label, "rows": int((t[n]["cycle"] == c).sum())} for n, label in need],
-                "actions": [{"id": a, "label": v[3], "roles": sorted(v[2] | {"admin"})}
-                            for a, v in ACTIONS.items() if v[0] == s["state"]],
-                "frozen": c in self.store.read_doc(self._doc("frozen"), {}),
-                "snapshot_only": str(r.get("snapshot_only", "")).lower() == "true",
-            })
-        return {"cycles": out, "states": [{"id": s, "label": STATE_LABEL[s]} for s in STATES], "roles": ROLES,
-                "open_for": {k: sorted(v) for k, v in OPEN_FOR.items()}}
-
-    def table_list(self) -> list[dict]:
-        loads = {}
-        for rec in self.store.read_log("audit"):
-            if rec["action"] in ("load", "edit", "add_row", "delete_row"):
-                loads[rec.get("table")] = {"time": rec["time"], "user": rec["user"], "action": rec["action"]}
-        return [{"name": n, **{k: v for k, v in m.items() if k != "owners"}, "owners": sorted(m["owners"] | {"admin"}),
-                 "rows": int(len(self.tables.get(n, []))), "columns": COLUMNS[n],
-                 "cycle_scoped": "cycle" in COLUMNS[n] and n != "cycles", "last_change": loads.get(n)}
-                for n, m in TABLES.items()]
-
-    def table_rows(self, name: str, cycle: str | None = None, limit: int = 5000) -> dict:
-        df = self._table(name)
-        if cycle and "cycle" in df.columns and name != "cycles":
-            df = df[df["cycle"] == cycle]
-        return {"name": name, "columns": list(df.columns), "total": int(len(df)),
-                "rows": df.head(limit).to_dict(orient="records")}
-
-    def _table(self, name: str) -> pd.DataFrame:
-        if name not in TABLES:
-            raise service.DataError(f"Unknown table '{name}'.")
-        return self.tables[name]
-
-    def audit(self, limit: int = 500, table: str | None = None, cycle: str | None = None) -> list[dict]:
-        recs = self.store.read_log("audit")
-        recs = [r for r in recs if (not table or r.get("table") == table) and (not cycle or r.get("cycle") == cycle)]
-        return recs[::-1][:limit]
-
-    # ----- file loads: check, preview, accept -----
-    def preview(self, name: str, filename: str, raw: bytes, user: str, role: str) -> dict:
-        self._table(name)
-        self._check_role(role, TABLES[name]["owners"])
-        errors: list[str] = []
-        try:
-            new = _parse(raw)
-        except Exception as e:  # noqa: BLE001
-            raise service.DataError(f"{filename}: could not read as CSV ({e}).") from e
-        cols, nk = COLUMNS[name], TABLES[name]["nk"]
-        missing = [c for c in cols if c not in new.columns]
-        if missing:
-            raise service.DataError(f"{filename} is missing columns: {', '.join(missing)}.")
-        extra = [c for c in new.columns if c not in cols and c not in self.tables[name].columns]
-        new = new[[c for c in new.columns if c not in extra]]
-        if new.empty:
-            raise service.DataError(f"{filename} has a header but no rows.")
-        errors += self._row_errors(name, new)
-        dup = new.duplicated(nk, keep=False)
-        if dup.any():
-            i = int(dup.idxmax())
-            errors.append(f"Row {i + 2}: {sum(dup)} rows repeat the same {' × '.join(nk)} (e.g. {' · '.join(new.loc[i, nk])}).")
-        scope_cycles = set(new["cycle"]) if "cycle" in new.columns and name != "cycles" else set()
-        try:
-            self._check_open(name, scope_cycles)
-        except (Denied, service.DataError) as e:
-            errors.append(str(e))
-
-        cur = self.tables[name]
-        in_scope = cur[cur["cycle"].isin(scope_cycles)] if scope_cycles else cur
-        diff = _diff(in_scope, new, nk)
-        pid = uuid.uuid4().hex[:12]
-        self.pending[pid] = {"name": name, "new": new, "scope_cycles": sorted(scope_cycles), "filename": filename,
-                             "user": user, "errors": errors, "counts": diff["counts"]}
-        return {"id": pid, "table": name, "label": TABLES[name]["label"], "filename": filename,
-                "scope": (f"Replaces {name} rows for {', '.join(sorted(scope_cycles))}" if scope_cycles
-                          else f"Replaces the whole {name} table"),
-                "ignored_columns": extra, "errors": errors[:50], "error_count": len(errors), **diff}
-
-    def _row_errors(self, name: str, df: pd.DataFrame) -> list[str]:
-        errs: list[str] = []
-
-        def flag(mask: pd.Series, msg: str):
-            if mask.any():
-                i = int(mask.idxmax())
-                errs.append(f"Row {i + 2}: {msg} ({int(mask.sum())} row{'s' if mask.sum() > 1 else ''}).")
-
-        for c in df.columns:
-            v = df[c]
-            if c in NUMERIC:
-                bad = (v != "") & pd.to_numeric(v, errors="coerce").isna()
-                flag(bad, f"'{c}' is not a number: '{v[bad].iloc[0]}'" if bad.any() else "")
-            elif c in BOOLEAN:
-                flag(~v.str.lower().isin(["true", "false", "1", "0", "yes", "no", ""]), f"'{c}' must be True or False")
-            elif c == "quarter":
-                flag(~v.str.match(Q_RX), "quarter must look like FY26-Q1")
-            elif c in ("month", "cycle_month"):
-                flag(~v.str.match(M_RX), f"'{c}' must look like 2026-10")
-        if "key" in df.columns and name not in ("keys",):
-            flag(~df["key"].isin(set(self.tables["keys"]["key"])), "key not in the material keys table")
-        if "cycle" in df.columns and name != "cycles":
-            flag(~df["cycle"].isin(set(self.tables["cycles"]["cycle"])), "cycle not set up yet")
-        if "currency" in df.columns and name in ("fx",):
-            flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")
-        return errs
-
-    @_action
-    def accept(self, pid: str, user: str, role: str) -> dict:
-        p = self.pending.pop(pid, None)
-        if p is None:
-            raise service.DataError("This preview has expired. Load the file again.")
-        name = p["name"]
-        self._check_role(role, TABLES[name]["owners"])
-        if p["errors"]:
-            raise service.DataError(f"The file has {len(p['errors'])} problem(s). Fix them and load it again.")
-        self._check_open(name, set(p["scope_cycles"]))
-        cur = self.tables[name]
-        keep = cur[~cur["cycle"].isin(p["scope_cycles"])] if p["scope_cycles"] else cur.iloc[0:0]
-        new = p["new"].reindex(columns=list(dict.fromkeys([*cur.columns, *p["new"].columns])), fill_value="")
-        merged = pd.concat([keep.reindex(columns=new.columns, fill_value=""), new], ignore_index=True)
-        before = self.tables[name]
-        self._save(name, merged)
-        try:
-            self._recalc_check()
-        except service.DataError:
-            self._save(name, before)
-            raise
-        self._audit(user, role, "load", table=name, cycle=", ".join(p["scope_cycles"]) or None,
-                    detail=f"{p['filename']}: {p['counts']['added']} added, {p['counts']['changed']} changed, "
-                           f"{p['counts']['removed']} removed")
-        return {"ok": True, "counts": p["counts"]}
-
-    def discard(self, pid: str) -> None:
-        self.pending.pop(pid, None)
-
-    def _recalc_check(self) -> None:
-        """Recalculate now so a change that breaks the model is refused, not stored."""
-        self._invalidate()
-        self.dataset()
-
-    # ----- planner edits -----
-    def upsert(self, name: str, row: dict, reason: str, user: str, role: str) -> dict:
-        return self.upsert_many(name, [row], reason, user, role)
-
-    @_action
-    def upsert_many(self, name: str, rows: list[dict], reason: str, user: str, role: str) -> dict:
-        """Add or change rows (matched on the table's natural key); one recalculation for the whole batch."""
-        df = self._table(name)
-        self._check_role(role, TABLES[name]["owners"])
-        if not reason.strip():
-            raise service.DataError("Give a reason for the change.")
-        nk = TABLES[name]["nk"]
-        new, logs = df.copy(), []
-        for row in rows:
-            row = {k: str(v).strip() for k, v in row.items() if k in df.columns or k in COLUMNS[name]}
-            miss = [k for k in nk if not row.get(k)]
-            if miss:
-                raise service.DataError(f"Missing {', '.join(miss)}.")
-            one = pd.DataFrame([{c: row.get(c, "") for c in new.columns}])
-            errs = self._row_errors(name, one)
-            if errs:
-                raise service.DataError(f"{' · '.join(row[k] for k in nk)}: " + errs[0].replace("Row 2: ", "").replace(" (1 row)", ""))
-            if "cycle" in nk:
-                self._check_open(name, {row["cycle"]})
-            hit = (new[nk] == pd.Series({k: row[k] for k in nk})).all(axis=1)
-            old = new[hit].iloc[0].to_dict() if hit.any() else None
-            if old:
-                changes = {c: {"old": old.get(c), "new": row[c]} for c in row if c not in nk and not _same(str(old.get(c, "")), row[c])}
-                if not changes:
-                    continue
-                for c, v in row.items():
-                    new.loc[hit, c] = v
-            else:
-                changes = {c: {"old": None, "new": row[c]} for c in row if c not in nk}
-                new = pd.concat([new, one], ignore_index=True)
-            logs.append(dict(action="edit" if old else "add_row", table=name, cycle=row.get("cycle"),
-                             row={k: row[k] for k in nk}, changes=changes, reason=reason.strip()))
-        if not logs:
-            return {"ok": True, "changed": 0}
-        self._save(name, new)
-        try:
-            self._recalc_check()
-        except service.DataError:
-            self._save(name, df)
-            raise
-        for rec in logs:
-            self._audit(user, role, **rec)
-        return {"ok": True, "changed": len(logs)}
-
-    @_action
-    def delete_row(self, name: str, match: dict, reason: str, user: str, role: str) -> dict:
-        df = self._table(name)
-        self._check_role(role, TABLES[name]["owners"])
-        if not reason.strip():
-            raise service.DataError("Give a reason for the change.")
-        nk = TABLES[name]["nk"]
-        if "cycle" in nk:
-            self._check_open(name, {str(match.get("cycle", ""))})
-        hit = (df[nk] == pd.Series({k: str(match.get(k, "")) for k in nk})).all(axis=1)
-        if not hit.any():
-            raise service.DataError("That row doesn't exist.")
-        old = df[hit].iloc[0].to_dict()
-        self._save(name, df[~hit])
-        self._recalc_check()
-        self._audit(user, role, "delete_row", table=name, cycle=match.get("cycle"), row={k: match[k] for k in nk},
-                    changes={c: {"old": old[c], "new": None} for c in df.columns if c not in nk}, reason=reason.strip())
-        return {"ok": True}
-
-    # ----- price validation (Anaplan 04.02): outliers, read-only -----
-    def _ready(self, cycle: str) -> bool:
-        """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""
-        cyc = self.model_tables()["cycles"]
-        so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")
-        if so.any():
-            return True
-        return not self._missing(cycle)
-
-    def _missing(self, cycle: str) -> list[str]:
-        """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price
-        index) is not needed."""
-        t = self.model_tables()
-        need = [n for n, _ in MASTER_READY[:2]] if t is not self.tables else REQUIRED_FOR_RUN
-        return [n for n in need if len(t[n]) and not (t[n]["cycle"] == cycle).any()]
-
-    def flags(self, cycle: str) -> dict:
-        ds = self.dataset()
-        r = ds.rows[ds.rows["cycle"] == cycle]
-        f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]
-        lim = self.tables["validation_limits"]
-        settings = self.model_tables()["cycles"].set_index("cycle")
-        on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"
-        out = []
-        for _, x in f.sort_values(["category", "key", "quarter"]).iterrows():
-            fp = x["category"] == "Finished Products"            # limits by market (03.12), else by category (03.11)
-            grp, tbl = (x.get("market", ""), "03.12") if fp else (x["category"], "03.11")
-            L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)
-                    & (lim["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v)) == tbl)]
-            l0 = L.iloc[0] if len(L) else None
-            out.append({
-                "key": x["key"], "quarter": x["quarter"], "material": x["material"], "category": x["category"],
-                "country": x["country"], "supplier": x["supplier"], "price_source": x["price_source"],
-                "forecast_price": float(x["forecast_price"]), "prev_price_oc": float(x["prev_price_oc"]),
-                "coc_movement": float(x["coc_movement"]), "nmci": float(x["nmci_pre_validation"]),
-                "coc_outlier": bool(x["coc_outlier"]), "nmci_outlier": bool(x["nmci_outlier"]),
-                "coc_limit": [float(l0["coc_min"]), float(l0["coc_max"])] if l0 is not None else None,
-                "nmci_limit": [float(l0["nmci_min"]), float(l0["nmci_max"])] if l0 is not None else None,
-                "currency": x["org_currency"],
-            })
-        return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}
-
-    # ----- cycle actions -----
-    @_action
-    def act(self, cycle: str, action: str, user: str, role: str, note: str = "") -> dict:
-        if action not in ACTIONS:
-            raise service.DataError(f"Unknown action '{action}'.")
-        frm, to, roles, label = ACTIONS[action]
-        st = self.state_of(cycle)
-        if st != frm:
-            raise service.DataError(f"'{label}' needs the cycle to be {STATE_LABEL[frm]}; {cycle} is {STATE_LABEL[st]}.")
-        self._check_role(role, roles)
-        if action in ("lock", "close") and not self._ready(cycle):
-            empty = [TABLES[n]["label"] for n in self._missing(cycle)]
-            raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")
-        if action == "close":
-            ds = self.dataset()
-            frozen = self.store.read_doc(self._doc("frozen"), {})
-            frozen[cycle] = ds.rows[ds.rows["cycle"] == cycle].to_csv(index=False)
-            self.store.write_doc(self._doc("frozen"), frozen)
-        self._set_state(cycle, to, user, note)
-        self._invalidate()
-        self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",
-                    reason=note or None)
-        return {"ok": True, "state": to}
-
-    @_action
-    def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:
-        row = {"cycle": cycle, **settings}
-        return self.upsert("cycles", row, reason, user, role)
-
-
-def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:
-    cols = [c for c in new.columns if c not in nk]
-    a = cur.set_index(nk) if len(cur) else pd.DataFrame(columns=cols, index=pd.MultiIndex.from_arrays([[]] * len(nk), names=nk))
-    b = new.drop_duplicates(nk).set_index(nk)
-    ka, kb = set(a.index), set(b.index)
-    added = [k for k in b.index if k not in ka]
-    removed = [k for k in a.index if k not in kb]
-    changed = []
-    for k in b.index:
-        if k in ka:
-            ra, rb = a.loc[k], b.loc[k]
-            if isinstance(ra, pd.DataFrame):
-                ra = ra.iloc[0]
-            d = {c: {"old": str(ra.get(c, "")), "new": str(rb[c])} for c in cols if not _same(str(ra.get(c, "")), str(rb[c]))}
-            if d:
-                changed.append((k, d))
-
-    def key(k):
-        return dict(zip(nk, k if isinstance(k, tuple) else (k,)))
-
-    return {
-        "counts": {"added": len(added), "changed": len(changed), "removed": len(removed),
-                   "unchanged": len(kb & ka) - len(changed), "rows": int(len(new))},
-        "key_columns": nk,
-        "sample_added": [{**key(k), **{c: str(b.loc[k][c]) for c in cols}} for k in added[:20]],
-        "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],
-        "sample_removed": [key(k) for k in removed[:20]],
-    }
-`,d=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.
-
-Exposure % is entered per embedded key x embedded currency x quarter (06.02). With
-    END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]
-    Average rate to EUR = END rate to LC / AVG EUR[LC]
-each factor is summed over the embedded currencies of the key:
-    COC (original / local display, used by 04.02) = Exposure % / ERL x (ERL - ERL[previous cycle])
-    COC (EUR display, used by 07.02)              = Exposure % / ARE x (ARE - ARE[previous cycle])
-    YOY                                           = Exposure % x (ERL[same quarter last year] - ERL) / ERL
-    QOQ                                           = Exposure % x (ERL[previous quarter] - ERL) / ERL
-COC is (new - old) while YOY / QOQ are (old - new); 07.02 multiplies by -1, so all three use one sign in the
-impacts (this settles what looked like a sign inconsistency).
-
-Embedded key (00.01): Finished Products  country code - GLI code - supplier code;
-                      otherwise          country code - purchase commodity code - MUC code.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine.impacts import quarter_index
-
-OUT = ["embedded_key", "quarter", "coc_oc", "coc_eur", "yoy", "qoq"]
-
-
-def embedded_key(keys: pd.DataFrame) -> pd.Series:
-    fp = keys["category"].astype(str).str.upper().eq("FINISHED PRODUCTS")
-    a = keys["country_code"].astype(str) + "-" + keys["material_code"].astype(str) + "-" + keys["supplier_code"].astype(str)
-    b = keys["country_code"].astype(str) + "-" + keys["purchase_commodity"].astype(str) + "-" + keys["muc"].astype(str)
-    return pd.Series(np.where(fp, a, b), index=keys.index)
-
-
-def _rates(fx: pd.DataFrame) -> pd.DataFrame:
-    r = fx[["currency", "quarter", "end_eur", "avg_eur"]].copy()
-    r["qi"] = r["quarter"].map(quarter_index)
-    return r
-
-
-def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_prev: pd.DataFrame | None) -> pd.DataFrame:
-    """exposure: embedded_key, currency, quarter, exposure_pct (this cycle).
-    key_lc: embedded_key, lc (one local currency per embedded key). fx / fx_prev: this / previous cycle's rates."""
-    if exposure.empty:
-        return pd.DataFrame(columns=OUT)
-    e = exposure.merge(key_lc.drop_duplicates("embedded_key"), on="embedded_key", how="inner")
-    e["qi"] = e["quarter"].map(quarter_index)
-    e["exp"] = pd.to_numeric(e["exposure_pct"], errors="coerce").fillna(0.0)
-
-    def erl_are(rates: pd.DataFrame, shift: int = 0) -> tuple[np.ndarray, np.ndarray]:
-        r = rates.copy()
-        r["qi"] += shift
-        emb = e[["currency", "qi"]].merge(r[["currency", "qi", "end_eur"]], on=["currency", "qi"], how="left")["end_eur"]
-        loc = e[["lc", "qi"]].merge(r.rename(columns={"currency": "lc"})[["lc", "qi", "end_eur", "avg_eur"]], on=["lc", "qi"], how="left")
-        emb, end_lc, avg_lc = (s.fillna(0.0).to_numpy(float) for s in (emb, loc["end_eur"], loc["avg_eur"]))
-        same = (e["currency"] == e["lc"]).to_numpy()
-        erl = np.where(same, 1.0, np.divide(end_lc, emb, out=np.zeros_like(end_lc), where=emb != 0))
-        are = np.divide(erl, avg_lc, out=np.zeros_like(erl), where=avg_lc != 0)
-        return erl, are
-
-    cur = _rates(fx)
-    erl, are = erl_are(cur)
-    erl_py, _ = erl_are(cur, 4)        # rate of the same quarter last year, moved onto this quarter
-    erl_pq, _ = erl_are(cur, 1)
-    if fx_prev is not None and len(fx_prev):
-        erl_pc, are_pc = erl_are(_rates(fx_prev))
-    else:
-        erl_pc, are_pc = np.zeros_like(erl), np.zeros_like(are)
-
-    x = e["exp"].to_numpy(float)
-    ok = (erl != 0) & (erl_pc != 0)
-    e["coc_oc"] = np.where(ok, np.divide(x, erl, out=np.zeros_like(x), where=erl != 0) * (erl - erl_pc), 0.0)
-    ok = (are != 0) & (are_pc != 0)
-    e["coc_eur"] = np.where(ok, np.divide(x, are, out=np.zeros_like(x), where=are != 0) * (are - are_pc), 0.0)
-    e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)
-    e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)
-    return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]
-`,f=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.
-
-Replicates the four steps documented in docs/anaplan_logic.md:
-  1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)
-  4. final forecast price (incl. embedded factor)
-plus CC Volume. Price validation needs the COC NMCI, so it lives in engine/pipeline.py.
-
-Pure function: DataFrames in, DataFrame out. Prices are in original (purchase) currency.
-
-Input \`grid\`: one row per key x quarter of the cycle, every quarter present, with columns
-    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model (a cost model index is given), oc_eq_lc,
-    actual_price_oc, latest4q_price_oc, cpe_price_oc, override_price_oc, wap_0503_oc, wap_1601_oc,
-    final_index (the cost model index, given as data), emb_factor_coc, actual_volume, forecast_volume,
-    prev_price_oc, prev_source            (previous cycle snapshot, 05.10 / 05.03)
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine.impacts import quarter_index
-
-ACT = "Actualized Price"
-OVR = "Overrides"
-CPE = "CPE"
-PCP = "Previous Cycle Price"
-PCWAP = "PC Weighted Average Price"
-PQA = "PQ Actualized Price"
-PCODE = "Previous Code Price"
-MISSING = "Missing Price"
-PREQ = "Pre. Quarter Price"
-IDXPREQ = "Index Applied on Pre. Quarter Price"
-ROLLOVER = "Price Rollover"
-SOURCES = [ACT, OVR, CPE, PCP, PCWAP, PQA, PCODE, IDXPREQ, PREQ, MISSING]
-
-PACK, FF, FOOD, FP = "Packaging", "F&F", "Food Ingredients", "Finished Products"
-
-OUT = ["key", "quarter", "actualised", "base_quarter", "price_source", "forecast_price_rmpm", "net_index",
-       "final_net_index", "embedded_factor", "forecast_price", "cc_volume", "prev_price_oc", "coc_movement", "qoq_movement"]
-
-
-def _n(s: pd.Series) -> np.ndarray:
-    return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(float)
-
-
-def _b(s: pd.Series) -> np.ndarray:
-    return s.fillna(False).astype(bool).to_numpy()
-
-
-def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:
-    g = grid.copy()
-    g["qi"] = g["quarter"].map(quarter_index)
-    g = g.sort_values(["qi", "key"]).reset_index(drop=True)
-    quarters = sorted(g["qi"].unique())
-    act_q = sorted(g.loc[_b(g["actualised"]), "qi"].unique())
-    fc_q = [q for q in quarters if q not in act_q]
-    base_qi = fc_q[0] if fc_q else None
-
-    keys = sorted(g["key"].unique())
-    kpos = {k: i for i, k in enumerate(keys)}
-    n = len(keys)
-    prev_fp = np.zeros(n)                     # PREVIOUS(Forecast Price)
-    prev_src = np.array([""] * n, dtype=object)
-    prev_l4q = np.zeros(n)                    # previous quarter's latest-4Q actual price
-    out = []
-
-    for qi in quarters:
-        d = g[g["qi"] == qi].copy()
-        idx = d["key"].map(kpos).to_numpy()
-        pfp, psrc, pl4q = prev_fp[idx], prev_src[idx], prev_l4q[idx]
-
-        act = _b(d["actualised"])
-        cat = d["category"].astype(str).to_numpy()
-        pack = cat == PACK
-        top = d["gli_tier"].astype(str).to_numpy() == "Top"
-        tail = ~top
-        new = d["gli_status"].astype(str).to_numpy() == "New"
-        cm = _b(d["has_cost_model"])
-        cpe, ovr = _n(d["cpe_price_oc"]), _n(d["override_price_oc"])
-        wap = np.where(top & new, _n(d["wap_0503_oc"]), _n(d["wap_1601_oc"]))   # 04.02 Weighted Average Price
-        pqa = _n(d["latest4q_price_oc"])                                       # PQ Actualized (carried forward)
-        prev_price = _n(d["prev_price_oc"])
-        is_base = qi == base_qi
-
-        # ---------- step 1: price source ----------
-        if heavy:
-            if is_base:
-                rule = np.select(
-                    [cpe != 0, prev_price != 0,
-                     pack & tail & new & (wap != 0), pack & tail & ~new & (pqa != 0),
-                     pack & top & new & cm & (wap != 0), pack & top & ~new & (pqa != 0),
-                     pl4q != 0],
-                    [CPE, PCP, PCWAP, PQA, PCODE, PQA, PQA], default=MISSING)
-            else:
-                rule = np.select(
-                    [(cpe != 0) & ~pack, (prev_price != 0) & ~np.isin(cat, [PACK, FF, FOOD]), psrc == MISSING, cm],
-                    [CPE, PCP, MISSING, IDXPREQ], default=PREQ)
-            src = np.where(act, ACT, np.where(ovr != 0, OVR, rule))
-        else:
-            # non-heavy cycle: the previous cycle's source (05.03) for every quarter, actualised ones included
-            src = d["prev_source"].fillna("").astype(str).to_numpy()
-
-        # ---------- step 2: base price (Forecast Price RMPM), original currency ----------
-        if heavy:
-            rmpm = np.select(
-                [src == ACT, src == OVR, src == CPE, np.isin(src, [PCODE, PCWAP]), src == PQA, np.isin(src, [PREQ, IDXPREQ]), src == PCP],
-                [_n(d["actual_price_oc"]), ovr, cpe, wap, pl4q, pfp, prev_price], default=0.0)
-        else:
-            rmpm = prev_price                    # 05.10 snapshot price, every quarter
-
-        # ---------- step 3: index uplift ----------
-        net = np.where(cm, _n(d["final_index"]), 0.0)
-        pack_ok = (is_base & np.isin(src, [PCP, PQA])) | (is_base & top & (src == PCODE)) | \\
-                  (is_base & tail & (src == PCWAP)) | (~is_base & (src == IDXPREQ))
-        # Actualized is not in the zero list: actualised quarters carry the index too (display only:
-        # impacts use actual prices there, and PREVIOUS(Forecast Price) starts from the base quarter)
-        fni = np.where(np.isin(src, [CPE, OVR, ROLLOVER, MISSING]), 0.0, np.where(~pack, net, np.where(pack_ok, net, 0.0)))
-
-        # ---------- step 4: final forecast price ----------
-        f = _n(d["emb_factor_coc"])
-        emb = np.where(_b(d["oc_eq_lc"]) & (f != 1), 1.0 - f, 1.0)
-        up = rmpm * (1 + fni)
-        tail_pack_case = pack & tail & ((is_base & np.isin(src, [PCP, PQA, PCWAP])) | (~is_base & (src == IDXPREQ)))
-        fp = np.select(
-            [np.isin(src, [OVR, CPE]),
-             np.isin(cat, [FF, FOOD]) & is_base,
-             ~pack & np.isin(src, [PCP, PQA, PREQ, IDXPREQ]),
-             tail_pack_case],
-            [rmpm, rmpm, up / emb, up / emb], default=up)
-
-        vol = np.where(act, _n(d["actual_volume"]), _n(d["forecast_volume"]))
-        coc = np.divide(fp, prev_price, out=np.zeros_like(fp), where=prev_price != 0) - np.where(prev_price != 0, 1, 0)
-        qoq = np.divide(fp, pfp, out=np.zeros_like(fp), where=pfp != 0) - np.where(pfp != 0, 1, 0)
-
-        out.append(pd.DataFrame({
-            "key": d["key"].to_numpy(), "quarter": d["quarter"].to_numpy(), "actualised": act, "base_quarter": is_base,
-            "price_source": src, "forecast_price_rmpm": rmpm, "net_index": net, "final_net_index": fni,
-            "embedded_factor": emb, "forecast_price": fp, "cc_volume": vol, "prev_price_oc": prev_price,
-            "coc_movement": coc, "qoq_movement": qoq,
-        }))
-        prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])
-
-    return pd.concat(out, ignore_index=True)[OUT]
-`,p=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).
-
-Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per
-1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:
-
-    End Rate to LC  = 1 if OC = LC else END EUR[LC] / END EUR[OC]       (OC price -> LC price)
-    OC to EUR       = End Rate to LC / AVG EUR[LC]                       (OC price -> EUR price)
-    Final End rate  = END EUR if the currency region is EU, else END USD (14.10 / 14.14 / 16.01)
-
-Pure: DataFrames in, DataFrames out.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-RATE_COLS = ["avg_eur", "end_eur", "avg_usd", "end_usd"]
-
-
-def _div(a, b):
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    out = np.zeros_like(a)
-    np.divide(a, b, out=out, where=b != 0)
-    return out
-
-
-def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
-    """Per key x quarter for ONE cycle's rates. keys: key, oc, lc. fx: currency, quarter, avg_eur, end_eur, ...
-    Returns key, quarter, end_rate_to_lc, oc_to_eur, avg_eur_lc."""
-    r = fx[["currency", "quarter", "avg_eur", "end_eur"]]
-    k = keys[["key", "oc", "lc"]]
-    quarters = pd.DataFrame({"quarter": pd.Series(sorted(r["quarter"].astype(str).unique()), dtype=object)})
-    oc = r[["currency", "quarter", "end_eur"]].rename(columns={"currency": "oc", "end_eur": "end_eur_oc"})
-    lc = r.rename(columns={"currency": "lc", "end_eur": "end_eur_lc", "avg_eur": "avg_eur_lc"})
-    g = (k.merge(quarters, how="cross")
-          .merge(oc, on=["oc", "quarter"], how="left")
-          .merge(lc, on=["lc", "quarter"], how="left"))
-    same = (g["oc"] == g["lc"]).to_numpy()
-    erl = np.where(same, 1.0, _div(g["end_eur_lc"].fillna(0), g["end_eur_oc"].fillna(0)))
-    g["end_rate_to_lc"] = erl
-    g["oc_to_eur"] = _div(erl, g["avg_eur_lc"].fillna(0))
-    g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)
-    return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]
-
-`,m=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.
-
-Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are
-quarterly, so a quarter's volume counts from its first month.
-
-GLI type (04.03):
-    Actual introductory month   = first month with actual volume in the previous year, else in the current year
-    Forecast introductory month = first month with forecast volume (this cycle) in the current year, else next year
-    Previous-cycle month        = Previous Heavy Cycle Month, if the previous cycle had volume (current or next year)
-    Final timestamp             = earlier of (actual, else forecast) and previous-cycle month
-    Start month                 = Final timestamp, capped at the current month
-    GLI Type (COC)              = New if  new_gli_after < Start month <= current month;  Existing if a start
-                                  month exists; blank otherwise
-    GLI Type YOY (per quarter)  = New from the start quarter to start quarter + 3
-Top / Tail (04.03, 04.05, 03.01, 03.02), within Country x Network:
-    Segregated spend (EUR) = Feb/May-type cycles: previous year's actual spend;
-                             Aug/Oct-type: current-year Q1+Q2 actuals + Q3+Q4 of the segregation cycle's snapshot
-    Cumulative value       = running total in descending spend order (0 for a GLI that is New-YOY in the base quarter)
-    Top if New-YOY in the base quarter, OR cumulative value < total x Percentage(network), OR it is the first GLI
-    past that line, OR it has no segregated spend but has forecast volume.  Tail otherwise.  An override wins.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine.impacts import quarter_index
-
-
-def q_start_month(qi: int) -> int:
-    return (qi // 4) * 12 + (qi % 4) * 3
-
-
-def q_of_month(m: int) -> int:
-    return (m // 12) * 4 + (m % 12) // 3
-
-
-def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.DataFrame, prev_snap: pd.DataFrame | None,
-             seg_snap: pd.DataFrame | None, quarters: list[str], base_quarter: str | None, current_month: int,
-             prev_heavy_month: int | None, new_gli_after: int, segregation_basis: str,
-             percentage: dict[str, float], overrides: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (per key: key, country_gli, gli_status, gli_tier, segregated_spend, cumulative_value, gli_start_quarter)
-    and (per key x quarter: key, quarter, gli_type_yoy)."""
-    k = keys[["key", "country", "material_code", "category"]].copy()
-    k["cg"] = k["country"].astype(str) + "-" + k["material_code"].astype(str)
-    cy = current_month // 12
-    year = lambda qi: qi // 4  # noqa: E731
-
-    def months_with(df: pd.DataFrame, col: str) -> pd.DataFrame:
-        d = df[pd.to_numeric(df[col], errors="coerce").fillna(0) != 0][["key", "quarter"]].merge(k[["key", "cg"]], on="key")
-        d["qi"] = d["quarter"].map(quarter_index)
-        return d
-
-    act = months_with(actuals, "actual_volume")
-    fc = months_with(forecast_volume, "forecast_volume")
-    pv = months_with(prev_snap, "volume") if prev_snap is not None and len(prev_snap) else pd.DataFrame(columns=["cg", "qi"])
-
-    def first_in(d: pd.DataFrame, years: list[int]) -> dict[str, int]:
-        out = {}
-        for y in years:                       # first year that has any volume wins
-            s = d[d["qi"].map(year) == y].groupby("cg")["qi"].min()
-            for cg, qi in s.items():
-                out.setdefault(cg, q_start_month(int(qi)))
-        return out
-
-    a_intro = first_in(act, [cy - 1, cy])
-    f_intro = first_in(fc, [cy, cy + 1])
-    p_has = set(pv[pv["qi"].map(year).isin([cy, cy + 1])]["cg"]) if len(pv) else set()
-
-    g = pd.DataFrame({"cg": sorted(k["cg"].unique())})
-    g = g.merge(k.drop_duplicates("cg")[["cg", "country", "category"]], on="cg")
-    starts, types, sq = [], [], []
-    for cg in g["cg"]:
-        af = a_intro.get(cg, f_intro.get(cg))
-        pc = prev_heavy_month if (cg in p_has and prev_heavy_month is not None) else None
-        final = min(af, pc) if af is not None and pc is not None else (af if af is not None else pc)
-        start = None if final is None else min(final, current_month)
-        starts.append(start)
-        types.append("" if start is None else ("New" if new_gli_after < start <= current_month else "Existing"))
-        sq.append(None if start is None else q_of_month(start))
-    g["start"], g["gli_status"], g["start_qi"] = starts, types, sq
-
-    # ---------- GLI Type YOY per quarter ----------
-    qis = [quarter_index(q) for q in quarters]
-    yoy = g[["cg", "start_qi"]].merge(pd.DataFrame({"quarter": quarters, "qi": qis}), how="cross")
-    yoy["gli_type_yoy"] = yoy["start_qi"].notna() & (yoy["qi"] >= yoy["start_qi"].fillna(1e9)) & (yoy["qi"] <= yoy["start_qi"].fillna(-1e9) + 3)
-    new_at_base = set(yoy[(yoy["quarter"] == base_quarter) & yoy["gli_type_yoy"]]["cg"]) if base_quarter else set()
-
-    # ---------- segregated spend (04.05) ----------
-    a = actuals.merge(k[["key", "cg"]], on="key")
-    a["qi"] = a["quarter"].map(quarter_index)
-    a["eur"] = pd.to_numeric(a["actual_spend_eur"], errors="coerce").fillna(0.0)
-    if segregation_basis == "previous_year":
-        seg = a[a["qi"].map(year) == cy - 1].groupby("cg")["eur"].sum()
-    elif segregation_basis == "h1_actual_h2_snapshot":
-        h1 = a[(a["qi"].map(year) == cy) & (a["qi"] % 4 < 2)].groupby("cg")["eur"].sum()
-        h2 = pd.Series(dtype=float)
-        if seg_snap is not None and len(seg_snap):
-            s = seg_snap.merge(k[["key", "cg"]], on="key")
-            s["qi"] = s["quarter"].map(quarter_index)
-            h2 = s[(s["qi"].map(year) == cy) & (s["qi"] % 4 >= 2)].groupby("cg")["spend_eur"].sum()
-        seg = h1.add(h2, fill_value=0.0)
-    else:
-        seg = pd.Series(dtype=float)
-    g["seg"] = g["cg"].map(seg).fillna(0.0)
-
-    fv = forecast_volume.merge(k[["key", "cg"]], on="key")
-    fv = fv[fv["quarter"].map(quarter_index).map(year).isin([cy, cy + 1])]
-    has_fc = set(fv[pd.to_numeric(fv["forecast_volume"], errors="coerce").fillna(0) != 0]["cg"])
-
-    # ---------- cumulative ranking within country x network ----------
-    g["rank"] = g.groupby(["country", "category"])["seg"].rank(ascending=False, method="min")
-    g = g.sort_values(["country", "category", "rank", "cg"])
-    g["cum"] = g.groupby(["country", "category"])["seg"].cumsum()
-    g.loc[g["cg"].isin(new_at_base), "cum"] = 0.0
-    mx = g.groupby(["country", "category"])["cum"].transform("max")
-    g["cum_pct"] = np.divide(g["cum"], mx, out=np.zeros(len(g)), where=mx.to_numpy() != 0)
-    pct = g["category"].map(percentage).fillna(0.0)
-    thr = g.groupby(["country", "category"])["seg"].transform("sum") * pct
-    border = (g["cum_pct"] > pct) & (g["seg"] != 0)
-    g["border_rank"] = np.where(border, g["cum_pct"].where(border).groupby([g["country"], g["category"]]).rank(method="min"), 0)
-    top = g["cg"].isin(new_at_base) | (g["cum"] < thr) | (g["border_rank"] == 1) | ((g["seg"] == 0) & g["cg"].isin(has_fc))
-    g["gli_tier"] = np.where(top, "Top", "Tail")
-    if overrides is not None and len(overrides):
-        o = overrides.assign(cg=overrides["country"].astype(str) + "-" + overrides["material_code"].astype(str))
-        o = dict(zip(o["cg"], o["classification"].astype(str).str.title()))
-        g["gli_tier"] = [o.get(cg, t) if o.get(cg, "") in ("Top", "Tail") else t for cg, t in zip(g["cg"], g["gli_tier"])]
-
-    per_key = k[["key", "cg"]].merge(g[["cg", "gli_status", "gli_tier", "seg", "cum", "start_qi"]], on="cg", how="left")
-    per_key["gli_start_quarter"] = per_key["start_qi"].map(lambda v: "" if pd.isna(v) else f"FY{int(v) // 4}-Q{int(v) % 4 + 1}")
-    per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")
-    per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]
-    return per_key, per_kq
-`,h=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.
-
-Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),
-as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the
-quirks listed in that document, so results can be matched to Anaplan line by line.
-
-Sign convention (as in Anaplan): a POSITIVE impact is a SAVING (cost went down).
-    base_spend - (price + volume) == current_spend      when no gating applies
-    price == nmci + direct_fx + embedded_fx              always
-
-Pure functions: DataFrames in, DataFrames out, no I/O.
-
-Input: one row per cycle x key x quarter with these columns
-    cycle            str    forecast cycle name
-    key              str    the 5-key (any unique line identifier)
-    currency         str    original currency (optional; FX for the comparison period is looked up
-                            by currency x quarter, falling back to key x quarter if absent)
-    quarter          str    'FY27-Q1' style label (also accepts '2027-Q1' / '2027Q1')
-    actualised       bool   quarter is actualised in this cycle
-    last_actualised  bool   the most recent actualised quarter
-    actual_price     float  actual price, display currency (00.03)
-    actual_volume    float  actual volume (00.03)
-    actual_spend     float  actual spend, display currency (00.03)
-    forecast_price   float  final forecast price, original currency (04.02)
-    forecast_volume  float  forecast volume (00.04)
-    display_fx       float  OC to EUR (00.05: End Rate to LC / AVG EUR[LC])
-    fx               float  End Rate to LC (00.05 'Display Currency Exchange Rate.' for EUR), used for direct currency
-    avg_eur_rate_lc  float  AVG EUR of the local currency (QOQ direct currency only)
-    oc_eq_lc         bool   original currency equals local currency
-    emb_factor_coc   float  06.03 COC embedded factor
-    emb_factor_yoy   float  06.03 YOY embedded factor
-    emb_factor_qoq   float  06.03 QOQ embedded factor
-    price_validation int    1 = outlier without approval -> current price and spend set to 0
-    churn_coc        bool   COC GLI code churn applies (flag on, not excluded, type COC, within deviation band)
-    churn_yoy        bool   YOY GLI code churn applies (04.04 GLI Type - YOY, within deviation band)
-    wap_price        float  weighted average price, display currency (16.01)
-"""
-
-from __future__ import annotations
-
-import re
-
-import numpy as np
-import pandas as pd
-
-IMPACTS = ["price", "volume", "direct_fx", "embedded_fx", "nmci"]
-OUT_COLS = [
-    "key", "quarter",
-    "base_price", "base_volume", "base_spend",
-    "cur_price", "cur_volume", "cur_spend",
-    *IMPACTS, "unexplained", "excluded_spend",
-]
-
-_Q = re.compile(r"^(?:FY)?(\\d{2,4})-?Q([1-4])$", re.I)
-
-
-def quarter_index(label: str) -> int:
-    """Ordinal for a quarter label, so PREVIOUS and 'same quarter last year' are arithmetic."""
-    m = _Q.match(str(label).strip())
-    if not m:
-        raise ValueError(f"Quarter label not understood: {label!r} (expected e.g. 'FY27-Q1')")
-    return int(m.group(1)) * 4 + int(m.group(2)) - 1
-
-
-def quarter_label(qi: int) -> str:
-    return f"FY{qi // 4}-Q{qi % 4 + 1}"
-
-
-def month_ord(m: str) -> int:
-    """Month 'YYYY-MM' as an ordinal (months since year 2000)."""
-    y, mm = str(m).split("-")[:2]
-    return (int(y) % 100) * 12 + int(mm) - 1
-
-
-def _num(s: pd.Series) -> np.ndarray:
-    return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=float)
-
-
-def _flag(s: pd.Series) -> np.ndarray:
-    return s.fillna(False).astype(bool).to_numpy()
-
-
-def _div(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    out = np.zeros_like(a, dtype=float)
-    np.divide(a, b, out=out, where=b != 0)
-    return out
-
-
-def current_values(rows: pd.DataFrame) -> pd.DataFrame:
-    """Current price / volume / spend (display currency), shared by all three modules.
-
-    Price  = 0 if Price Validation <> 0; actual price if actualised; else forecast price x display FX
-    Volume = actual volume if actualised, else forecast volume (04.02 CC Volume; never zeroed)
-    Spend  = 0 if Price Validation <> 0; actual spend if actualised; else volume x price
-    \`excluded_spend\` keeps the spend a validated line would have had (not an Anaplan line item; for reporting).
-    """
-    df = rows.copy()
-    act = _flag(df["actualised"])
-    pv = _num(df["price_validation"]) != 0
-    fp = _num(df["forecast_price"]) * _num(df["display_fx"])
-    price = np.where(act, _num(df["actual_price"]), fp)
-    df["cur_volume"] = np.where(act, _num(df["actual_volume"]), _num(df["forecast_volume"]))
-    spend = np.where(act, _num(df["actual_spend"]), df["cur_volume"] * price)
-    df["cur_price"] = np.where(pv, 0.0, price)
-    df["cur_spend"] = np.where(pv, 0.0, spend)
-    df["excluded_spend"] = np.where(pv, spend, 0.0)
-    df["qi"] = df["quarter"].map(quarter_index)
-    return df
-
-
-def _fx_lookup(cur: pd.DataFrame, src: pd.DataFrame, shift: int, name: str) -> np.ndarray:
-    """FX of the comparison period. FX belongs to a currency, so look it up by currency x quarter
-    when a currency column exists (a new key in a known currency still gets its rate).
-    Missing rate (start of the timeline) -> current rate, i.e. no FX movement."""
-    by = "currency" if "currency" in cur.columns and "currency" in src.columns else "key"
-    fx = src[[by, "qi", "fx"]].drop_duplicates([by, "qi"]).copy()
-    fx["qi"] += shift
-    m = cur[[by, "qi", "fx"]].merge(fx.rename(columns={"fx": name}), on=[by, "qi"], how="left")
-    return np.where(m[name].isna(), _num(m["fx"]), _num(m[name]))
-
-
-def _finish(df, pp, pv, ps, price, volume, direct, embedded) -> pd.DataFrame:
-    """Price Validation <> 0 zeroes Price, Direct, Embedded and NMCI (not Volume: in every module the
-    Volume impact is computed from the zeroed current spend/price instead)."""
-    ok = _num(df["price_validation"]) == 0
-    df["base_price"], df["base_volume"], df["base_spend"] = pp, pv, ps
-    df["price"] = np.where(ok, price, 0.0)
-    df["volume"] = volume
-    df["direct_fx"] = np.where(ok, direct, 0.0)
-    df["embedded_fx"] = np.where(ok, embedded, 0.0)
-    df["nmci"] = df["price"] - (df["direct_fx"] + df["embedded_fx"])
-    df["unexplained"] = df["base_spend"] - df["price"] - df["volume"] - df["cur_spend"]
-    return df[OUT_COLS].sort_values(["key", "quarter"], key=lambda s: s.map(quarter_index) if s.name == "quarter" else s).reset_index(drop=True)
-
-
-def plain(df: pd.DataFrame) -> pd.DataFrame:
-    """Category columns (how the pipeline stores repeated text) back to plain text for the calculations."""
-    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]
-    return df.astype({c: object for c in cat}) if cat else df
-
-
-def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool = False) -> pd.DataFrame:
-    """07.02 COC impact: current cycle vs previous cycle, same key and quarter.
-
-    pre_validation=True gives the 'a' line items used by price validation (Forecast Pricea, NMCIa):
-    no Price Validation, and the impact formulas without the code churn branch (the base price still
-    uses the weighted-average price for churn keys, as Previous Cycle Price does)."""
-    current = plain(current)
-    previous = plain(previous)
-    if pre_validation:
-        current = current.assign(price_validation=0)
-    cur = current_values(current)
-    prv_all = current_values(previous.assign(price_validation=0))
-    prv = prv_all[["key", "qi", "forecast_price", "display_fx", "cur_volume"]]
-    prv = prv.rename(columns={"forecast_price": "snap_fp", "display_fx": "snap_dfx", "cur_volume": "snap_vol"})
-    df = cur.merge(prv, on=["key", "qi"], how="left")
-    df["prev_fx"] = _fx_lookup(cur, prv_all, 0, "prev_fx")
-
-    act = _flag(df["actualised"])
-    last = _flag(df["last_actualised"])
-    churn_q = _flag(df["churn_coc"]) & ~act             # WAP base price and churn volume: forecast quarters only
-    churn = np.zeros(len(df), bool) if pre_validation else churn_q
-    use_snap = ~act | last                              # snapshot for last actualised + forecast quarters
-    snap_price = _num(df["snap_fp"]) * _num(df["snap_dfx"])
-    snap_vol = _num(df["snap_vol"])
-
-    pp = np.where(churn_q, _num(df["wap_price"]), np.where(use_snap, snap_price, _num(df["actual_price"])))
-    pv = np.where(use_snap, snap_vol, _num(df["actual_volume"]))
-    ps = np.where(use_snap, pp * pv, _num(df["actual_spend"]))
-    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()
-
-    gate = np.where(churn, (pp == 0) | (cp == 0), (ps == 0) | (cs == 0))
-    price = np.where(gate, 0.0, (pp - cp) * cv)
-    either_zero = (ps == 0) | (cs == 0)
-    volume = np.where(churn, -cs - price, np.where(either_zero, ps - cs, (pv - cv) * pp))
-
-    oc_lc = _flag(df["oc_eq_lc"])
-    fx, prev_fx = _num(df["fx"]), _num(df["prev_fx"])
-    direct = np.where(gate | oc_lc, 0.0, _div(cs, fx) * (prev_fx - fx))
-    embedded = np.where(gate | ~oc_lc, 0.0, cs * _num(df["emb_factor_coc"]) * -1.0)
-
-    return _finish(df, pp, pv, ps, price, volume, direct, embedded)
-
-
-def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:
-    """07.01 YOY impact: each quarter vs the same quarter one year earlier, same cycle."""
-    cycle_rows = plain(cycle_rows)
-    cur = current_values(cycle_rows)
-    py = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend", "wap_price"]].copy()
-    py["qi"] += 4
-    py = py.rename(columns={"cur_price": "py_price", "cur_volume": "py_vol", "cur_spend": "py_spend", "wap_price": "py_wap"})
-    df = cur.merge(py, on=["key", "qi"], how="left")
-    df["py_fx"] = _fx_lookup(cur, cur, 4, "py_fx")
-
-    churn = _flag(df["churn_yoy"])
-    pyv, py_cp, py_cs = _num(df["py_vol"]), _num(df["py_price"]), _num(df["py_spend"])
-    pp = np.where(churn, _num(df["py_wap"]), py_cp)
-    ps = np.where(churn, pp * pyv, py_cs)
-    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()
-
-    price = np.where(np.where(churn, (pp == 0) | (cp == 0), (ps == 0) | (cs == 0)), 0.0, (pp - cp) * cv)
-    either_zero = (ps == 0) | (cs == 0)
-    volume = np.where(churn, -(cs - price), np.where(either_zero, ps - cs, (pyv - cv) * pp))
-
-    # currency gates look at the PY quarter's own current price / spend, not the churn (WAP) base
-    fx_gate = np.where(churn, (py_cp == 0) | (cp == 0), (py_cs == 0) | (cs == 0))
-    oc_lc = _flag(df["oc_eq_lc"])
-    fx = _num(df["fx"])
-    direct = np.where(fx_gate | oc_lc, 0.0, _div(cs, fx) * (_num(df["py_fx"]) - fx))
-    embedded = np.where(fx_gate | ~oc_lc, 0.0, cs * _num(df["emb_factor_yoy"]))   # no -1 in 07.01
-
-    return _finish(df, pp, pyv, ps, price, volume, direct, embedded)
-
-
-def qoq(cycle_rows: pd.DataFrame) -> pd.DataFrame:
-    """07.03 QOQ impact: each quarter vs PREVIOUS quarter, same cycle."""
-    cycle_rows = plain(cycle_rows)
-    cur = current_values(cycle_rows)
-    pq = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend"]].copy()
-    pq["qi"] += 1
-    pq = pq.rename(columns={"cur_price": "pq_price", "cur_volume": "pq_vol", "cur_spend": "pq_spend"})
-    df = cur.merge(pq, on=["key", "qi"], how="left")
-    df["pq_fx"] = _fx_lookup(cur, cur, 1, "pq_fx")
-
-    pp, pv, ps = _num(df["pq_price"]), _num(df["pq_vol"]), _num(df["pq_spend"])
-    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()
-
-    gate = (ps == 0) | (cs == 0)
-    price = np.where(gate, 0.0, (pp - cp) * cv)
-    volume = (pv - cv) * pp                              # no zero-spend fallback in 07.03
-
-    oc_lc = _flag(df["oc_eq_lc"])
-    fx = _num(df["fx"])
-    cs_oc = _div(cs, _num(df["display_fx"]))             # current spend in original currency
-    direct = np.where(gate | oc_lc, 0.0, _div(cs_oc * (_num(df["pq_fx"]) - fx), _num(df["avg_eur_rate_lc"])))
-    embedded = np.where(gate | ~oc_lc, 0.0, cs_oc * _num(df["emb_factor_qoq"]) * _num(df["display_fx"]))   # x OC to EUR
-
-    return _finish(df, pp, pv, ps, price, volume, direct, embedded)
-
-
-def summarise(lines: pd.DataFrame) -> dict:
-    """Totals and waterfall steps (saving-positive, as in Anaplan).
-
-    Waterfall: Base spend, then each impact subtracted (a saving lowers cost), then
-    'Unexplained' (code churn, new keys in QOQ, actual spend != price x volume),
-    landing on Current spend. Price is not a step: it equals NMCI + Direct FX + Embedded FX.
-    """
-    t = {c: float(lines[c].sum()) for c in ["base_spend", "cur_spend", *IMPACTS, "unexplained"]}
-    steps = [
-        {"step": "Base", "value": t["base_spend"], "total": True},
-        {"step": "Volume", "value": -t["volume"]},
-        {"step": "NMCI", "value": -t["nmci"]},
-        {"step": "Direct FX", "value": -t["direct_fx"]},
-        {"step": "Embedded FX", "value": -t["embedded_fx"]},
-        {"step": "Unexplained", "value": -t["unexplained"]},
-        {"step": "Current", "value": t["cur_spend"], "total": True},
-    ]
-    return {"totals": t, "steps": steps}
-`,g=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'
-line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them
-(14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).
-
-Sign convention as everywhere: positive = saving. Every part is gated by "base spend = 0 or current spend = 0 -> 0",
-and Others = NMCI - the sum of the named parts, so the parts always add up to NMCI.
-
-Index parts per key x quarter, given as data with the cost model index (table cost_model_index):
-    fs       feedstock part     cc  conversion part     forex  currency part     final  the whole index
-Cost models are not built in this app for now, so there is no gross / net / override split: a part that is not given
-is 0, and whatever the parts do not explain lands in Others.
-
-COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot), BQ = base quarter:
-    Actualization           t < BQ:  (Pp - Pc) x Vc - Direct - Embedded
-    Contract Actualization  t = BQ and CPE flag (CPE at BQ <> 0 and price source = Overrides): same formula
-    Baseline                t > BQ, or t = BQ without a CPE base quarter:
-                            (Pp_OC[FBQ] - Pc_OC[FBQ]) x PCF[t] x Vc x OC-to-EUR (previous cycle)
-    Feedstock / conversion  t <> BQ:  CF[t] x Vc x Pc[FBQ] (minus the parts before it, see below)
-    Forex in NMCI           t > BQ:   CF_forex[t] x Vc x Pc[FBQ] - Embedded
-  FBQ ('Find Base Quarters' / 14.27 Base Quarter) = BQ if the base quarter has a CPE source or an override price;
-      else Previous Year Q3 if the price in the previous quarter is 0; else the previous quarter.
-  d = quarters from FBQ to t.  PCF (previous-cycle index cumulative factor) = prod over FBQ+1..t of
-      (1 + previous cycle's Final Index), 0 if d <= 0.
-  CF (d = 1..5) = prod over FBQ+1..t of (1 + previous cycle's part) - prod of (1 + this cycle's part); 0 otherwise.
-      Conversion factors are ROUNDed to 2 decimals when d = 1 (as in the blueprint).
-  Feedstock = CF_fs x ..;  Conversion = CF_cc x .. .
-
-YOY (07.01), against the same quarter last year:
-    Base Actualization = C1 + C2 + C3 + C4 (14.28): the gap between each of the last four quarters' price and the
-        price the quarter before would have reached with the index and FX movement, carried forward to t:
-        R(k) = (1 + Final Index[t-k]) x ERL[t-k] / ERL[t-k-1]   (ERL = End Rate to LC)
-        C(m), a = t - m (m = 3, 2, 1, 0 for C1..C4): 0 if spend[a] = 0 (C1-C3);
-            spend[a-1] <> 0:  (P[a-1] x R(m) - P[a]) x R(m-1) .. R(0) x V[t]
-            else spend[a-2] <> 0:  (P[a-2] x R(m+1) x R(m) - P[a]) x R(m-1) .. R(0) x V[t];  else 0
-    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (forex minus Embedded)
-        with Y = prod over t-3..t of (1 + this cycle's part) - 1.
-
-QOQ (07.03), against the previous quarter:
-    Actualization           t < BQ:  (Pq-1 - Pq) x Vq - Direct - Embedded
-    Contract Actualization  t = BQ and CPE flag
-    Feedstock = -Pq-1 x fs[t] x Vq;  Conversion = -Pq-1 x cc[t] x Vq;  Forex = -Pq-1 x forex[t] x Vq - Embedded
-
-Pure functions: DataFrames in, DataFrame out.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine.impacts import plain, quarter_index
-
-PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",
-         "others"]
-COLS = [f"nmci_{p}" for p in PARTS]
-IDX = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
-OVERRIDES = "Overrides"
-CPE = "CPE"
-
-
-class _Grid:
-    """Key x quarter matrices on a contiguous quarter axis, so OFFSET / PREVIOUS are array shifts (0 outside)."""
-
-    def __init__(self, keys: list[str], qis: list[int]):
-        self.keys = keys
-        self.q0, self.nq = min(qis), max(qis) - min(qis) + 1
-        self.kpos = {k: i for i, k in enumerate(keys)}
-        self.t = np.arange(self.q0, self.q0 + self.nq)[None, :].repeat(len(keys), 0)
-
-    def mat(self, df: pd.DataFrame, col: str, fill=0.0) -> np.ndarray:
-        a = np.full((len(self.keys), self.nq), fill, dtype=object if isinstance(fill, str) else float)
-        d = df[df["key"].isin(self.kpos)]
-        r = d["key"].map(self.kpos).to_numpy()
-        c = d["quarter"].map(quarter_index).to_numpy() - self.q0
-        ok = (c >= 0) & (c < self.nq)
-        vals = d[col].to_numpy()
-        if not isinstance(fill, str):
-            vals = pd.to_numeric(d[col], errors="coerce").fillna(0.0).to_numpy(float)
-        a[r[ok], c[ok]] = vals[ok]
-        return a
-
-    def at(self, a: np.ndarray, qi: np.ndarray) -> np.ndarray:
-        """a[key, qi[key]] broadcast over quarters (qi: one quarter ordinal per key); 0 outside the axis."""
-        c = qi - self.q0
-        ok = (c >= 0) & (c < self.nq)
-        v = np.zeros(len(self.keys), dtype=a.dtype)
-        v[ok] = a[np.arange(len(self.keys))[ok], c[ok]]
-        return v[:, None].repeat(self.nq, 1)
-
-    def flat(self, mats: dict[str, np.ndarray], lines: pd.DataFrame) -> pd.DataFrame:
-        r = lines["key"].map(self.kpos).to_numpy()
-        c = lines["quarter"].map(quarter_index).to_numpy() - self.q0
-        out = lines[["key", "quarter"]].copy()
-        for n, m in mats.items():
-            out[n] = m[r, c]
-        return out
-
-
-def shift(a: np.ndarray, k: int) -> np.ndarray:
-    """Value k quarters earlier (OFFSET(x, -k)); 0 before the start of the timeline."""
-    if k == 0:
-        return a
-    out = np.zeros_like(a)
-    out[:, k:] = a[:, :-k]
-    return out
-
-
-def _z(cond, v):
-    return np.where(cond, 0.0, v)
-
-
-def _setup(lines: pd.DataFrame, rows: pd.DataFrame):
-    keys = sorted(set(lines["key"]))
-    qis = sorted({quarter_index(q) for q in pd.concat([lines["quarter"], rows["quarter"]])})
-    G = _Grid(keys, qis)
-    L = {c: G.mat(lines, c) for c in ["base_price", "base_spend", "cur_price", "cur_volume", "cur_spend", "nmci",
-                                       "direct_fx", "embedded_fx"]}
-    gate = (L["base_spend"] == 0) | (L["cur_spend"] == 0)
-    return G, L, gate
-
-
-def _base_quarter(rows: pd.DataFrame) -> int | None:
-    fc = rows.loc[~rows["actualised"].astype(bool), "quarter"]
-    return min(map(quarter_index, fc)) if len(fc) else None
-
-
-def _cpe(G: _Grid, rows: pd.DataFrame, bq: int):
-    """CPE flag (CPE at BQ <> 0 and source = Overrides) and CPE Base Quarter (override at BQ <> 0 or source at BQ = CPE)."""
-    src = G.mat(rows, "price_source", fill="")
-    cpe_bq = G.at(G.mat(rows, "cpe_price_oc"), np.full(len(G.keys), bq))
-    ovr_bq = G.at(G.mat(rows, "override_price_oc"), np.full(len(G.keys), bq))
-    src_bq = G.at(src, np.full(len(G.keys), bq))
-    flag = (cpe_bq != 0) & (src == OVERRIDES)
-    cpe_base = (ovr_bq != 0) | (src_bq == CPE)
-    return flag, cpe_base
-
-
-def _finish(G, L, gate, parts: dict[str, np.ndarray], lines: pd.DataFrame) -> pd.DataFrame:
-    m = {f"nmci_{p}": _z(gate, parts.get(p, 0.0) * np.ones_like(L["nmci"])) for p in PARTS if p != "others"}
-    m["nmci_others"] = L["nmci"] - sum(m.values())
-    return G.flat(m, lines)
-
-
-# ---------------------------------------------------------------- COC (07.02) ----------------------------------------
-
-def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
-    """lines: impacts.coc output. current / previous: the two cycles' pipeline rows."""
-    current = plain(current)
-    previous = plain(previous)
-    G, L, gate = _setup(lines, current)
-    bq = _base_quarter(current)
-    if bq is None:
-        return _finish(G, L, gate, {}, lines)
-    t = G.t
-    flag, cpe_base = _cpe(G, current, bq)
-    pyq3 = quarter_index(str(current["pyq3"].dropna().iloc[0])) if "pyq3" in current and current["pyq3"].notna().any() else bq - 5
-    pq = bq - 1
-
-    # current price in OC (0 under price validation, as 07.02 Current Cycle Price)
-    pv = G.mat(current, "price_validation")
-    cur_oc = _z(pv != 0, G.mat(current, "price_oc"))
-    fbq_k = np.where(cpe_base[:, 0], bq, np.where(G.at(cur_oc, np.full(len(G.keys), pq))[:, 0] == 0, pyq3, pq))
-    fbq = fbq_k[:, None].repeat(G.nq, 1)
-    d = t - fbq
-
-    # previous cycle price in OC at FBQ (07.02 Previous Cycle Price, original currency)
-    act = G.mat(current, "actualised") != 0
-    last = t == pq
-    churn = (G.mat(current, "churn_coc") != 0) & ~act
-    prev_oc = np.where(churn, G.mat(current, "wap_oc"),
-                       np.where(act & ~last, G.mat(current, "actual_price_oc"), G.mat(previous, "forecast_price")))
-    pp_oc_f, pc_oc_f = G.at(prev_oc, fbq_k), G.at(cur_oc, fbq_k)
-    pc_f = G.at(L["cur_price"], fbq_k)                     # Current Cycle Price (EUR) at FBQ
-
-    def cum(a: np.ndarray) -> np.ndarray:                  # prod over FBQ+1..t of (1 + a)
-        return np.cumprod(np.where(t > fbq, 1 + a, 1.0), axis=1)
-
-    pni = G.mat(previous, "idx_final")
-    pcf = _z(d <= 0, cum(pni))
-
-    def cf(part: str, round1: bool = False) -> np.ndarray:
-        v = cum(G.mat(previous, part)) - cum(G.mat(current, part))
-        if round1:
-            v = np.where(d == 1, np.round(v, 2), v)
-        return _z((d <= 0) | (d > 5), v)
-
-    vc = L["cur_volume"]
-    base = vc * pc_f
-    nmci_fx = (L["base_price"] - L["cur_price"]) * vc - L["direct_fx"] - L["embedded_fx"]
-    at_bq = t == bq
-    p = {}
-    p["actualization"] = np.where(t < bq, nmci_fx, 0.0)
-    p["contract_actualization"] = np.where(at_bq & flag, nmci_fx, 0.0)
-    p["baseline"] = np.where((t > bq) | (at_bq & ~cpe_base), (pp_oc_f - pc_oc_f) * pcf * vc * G.mat(current, "oc_to_eur_prev"), 0.0)
-    p["feedstock"] = _z(at_bq, cf("idx_fs") * base)
-    p["conversion"] = _z(at_bq, cf("idx_cc", True) * base)
-    p["forex"] = np.where(t > bq, cf("idx_forex") * base - L["embedded_fx"], 0.0)
-    return _finish(G, L, gate, p, lines)
-
-
-# ---------------------------------------------------------------- YOY (07.01) ----------------------------------------
-
-def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
-    """lines: impacts.yoy output. rows: the cycle's pipeline rows."""
-    rows = plain(rows)
-    G, L, gate = _setup(lines, rows)
-    P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]
-    idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")
-
-    def R(k: int) -> np.ndarray:                            # growth from t-k-1 to t-k
-        e1, e0 = shift(erl, k), shift(erl, k + 1)
-        return (1 + shift(idx, k)) * np.divide(e1, e0, out=np.zeros_like(e1), where=e0 != 0)
-
-    def C(m: int) -> np.ndarray:
-        a = m
-        carry = np.ones_like(P)
-        for k in range(m):
-            carry = carry * R(k)
-        one = (shift(P, a + 1) * R(m) - shift(P, a)) * carry * V
-        two = (shift(P, a + 2) * R(m + 1) * R(m) - shift(P, a)) * carry * V
-        v = np.where(shift(S, a + 1) != 0, one, np.where(shift(S, a + 2) != 0, two, 0.0))
-        return v if m == 0 else np.where(shift(S, a) == 0, 0.0, v)
-
-    def y(part: str) -> np.ndarray:
-        x = G.mat(rows, part)
-        return ((1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)
-
-    base = -1 * L["base_price"] * V
-    p = {"base_actualization": C(3) + C(2) + C(1) + C(0)}
-    p["feedstock"] = base * y("idx_fs")
-    p["conversion"] = base * y("idx_cc")
-    p["forex"] = base * y("idx_forex") - L["embedded_fx"]
-    return _finish(G, L, gate, p, lines)
-
-
-# ---------------------------------------------------------------- QOQ (07.03) ----------------------------------------
-
-def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
-    """lines: impacts.qoq output. rows: the cycle's pipeline rows."""
-    rows = plain(rows)
-    G, L, gate = _setup(lines, rows)
-    bq = _base_quarter(rows)
-    t = G.t
-    flag = _cpe(G, rows, bq)[0] & (t == bq) if bq is not None else np.zeros_like(t, bool)
-    bq = bq if bq is not None else 10**9
-    pq, vq = L["base_price"], L["cur_volume"]
-    nmci_fx = (pq - L["cur_price"]) * vq - L["direct_fx"] - L["embedded_fx"]
-    ix = {c: G.mat(rows, c) for c in IDX}
-    p = {}
-    p["actualization"] = np.where((t < bq) & ~flag, nmci_fx, 0.0)
-    p["contract_actualization"] = np.where((t == bq) & flag, nmci_fx, 0.0)
-    p["feedstock"] = -pq * ix["idx_fs"] * vq
-    p["conversion"] = -pq * ix["idx_cc"] * vq
-    p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]
-    return _finish(G, L, gate, p, lines)
-`,_=`"""Full model run from raw data only: nothing is taken from Anaplan.
-
-Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):
-    00.05 exchange rates        engine/fx.py
-    04.03 GLI type, Top / Tail  engine/gli.py
-    cost model index            given per cycle x key x quarter (table cost_model_index), not calculated here
-    06.02 embedded factors      engine/embedded.py
-    16.01 / 05.03 weighted-average prices   engine/wap.py
-    04.02 Forecast Engine       engine/forecast.py
-    code churn + price validation (here), then impact-ready rows for 07.01 - 07.03 (engine/impacts.py)
-
-Pure: a dict of DataFrames in, a DataFrame out. Tables and columns: INPUTS (required) and OPTIONAL.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-from engine import embedded, fx as fxm, gli, impacts, wap as wapm
-from engine.forecast import FP, forecast_cycle
-from engine.impacts import month_ord, quarter_index, quarter_label
-
-INPUTS: dict[str, list[str]] = {
-    # parameters (01.01 / 01.02 per cycle)
-    "cycles": ["cycle", "cycle_month", "actualised_quarters", "heavy", "consider_gli_code_churn", "snapshot_only",
-               "apply_price_validation", "model_logic"],
-    "currencies": ["currency", "eu_segment"],
-    "fx": ["cycle", "currency", "quarter", "avg_eur", "end_eur", "avg_usd", "end_usd"],
-    # master data
-    "keys": ["key", "material_code", "material", "category", "site", "country", "country_code", "uom", "payment_term",
-             "oc", "lc", "supplier", "supplier_code", "market", "pam_key", "creation_date", "purchase_commodity",
-             "muc", "gli_excluded"],
-    "gli_parameters": ["category", "percentage"],
-    # transactions
-    "actuals": ["key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"],
-    "forecast_volume": ["cycle", "key", "quarter", "forecast_volume"],
-    "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],
-    "overrides": ["cycle", "key", "quarter", "override_price_oc"],
-    "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],
-    # cost model index: the quarter's price movement from the cost model, given as data (not calculated here).
-    # A key with a row in the cycle counts as having a cost model. feedstock / conversion / forex are the index's
-    # parts for the NMCI breakdown (blank = 0; what they don't cover shows as Others).
-    "cost_model_index": ["cycle", "key", "quarter", "index", "feedstock", "conversion", "forex"],
-    # embedded exposure (06.02)
-    "embedded_exposure": ["cycle", "embedded_key", "currency", "quarter", "exposure_pct"],
-    # validation (03.10 - 03.12, 02.10 / 02.11)
-    "validation_limits": ["table", "country", "group", "coc_min", "coc_max", "nmci_min", "nmci_max"],
-    "deviation_bands": ["category", "min_dev", "max_dev"],
-}
-OPTIONAL: dict[str, list[str]] = {
-    "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals
-    "gli_overrides": ["cycle", "country", "material_code", "classification"],
-}
-ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]
-IDX_PARTS = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]
-INDEX_PARTS = {"feedstock": "idx_fs", "conversion": "idx_cc", "forex": "idx_forex", "index": "idx_final"}
-BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "pyq3", *IDX_PARTS]
-TRACE = ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "forecast_price",
-         "prev_price_oc", "coc_movement", "qoq_movement", "nmci_pre_validation", "coc_outlier", "nmci_outlier", "approved",
-         "gli_tier", "gli_status", "wap_oc", "latest4q_price_oc"]
-
-
-NUMERIC = {"actual_volume", "actual_spend_oc", "actual_spend_eur", "forecast_volume", "cpe_price_oc", "override_price_oc",
-           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "index", "feedstock", "conversion", "forex",
-           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev",
-           "actualised_quarters"}
-
-
-def _coerce(df: pd.DataFrame) -> pd.DataFrame:
-    """Numeric columns to numbers (blank = 0), so tables read as text work as well as typed ones."""
-    df = df.copy()
-    for c in df.columns:
-        if c in NUMERIC:
-            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
-    return df
-
-
-def _bool(s: pd.Series) -> pd.Series:
-    if s.dtype == bool:
-        return s
-    return s.astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y", "t"])
-
-
-def _num(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    df[cols] = df[cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
-    return df
-
-
-def latest4q(actuals: pd.DataFrame, quarters: list[str], n_act: int) -> pd.DataFrame:
-    """00.03 'CC - Latest 4 Q Price' for one cycle:
-        IF Last 4 Actuals AND OC Price <> 0 THEN OC Price ELSE PREVIOUS('CC - Latest 4 Q Price')
-    i.e. the most recent non-zero actual OC price within the cycle's last 4 actualised quarters,
-    carried forward into the forecast quarters (0 before that window)."""
-    window = set(quarters[max(0, n_act - 4):n_act])
-    a = actuals[["key", "quarter", "actual_price_oc"]].copy()
-    a["actual_price_oc"] = pd.to_numeric(a["actual_price_oc"], errors="coerce").fillna(0.0)
-    grid = pd.MultiIndex.from_product([sorted(a["key"].unique()), quarters], names=["key", "quarter"]).to_frame(index=False)
-    g = grid.merge(a, on=["key", "quarter"], how="left")
-    g["qi"] = g["quarter"].map(quarter_index)
-    g = g.sort_values(["key", "qi"])
-    v = g["actual_price_oc"].where(g["quarter"].isin(window) & (g["actual_price_oc"].fillna(0) != 0))
-    g["latest4q_price_oc"] = v.groupby(g["key"]).ffill().fillna(0.0)
-    return g[["key", "quarter", "latest4q_price_oc"]]
-
-
-def _previous_year_q3(cyc: pd.Series) -> str:
-    """01.01 'Previous Year Q3' (an entered parameter in Anaplan). Default: Q3 of the year before the cycle month."""
-    v = str(cyc.get("previous_year_q3", "") or "").strip()
-    if v and v.lower() != "nan":
-        return v
-    return f"FY{int(str(cyc['cycle_month'])[2:4]) - 1}-Q3"
-
-
-def _segregation_basis(cyc: pd.Series) -> str:
-    v = str(cyc.get("segregation_basis", "") or "").strip()
-    if v and v.lower() != "nan":
-        return v
-    m = int(str(cyc["cycle_month"]).split("-")[1])
-    return "previous_year" if m in (2, 5) else ("h1_actual_h2_snapshot" if m in (8, 10) else "none")
-
-
-def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Run every cycle. Returns impact-ready rows (impacts.py input columns) plus attributes and TRACE columns."""
-    t = {n: _coerce(df) for n, df in t.items()}
-    cycles = t["cycles"].copy().reset_index(drop=True)
-    for c in ("heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic"):
-        cycles[c] = _bool(cycles[c])
-
-    keys = t["keys"].copy()
-    keys["gli_excluded"] = _bool(keys["gli_excluded"])
-    keys["oc_eq_lc"] = keys["oc"] == keys["lc"]
-    keys["org_currency"], keys["local_currency"] = keys["oc"], keys["lc"]
-    keys["embedded_key"] = embedded.embedded_key(keys)
-
-    act_all = _num(t["actuals"].copy(), ["actual_volume", "actual_spend_oc", "actual_spend_eur"])
-    act_all["actual_price_oc"] = np.divide(act_all["actual_spend_oc"], act_all["actual_volume"],
-                                           out=np.zeros(len(act_all)), where=act_all["actual_volume"].to_numpy() != 0)
-    act_all["actual_price_eur"] = np.divide(act_all["actual_spend_eur"], act_all["actual_volume"],
-                                            out=np.zeros(len(act_all)), where=act_all["actual_volume"].to_numpy() != 0)
-    quarters = sorted(set(act_all["quarter"]) | set(t["forecast_volume"]["quarter"]) | set(t["snapshot_first_cycle"]["quarter"]),
-                      key=quarter_index)
-    fx_all = _num(t["fx"].copy(), ["avg_eur", "end_eur", "avg_usd", "end_usd"])
-    approvals = t.get("approvals", pd.DataFrame(columns=OPTIONAL["approvals"])).copy()
-    approvals["approved"] = _bool(approvals["approved"])
-    limits = t["validation_limits"].copy()
-    limits["table"] = limits["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v))
-    limits["group"] = limits["group"].astype(str)
-    limits["applicable"] = _bool(limits["applicable"]) if "applicable" in limits else True
-    bands = t["deviation_bands"].copy()
-    bands["category"] = bands["category"].astype(str)
-    bands = bands.set_index("category")
-    pct = dict(zip(t["gli_parameters"]["category"], pd.to_numeric(t["gli_parameters"]["percentage"], errors="coerce").fillna(0.0)))
-    opt = {n: t.get(n, pd.DataFrame(columns=c)) for n, c in OPTIONAL.items()}
-
-    def by_cycle(df: pd.DataFrame, name: str) -> pd.DataFrame:
-        return df[df["cycle"] == name].drop(columns="cycle")
-
-    cmi = t["cost_model_index"].copy()
-    for c in INDEX_PARTS:
-        cmi[c] = pd.to_numeric(cmi[c], errors="coerce").fillna(0.0) if c in cmi else 0.0
-
-    def cycle_index(name: str) -> pd.DataFrame:
-        """The cost model index per key x quarter for one cycle, with its NMCI-breakdown parts as idx_* columns."""
-        i = by_cycle(cmi, name)[["key", "quarter", *INDEX_PARTS]].drop_duplicates(["key", "quarter"], keep="last")
-        return i.rename(columns=INDEX_PARTS).assign(final_index=lambda d: d["idx_final"])
-
-    # ---------- the first cycle's snapshot ----------
-    first = cycles.iloc[0]
-    snaps: dict[str, pd.DataFrame] = {}
-    s0 = t["snapshot_first_cycle"].copy()
-    s0 = _num(s0, ["price_oc", "volume"])
-    s0["gli_type"] = s0["gli_type"].fillna("Existing").astype(str).replace("nan", "Existing")
-    kr0 = fxm.key_rates(keys, by_cycle(fx_all, first["cycle"]))
-    s0 = s0.merge(kr0, on=["key", "quarter"], how="left").fillna({"oc_to_eur": 0.0, "end_rate_to_lc": 0.0, "avg_eur_lc": 0.0})
-    s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]
-    snaps[first["cycle"]] = s0
-    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
-    first_rows = prev_rows
-    out = []
-    # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory
-    cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),
-            "cycle": pd.Index(cycles["cycle"].astype(str).unique()),
-            **{c: pd.Index(keys[c].fillna("").astype(str).unique()) for c in ATTRS + ["market"] if c in keys}}
-
-    for i, cyc in cycles.iterrows():
-        name = cyc["cycle"]
-        if i == 0 and bool(cyc["snapshot_only"]):
-            continue
-        prev = cycles.iloc[i - 1]
-        snap = snaps[prev["cycle"]]
-        n_act = int(cyc["actualised_quarters"])
-        actualised = set(quarters[:n_act])
-        base_q = quarters[n_act] if n_act < len(quarters) else None
-        act = act_all[act_all["quarter"].isin(actualised)]
-        fx_c, fx_p = by_cycle(fx_all, name), by_cycle(fx_all, prev["cycle"])
-        kr, kr_p = fxm.key_rates(keys, fx_c), fxm.key_rates(keys, fx_p)
-        fv = by_cycle(t["forecast_volume"], name)
-
-        # ---------- 04.03 GLI type and Top / Tail ----------
-        heavy_before = [month_ord(c["cycle_month"]) for _, c in cycles.iloc[:i].iterrows() if bool(c["heavy"])]
-        prev_heavy = heavy_before[-1] if heavy_before else None
-        nga = str(cyc.get("new_gli_after", "") or "")
-        new_after = month_ord(nga) if nga and nga.lower() != "nan" else (prev_heavy if prev_heavy is not None else -10**6)
-        seg_cycle = str(cyc.get("segregation_cycle", "") or "")
-        g_key, g_kq = gli.classify(
-            keys=keys, actuals=act, forecast_volume=fv, prev_snap=snap, seg_snap=snaps.get(seg_cycle),
-            quarters=quarters, base_quarter=base_q, current_month=month_ord(cyc["cycle_month"]), prev_heavy_month=prev_heavy,
-            new_gli_after=new_after, segregation_basis=_segregation_basis(cyc), percentage=pct,
-            overrides=by_cycle(opt["gli_overrides"], name) if len(opt["gli_overrides"]) else None)
-
-        # ---------- cost model index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------
-        idx = cycle_index(name)
-        if not bool(cyc["model_logic"]):         # 04.02 Net Index = 0 when Model Logic is off
-            idx["final_index"] = 0.0
-        emb = embedded.factors(by_cycle(t["embedded_exposure"], name), keys[["embedded_key", "lc"]], fx_c, fx_p)
-        w16 = wapm.wap_1601(keys, act, actualised, snap, quarters, kr_p)
-        w05 = wapm.top_avg_0503(keys, snap)
-
-        # ---------- 04.02 grid ----------
-        base = keys[["key"]].merge(pd.DataFrame({"quarter": quarters}), how="cross")
-        base["actualised"] = base["quarter"].isin(actualised)
-        g = (base.merge(keys, on="key", how="left")
-             .merge(g_key[["key", "gli_status", "gli_tier"]], on="key", how="left")
-             .merge(g_kq, on=["key", "quarter"], how="left")
-             .merge(act[["key", "quarter", "actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")
-             .merge(latest4q(act, quarters, n_act), on=["key", "quarter"], how="left")
-             .merge(fv, on=["key", "quarter"], how="left")
-             .merge(by_cycle(t["cpe_prices"], name), on=["key", "quarter"], how="left")
-             .merge(by_cycle(t["overrides"], name), on=["key", "quarter"], how="left")
-             .merge(w16, on=["key", "quarter"], how="left")
-             .merge(w05.rename(columns={"top_avg_oc": "wap_0503_oc"}), on=["key", "quarter"], how="left")
-             .merge(idx[["key", "quarter", "final_index", *IDX_PARTS]], on=["key", "quarter"], how="left")
-             .merge(emb.rename(columns={"coc_oc": "emb_factor_coc_oc", "coc_eur": "emb_factor_coc", "yoy": "emb_factor_yoy",
-                                        "qoq": "emb_factor_qoq"}), on=["embedded_key", "quarter"], how="left")
-             .merge(snap[["key", "quarter", "price_oc", "volume", "source"]].rename(
-                 columns={"price_oc": "prev_price_oc", "volume": "prev_volume", "source": "prev_source"}), on=["key", "quarter"], how="left")
-             .merge(kr, on=["key", "quarter"], how="left")
-             .merge(kr_p[["key", "quarter", "oc_to_eur"]].rename(columns={"oc_to_eur": "oc_to_eur_prev"}), on=["key", "quarter"], how="left"))
-        num = ["actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur", "latest4q_price_oc", "forecast_volume",
-               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index",
-               "emb_factor_coc_oc", "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "prev_price_oc", "prev_volume",
-               "end_rate_to_lc", "oc_to_eur", "avg_eur_lc", "oc_to_eur_prev", *IDX_PARTS]
-        g = _num(g, num)
-        g["gli_status"] = g["gli_status"].fillna("").astype(str)
-        g["gli_tier"] = g["gli_tier"].fillna("Tail").astype(str)
-        g["gli_type_yoy"] = g["gli_type_yoy"].fillna(False).astype(bool)
-        g["wap_1601_oc"] = g["wap_oc"]
-        g["has_cost_model"] = g["key"].isin(set(idx["key"]))
-
-        eng = forecast_cycle(g.assign(emb_factor_coc=g["emb_factor_coc_oc"]), heavy=bool(cyc["heavy"]))
-        g = g.drop(columns=["actualised"]).merge(eng.drop(columns=["prev_price_oc"]), on=["key", "quarter"], how="left")
-        g["pyq3"] = _previous_year_q3(cyc)
-        rows = _impact_rows(g, name, n_act, quarters)
-
-        # ---------- code churn (07.02 / 07.01) ----------
-        # Applicable: Consider GLI Code Churn on, GLI not excluded, GLI Type New (COC) / New-YOY in the quarter (YOY).
-        # Churn applies when NOT a deviation: Deviation % outside the 03.10 Min/Max band (one global band; a
-        # per-category row is used if given, else 'All'). COC Deviation % = current price / (16.01 WAP in OC x
-        # previous-cycle OC to EUR) - 1; YOY = current price / 16.01 WAP of the same quarter last year - 1; 0 if either is 0.
-        cp_ = rows["_cur_price"].to_numpy(float)
-        ref_coc = (g["wap_oc"] * g["oc_to_eur_prev"]).to_numpy(float)
-        wy = rows[["key", "quarter"]].merge(
-            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: quarter_label(quarter_index(q) + 4))),
-            on=["key", "quarter"], how="left")["wap_eur"].fillna(0.0).to_numpy(float)
-
-        def deviation(ref):
-            return np.where((ref != 0) & (cp_ != 0), np.divide(cp_, ref, out=np.zeros_like(cp_), where=ref != 0) - 1, 0.0)
-
-        glob = bands.loc["All"] if "All" in bands.index else None
-        lo = rows["category"].map(bands["min_dev"]).fillna(glob["min_dev"] if glob is not None else -np.inf).to_numpy(float)
-        hi = rows["category"].map(bands["max_dev"]).fillna(glob["max_dev"] if glob is not None else np.inf).to_numpy(float)
-        inside = lambda d: ~((d < lo) | (d > hi))  # noqa: E731
-        on = bool(cyc["consider_gli_code_churn"]) & ~rows["gli_excluded"].to_numpy(bool)
-        rows["churn_coc"] = on & (rows["gli_status"] == "New").to_numpy() & inside(deviation(ref_coc))
-        rows["churn_yoy"] = on & rows["gli_type_yoy"].to_numpy(bool) & inside(deviation(wy))
-
-        # ---------- price validation (04.02) ----------
-        rows["price_validation"] = 0
-        pre = impacts.coc(rows, prev_rows, pre_validation=True)[["key", "quarter", "nmci"]].rename(columns={"nmci": "nmci_pre_validation"})
-        rows = rows.merge(pre, on=["key", "quarter"], how="left")
-        rows = rows.merge(by_cycle(approvals, name), on=["key", "quarter"], how="left")
-        rows["approved"] = rows["approved"].fillna(False).astype(bool)
-        lim_grp = np.where(rows["category"] == FP, rows["market"].fillna(""), rows["category"])
-        lim_tbl = np.where(rows["category"] == FP, "03.12", "03.11")
-        L = pd.DataFrame({"table": lim_tbl, "country": rows["country"], "group": lim_grp}).merge(limits, on=["table", "country", "group"], how="left")
-        # 02.01 Price Validation Applicability: cycle switch on AND (Finished Products: 02.11 Country x Market flag;
-        # otherwise: 02.10 Country-PC flag AND Top GLI). Then forecast quarter; approval OR within the band -> 0, else 1.
-        # CoC Movement % is 0 when there is no previous-cycle price, and is still tested against the band.
-        is_fp = (rows["category"] == FP).to_numpy()
-        flag = L["applicable"].fillna(True).astype(bool).to_numpy()
-        applic = bool(cyc["apply_price_validation"]) & np.where(is_fp, flag, flag & (rows["gli_tier"] == "Top").to_numpy())
-        rows["pv_applicable"] = applic
-        fc = applic & ~rows["actualised"].to_numpy() & ~rows["approved"].to_numpy()
-        cm_ = rows["coc_movement"].to_numpy()
-        coc_out = fc & ((cm_ < L["coc_min"].fillna(-np.inf).to_numpy()) | (cm_ > L["coc_max"].fillna(np.inf).to_numpy()))
-        nm = rows["nmci_pre_validation"].fillna(0).to_numpy()
-        nmci_out = fc & ((nm < L["nmci_min"].fillna(-np.inf).to_numpy()) | (nm > L["nmci_max"].fillna(np.inf).to_numpy()))
-        rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out
-        rows["price_validation"] = (coc_out | nmci_out).astype(int)
-
-        out.append(_compact(rows.assign(snapshot_cycle=False), cats))   # stored compactly; the next cycle works on the plain rows
-        prev_rows = rows
-        # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------
-        snaps[name] = pd.DataFrame({
-            "key": g["key"], "quarter": g["quarter"], "price_oc": g["forecast_price"], "volume": g["cc_volume"],
-            "source": g["price_source"], "gli_type": g["gli_status"],
-            "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})
-
-    if bool(first["snapshot_only"]) and out:
-        # the snapshot cycle itself, as a base for cycle on cycle only (it has no impacts of its own)
-        attrs = [c for c in ATTRS + ["market"] if c in keys.columns]
-        s = first_rows.merge(keys[["key", *attrs]], on="key", how="left").assign(cycle=first["cycle"], snapshot_cycle=True)
-        out.insert(0, _compact(s, cats))
-    res = pd.concat(out, ignore_index=True)
-    res = res.drop(columns=[c for c in res.columns if c.startswith("_")])
-    for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too
-        if not isinstance(res[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(res[c]):
-            res[c] = res[c].astype("category")
-    return res
-
-
-def _compact(df: pd.DataFrame, cats: dict[str, pd.Index]) -> pd.DataFrame:
-    """Text columns with a fixed set of values as categories (the same categories in every cycle, so they stay
-    categories when the cycles are put together)."""
-    df = df.copy(deep=False)
-    for c, values in cats.items():
-        if c in df.columns and not isinstance(df[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(df[c]):
-            v = df[c].fillna("").astype(str)
-            extra = pd.Index(v.unique()).difference(values)
-            df[c] = pd.Categorical(v, categories=values.append(extra) if len(extra) else values)
-    return df
-
-
-def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -> pd.DataFrame:
-    act = g["actualised"].astype(bool)
-    r = pd.DataFrame({
-        "cycle": cycle, "key": g["key"], "quarter": g["quarter"], "actualised": act,
-        "last_actualised": g["quarter"] == (quarters[n_act - 1] if n_act else None),
-        "actual_price": np.where(act, g["actual_price_eur"], 0.0),
-        "actual_volume": np.where(act, g["actual_volume"], 0.0),
-        "actual_spend": np.where(act, g["actual_spend_eur"], 0.0),
-        "forecast_price": g["forecast_price"], "forecast_volume": g["forecast_volume"],
-        "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"], "oc_eq_lc": g["oc_eq_lc"],
-        "emb_factor_coc": g["emb_factor_coc"], "emb_factor_yoy": g["emb_factor_yoy"], "emb_factor_qoq": g["emb_factor_qoq"],
-        "wap_price": g["wap_eur"],
-    })
-    for c in ATTRS + ["market", "gli_tier", "gli_status", "gli_type_yoy", "gli_excluded"]:
-        if c in g:
-            r[c] = g[c].to_numpy()
-    for c in ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "prev_price_oc",
-              "coc_movement", "qoq_movement", "wap_oc", "latest4q_price_oc"]:
-        r[c] = g[c].to_numpy()
-    r["price_oc"] = np.where(act, g["actual_price_oc"], g["forecast_price"])     # current price, original currency
-    for c in BREAKDOWN_IN[1:]:
-        r[c] = g[c].to_numpy()
-    r["_cur_price"] = np.where(act, r["actual_price"], r["forecast_price"] * r["display_fx"])
-    return r
-
-
-def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: pd.DataFrame, quarters: list[str],
-                   idx: pd.DataFrame) -> pd.DataFrame:
-    """Impact-input rows for the snapshot cycle, so the first real cycle has a COC base (and an index snapshot)."""
-    n_act = int(cyc["actualised_quarters"])
-    g = (snap.merge(keys[["key", "oc_eq_lc"]], on="key", how="left")
-         .merge(idx[["key", "quarter", *IDX_PARTS]], on=["key", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})
-         .merge(act[["key", "quarter", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")
-         ).fillna({"actual_price_eur": 0, "actual_volume": 0, "actual_spend_eur": 0})
-    a = g["quarter"].map(lambda q: quarters.index(q) < n_act)
-    return pd.DataFrame({
-        "key": g["key"], "quarter": g["quarter"], "actualised": a, "last_actualised": g["quarter"] == quarters[n_act - 1],
-        "actual_price": np.where(a, g["actual_price_eur"], 0), "actual_volume": np.where(a, g["actual_volume"], 0),
-        "actual_spend": np.where(a, g["actual_spend_eur"], 0), "forecast_price": g["price_oc"],
-        "forecast_volume": g["volume"], "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"],
-        "oc_eq_lc": g["oc_eq_lc"], "emb_factor_coc": 0.0, "emb_factor_yoy": 0.0, "emb_factor_qoq": 0.0, "price_validation": 0,
-        "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],
-        **{c: g[c] for c in IDX_PARTS},
-    })
-`,v=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.
-
-Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new
-material code inherits the price history of the code it replaces (code churn).
-
-16.01, per PAM key x quarter:
-    Spend in OC = actualised quarter (this cycle): sum of actual OC spend, else sum of the previous cycle's
-                  snapshot spend (05.10 price x 05.11 volume)
-    Volume      = sum of actual volume with non-zero spend; if that is 0, the previous cycle's snapshot volume
-                  (lines with a price)
-    WAP in OC   = Spend in OC / Volume
-    WAP (EUR)   = actual EUR spend / Volume if non-zero, else WAP in OC x OC to EUR of the previous cycle
-05.03, per PAM key x quarter, from the previous cycle's snapshot:
-    New keys (previous-cycle GLI type New):  sum of price x volume / sum of volume
-    otherwise: the price of the most recently created key in the PAM key (among keys with a price)
-04.02 Weighted Average Price = 05.03 for Top + New keys, else 16.01 WAP in OC.
-"""
-
-from __future__ import annotations
-
-import numpy as np
-import pandas as pd
-
-
-def _div(a, b):
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    out = np.zeros_like(a)
-    np.divide(a, b, out=out, where=b != 0)
-    return out
-
-
-def wap_1601(keys: pd.DataFrame, actuals: pd.DataFrame, actualised: set[str], snap: pd.DataFrame,
-             quarters: list[str], oc_to_eur_prev: pd.DataFrame) -> pd.DataFrame:
-    """keys: key, pam_key. actuals (this cycle's actualised quarters only): key, quarter, actual_volume,
-    actual_spend_oc, actual_spend_eur. snap (previous cycle): key, quarter, price_oc, volume.
-    oc_to_eur_prev: key, quarter, oc_to_eur (previous cycle). Returns key, quarter, wap_oc, wap_eur."""
-    grid = keys[["key", "pam_key"]].merge(pd.DataFrame({"quarter": quarters}), how="cross")
-    g = (grid.merge(actuals[["key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"]], on=["key", "quarter"], how="left")
-             .merge(snap[["key", "quarter", "price_oc", "volume"]], on=["key", "quarter"], how="left")).fillna(0.0)
-    g["act_q"] = g["quarter"].isin(actualised)
-    g["snap_spend"] = g["price_oc"] * g["volume"]
-    g["nz_vol"] = np.where(g["actual_spend_oc"] != 0, g["actual_volume"], 0.0)
-    g["snap_nz_vol"] = np.where(g["price_oc"] != 0, g["volume"], 0.0)
-    p = g.groupby(["pam_key", "quarter"]).agg(act_spend=("actual_spend_oc", "sum"), snap_spend=("snap_spend", "sum"),
-                                               nz=("nz_vol", "sum"), snz=("snap_nz_vol", "sum"), eur=("actual_spend_eur", "sum"),
-                                               act_q=("act_q", "first")).reset_index()
-    spend = np.where(p["act_q"], p["act_spend"], p["snap_spend"])
-    vol = np.where(p["nz"] != 0, p["nz"], p["snz"])
-    p["wap_oc"] = _div(spend, vol)
-    p["wap_eur_raw"] = _div(p["eur"], vol)
-    out = grid.merge(p[["pam_key", "quarter", "wap_oc", "wap_eur_raw"]], on=["pam_key", "quarter"], how="left")
-    out = out.merge(oc_to_eur_prev[["key", "quarter", "oc_to_eur"]], on=["key", "quarter"], how="left").fillna(0.0)
-    out["wap_eur"] = np.where(out["wap_eur_raw"] != 0, out["wap_eur_raw"], out["wap_oc"] * out["oc_to_eur"])
-    return out[["key", "quarter", "wap_oc", "wap_eur"]]
-
-
-def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:
-    """keys: key, pam_key, creation_date. snap (previous cycle): key, quarter, price_oc, volume, gli_type.
-    Returns key, quarter, top_avg_oc (the PAM key's value, repeated on each key)."""
-    k = keys[["key", "pam_key", "creation_date"]].copy()
-    k["cd"] = pd.to_datetime(k["creation_date"], errors="coerce")
-    s = snap[["key", "quarter", "price_oc", "volume", "gli_type"]].merge(k[["key", "pam_key", "cd"]], on="key", how="inner")
-    # Rank by creation date among the PAM key's codes that HAVE a previous-cycle price in the quarter (assumption:
-    # a new code with no price yet must not hide the price of the code it replaces).
-    priced = s["price_oc"] != 0
-    s["rank"] = s["cd"].where(priced).groupby([s["pam_key"], s["quarter"]]).rank(ascending=False, method="first")
-    new = s["gli_type"].astype(str).eq("New")
-    s["top_new"] = np.where(new, s["price_oc"] * s["volume"], 0.0)
-    s["top_exist"] = np.where(s["rank"] == 1, s["price_oc"], 0.0)
-    s["vol_exist"] = np.where((s["top_exist"] != 0) & s["gli_type"].astype(str).eq("Existing"), 1.0, 0.0)
-    s["vol_top"] = np.where(new & (s["top_new"] != 0), s["volume"], 0.0)
-    p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()
-    p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))
-    return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]
+(function(){var e=`"""Buyer input (Buyer's Cockpit) at 5 Key level, on the loaded master and transaction data (app/master.py).\r
+\r
+For a cycle, every key in the 5 Key master gets a price for each quarter:\r
+\r
+    actualised quarter   the actual OC price of that quarter (read-only)\r
+    forecast quarter     the first that applies, in this order (PRECEDENCE):\r
+                         Override        the buyer's override price for that key and quarter\r
+                         CPE             the CPE price of this cycle (non-zero)\r
+                         Previous cycle  the forecast price of the previous cycle for the same quarter (when that cycle's\r
+                                         data is loaded and its price was not Missing)\r
+                         Last actual     first forecast quarter only: the latest non-zero actual price\r
+                         Previous quarter later quarters: the price of the quarter before\r
+                         Missing         none of the above\r
+\r
+Actualised quarters are the quarters in the cycle's actuals; forecast quarters run from the next quarter to Q4 of the\r
+following year. Prices are in the key's original currency (OC).\r
+\r
+Exceptions on a key (any forecast quarter):\r
+    Missing price     the price source is Missing\r
+    QoQ exception     the price moves more than the QoQ limit against the quarter before (first forecast quarter: the\r
+                      latest actual price)\r
+    CoC exception     the price differs more than the CoC limit from the previous cycle's price for that quarter\r
+\r
+    Missing price     the price source is Missing; "with demand" when that quarter has forecast volume (its forecast\r
+                      exposure is valued at the latest actual price, else at a CPE or previous-cycle price of another\r
+                      quarter, else at the median latest actual EUR price of the same GLI and unit at other keys),\r
+                      "no demand" otherwise\r
+\r
+Lines: Top / Tail from the key's GLI classification; "No recent actual volume" = no actual volume in the last four\r
+actualised quarters, otherwise "Recent actual volume".\r
+\r
+Missing data is returned as None (an actual quarter with no actual, a quarter with no volume loaded, no CPE or no\r
+previous-cycle price), a loaded zero as 0.\r
+\r
+Money (EUR), per forecast quarter with forecast volume (table \`volume\`) and the key's OC -> EUR rate (rates at 5 Key,\r
+else the ratio of EUR to OC actual spend, else 1 for EUR keys):\r
+    forecast spend    price x volume x rate\r
+    price impact      (price - latest actual price) x volume x rate: what the forecast prices cost against today's price\r
+    override impact   (override price - price the key would have without the override) x volume x rate\r
+\r
+Review: a buyer marks a key as reviewed (table md_bi_review); a key with an override counts as reviewed. Keys with a QoQ\r
+or CoC exception or a missing price with demand that are not reviewed are "pending".\r
+\r
+Overrides are kept in the same database (table md_bi_override), one row per cycle, key and quarter, with who, when\r
+and why; every change is also logged (md_bi_override_log: old and new price). Unsaved overrides can be previewed\r
+(preview): prices before and after, later quarters that change because they carry the price forward, and the money. Results per cycle are cached until the data or an override changes.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import csv\r
+import gc\r
+import io\r
+import re\r
+import threading\r
+\r
+from app.master import MasterDB, _ckey, _qkey, now, quarter as anaplan_quarter, snapshot_cycles\r
+\r
+PRECEDENCE = [\r
+    ("Override", "The buyer's override price for the key and quarter."),\r
+    ("CPE", "The CPE price loaded for this cycle (non-zero)."),\r
+    ("Previous cycle", "The previous cycle's forecast price for the same quarter."),\r
+    ("Last actual", "First forecast quarter only: the latest non-zero actual price."),\r
+    ("Previous quarter", "Later quarters: the price of the quarter before."),\r
+    ("Missing", "No price from any of the above."),\r
+]\r
+SOURCES = ["Actual", *[p[0] for p in PRECEDENCE]]\r
+ATTRS = ["key", "gli_code", "description", "site_code", "site", "country", "supplier", "buyer", "network", "pt", "pc",\r
+         "uom", "incoterm_code", "oc", "gli_classification"]\r
+FILTERS = ["buyer", "network", "pt", "pc", "site", "country", "supplier", "gli_classification"]\r
+EXCEPTIONS = {"missing": "Missing price", "missing_demand": "Missing price with forecast demand",\r
+              "missing_nodemand": "Missing price, no forecast demand", "qoq": "QoQ exception", "coc": "CoC exception",\r
+              "override": "Has an override", "pending": "Pending review", "reviewed": "Reviewed", "unvalued": "No exchange rate"}\r
+REVIEW_FLAGS = {"qoq", "coc", "missing_demand"}\r
+STATUS = {True: "No recent actual volume", False: "Recent actual volume"}   # no actual volume in the last 4 actualised quarters\r
+DEFAULT_LIMIT = 0.10\r
+MAX_FORECAST_QUARTERS = 9\r
+\r
+\r
+class InputError(Exception):\r
+    pass\r
+\r
+\r
+def qlabel(y: int, q: int) -> str:\r
+    return f"FY{y % 100:02d}-Q{q}"\r
+\r
+\r
+def qnext(qs: str, n: int = 1) -> str:\r
+    y, q = _qkey(qs)\r
+    i = y * 4 + (q - 1) + n\r
+    return qlabel(i // 4, i % 4 + 1)\r
+\r
+\r
+def _num(v) -> float | None:\r
+    """'1.234,5' / '1,234.5' / '12,5' / 12.5 -> float; '' -> None."""\r
+    if v is None:\r
+        return None\r
+    if isinstance(v, (int, float)):\r
+        return float(v)\r
+    s = str(v).strip().replace("\\xa0", "").replace(" ", "")\r
+    if not s:\r
+        return None\r
+    if "," in s and "." in s:\r
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")\r
+    elif "," in s:\r
+        s = s.replace(",", ".") if s.count(",") == 1 else s.replace(",", "")\r
+    try:\r
+        return float(s)\r
+    except ValueError:\r
+        raise InputError(f"'{v}' is not a number.") from None\r
+\r
+\r
+def _rel(a: float, b: float) -> float | None:\r
+    return (a / b - 1) if a and b else None\r
+\r
+\r
+class Cockpit:\r
+    def __init__(self, db: MasterDB):\r
+        self.db = db\r
+        self._cache: dict[tuple, dict] = {}\r
+        self._cycles: tuple | None = None\r
+        self._lock = threading.RLock()\r
+        self._cycles_lock = threading.Lock()   # the cycle list never waits for a calculation (which holds _lock)\r
+        with db.tx() as s:\r
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "\r
+                 "reason text, by_user text, at text)")\r
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_ck ON md_bi_override (cycle, key)")\r
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_review (cycle text, key text, by_user text, at text)")\r
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_review_ck ON md_bi_review (cycle, key)")\r
+            # every override change ever saved (md_bi_override keeps only the current price)\r
+            s.ex("CREATE TABLE IF NOT EXISTS md_bi_override_log (cycle text, key text, quarter text, old_price double precision, "\r
+                 "new_price double precision, reason text, by_user text, at text)")\r
+            s.ex("CREATE INDEX IF NOT EXISTS md_bi_override_log_ck ON md_bi_override_log (cycle, key)")\r
+\r
+    # ----- data -----\r
+    def _stamp(self) -> tuple:\r
+        """Changes whenever a table is loaded. Overrides are applied to the cached result as they are saved."""\r
+        return tuple(self.db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0])\r
+\r
+    def cycles(self) -> list[str]:\r
+        stamp = self._stamp()\r
+        with self._cycles_lock:\r
+            if self._cycles is None or self._cycles[0] != stamp:\r
+                self._cycles = (stamp, self.db.cycles())\r
+            return self._cycles[1]\r
+\r
+    def compute(self, cycle: str) -> dict:\r
+        with self._lock:\r
+            stamp = self._stamp()\r
+            if self._cache.get("stamp") != stamp:\r
+                self._cache = {"stamp": stamp}\r
+            if cycle not in self._cache:\r
+                # millions of small objects: the garbage collector would scan them again and again while they are built\r
+                # and on every later request; build without it and then freeze them (they are freed normally later)\r
+                was = gc.isenabled()\r
+                gc.disable()\r
+                try:\r
+                    self._cache[cycle] = self._compute(cycle)\r
+                finally:\r
+                    if was:\r
+                        gc.enable()\r
+                gc.freeze()\r
+            return self._cache[cycle]\r
+\r
+    def _previous_cycle(self, cycle: str) -> str | None:\r
+        """The latest earlier cycle: a loaded cycle, or a loaded previous cycle snapshot."""\r
+        earlier = [c for c in {*self.db.cycles(), *snapshot_cycles(self.db)} if _ckey(c) < _ckey(cycle)]\r
+        return max(earlier, key=_ckey) if earlier else None\r
+\r
+    def _snapshot(self, prev: str, fq: list[str]) -> tuple[dict, dict]:\r
+        """Prices of a loaded previous cycle snapshot (it wins over recalculating that cycle: it is its final forecast)."""\r
+        prices: dict[str, dict[str, float]] = {}\r
+        want = set(fq)\r
+        for k, q, p in self.db._q("SELECT key, quarter, price_oc FROM md_snapshot WHERE cycle = ?", (prev,)):\r
+            if p and q in want:\r
+                prices.setdefault(k, {})[q] = p\r
+        return prices, {k: {q: ("Snapshot", q, prev) for q in d} for k, d in prices.items()}\r
+\r
+    def _compute(self, cycle: str) -> dict:\r
+        db = self.db\r
+        acts: dict[str, dict[str, tuple[float, float, float, float]]] = {}\r
+        for k, q, vol, price, spend, oc_spend in db._q(\r
+                "SELECT key, quarter, volume, oc_price, eur_spend, oc_spend FROM md_actuals WHERE cycle = ?", (cycle,)):\r
+            acts.setdefault(k, {})[q] = (vol or 0.0, price or 0.0, spend or 0.0, oc_spend or 0.0)\r
+        cpe: dict[str, dict[str, float]] = {}\r
+        for k, q, p in db._q("SELECT key, quarter, cpe_price_oc FROM md_cpe WHERE cycle = ?", (cycle,)):\r
+            if p:\r
+                cpe.setdefault(k, {})[q] = p\r
+        ovr: dict[str, dict[str, float]] = {}\r
+        for k, q, p in db._q("SELECT key, quarter, price_oc FROM md_bi_override WHERE cycle = ?", (cycle,)):\r
+            ovr.setdefault(k, {})[q] = p\r
+        vol: dict[str, dict[str, float]] = {}\r
+        for k, q, v in db._q("SELECT key, quarter, volume FROM md_volume WHERE cycle = ?", (cycle,)):\r
+            if v is not None:                    # a loaded zero is kept (shown as 0, not as 'no data')\r
+                vol.setdefault(k, {})[q] = v or 0.0\r
+        rev = {k: (by, at) for k, by, at in db._q("SELECT key, by_user, at FROM md_bi_review WHERE cycle = ?", (cycle,))}\r
+\r
+        act_q = sorted({q for d in acts.values() for q in d}, key=_qkey)\r
+        cpe_q = sorted({q for d in cpe.values() for q in d}, key=_qkey)\r
+        first = qnext(act_q[-1]) if act_q else cpe_q[0] if cpe_q else None\r
+        fq: list[str] = []\r
+        if first:\r
+            last = qlabel(_qkey(first)[0] + 1, 4)\r
+            if cpe_q and _qkey(cpe_q[-1]) > _qkey(last):\r
+                last = cpe_q[-1]\r
+            q = first\r
+            while _qkey(q) <= _qkey(last) and len(fq) < MAX_FORECAST_QUARTERS:\r
+                fq.append(q)\r
+                q = qnext(q)\r
+        hist = act_q[-4:]\r
+\r
+        prev = self._previous_cycle(cycle)\r
+        prev_prices: dict[str, dict[str, float]] = {}\r
+        prev_origin: dict[str, dict[str, tuple]] = {}\r
+        if prev and prev in snapshot_cycles(db):\r
+            prev_prices, prev_origin = self._snapshot(prev, fq)\r
+        elif prev:\r
+            pr = self.compute(prev)\r
+            idx = {q: i for i, q in enumerate(pr["quarters"])}\r
+            for k, row in pr["rows"].items():\r
+                d = {q: row["price"][idx[q]] for q in fq if q in idx and row["src"][idx[q]] not in ("Missing", "Actual")\r
+                     and row["price"][idx[q]]}\r
+                if d:\r
+                    prev_prices[k] = d\r
+                    prev_origin[k] = {q: row["fo"][idx[q] - len(pr["actualised"])] for q in d}\r
+\r
+        ctx = {"acts": acts, "cpe": cpe, "ovr": ovr, "prev": prev_prices, "prev_origin": prev_origin, "act_q": act_q, "hist": hist, "fq": fq,\r
+               "quarters": [*hist, *fq], "vol": vol, "rev": rev, "cycle": cycle, "fx": self._fx(cycle, fq)}\r
+        attrs = [dict(zip(ATTRS, rec)) for rec in db._q(f"SELECT {', '.join(ATTRS)} FROM md_five_key")]\r
+        # reference EUR price per GLI and unit (median of each key's latest actual EUR price), to value missing prices of\r
+        # keys that have no price of their own\r
+        by_gli: dict[tuple[str, str], list[float]] = {}\r
+        for a in attrs:\r
+            ka = acts.get(a["key"])\r
+            if not ka:\r
+                continue\r
+            for q in reversed(act_q):\r
+                x = ka.get(q)\r
+                if x and x[0] and x[2]:\r
+                    by_gli.setdefault((a["gli_code"], a["uom"]), []).append(x[2] / x[0])\r
+                    break\r
+        ctx["gli_ref"] = {g: sorted(v)[len(v) // 2] for g, v in by_gli.items()}\r
+        rows = {a["key"]: self._row(ctx, a) for a in attrs}\r
+        return {"cycle": cycle, "previous": prev if prev_prices else None, "previous_cycle": prev,\r
+                "quarters": ctx["quarters"], "actualised": hist, "forecast": fq, "rows": rows, "ctx": ctx}\r
+\r
+    def _fx(self, cycle: str, fq: list[str]) -> dict[str, list[float]]:\r
+        """OC -> EUR rate per key for the forecast quarters, from the rates at 5 Key (a quarter without a rate takes the\r
+        latest earlier one, else the first later one)."""\r
+        sets: dict[str, dict[str, float]] = {}\r
+        for sid, q, v in self.db._q("SELECT rate_set, quarter, rate FROM md_fx_rates WHERE cycle = ? AND rate_type = ?",\r
+                                    (cycle, "oc_to_eur")):\r
+            sets.setdefault(sid, {})[q] = v or 0.0\r
+        vecs: dict[str, list[float]] = {}\r
+        for sid, d in sets.items():\r
+            have = sorted((q for q, v in d.items() if v), key=_qkey)\r
+            vec = []\r
+            for q in fq:\r
+                if d.get(q):\r
+                    vec.append(d[q])\r
+                    continue\r
+                earlier = [x for x in have if _qkey(x) <= _qkey(q)]\r
+                vec.append(d[earlier[-1]] if earlier else d[have[0]] if have else 0.0)\r
+            vecs[sid] = vec\r
+        return {k: vecs[sid] for k, sid in self.db._q("SELECT key, oc_to_eur FROM md_fx_key WHERE cycle = ?", (cycle,))\r
+                if sid in vecs}\r
+\r
+    @staticmethod\r
+    def _row(ctx: dict, a: dict) -> dict:\r
+        k, hist, fq, quarters = a["key"], ctx["hist"], ctx["fq"], ctx["quarters"]\r
+        ka, kc = ctx["acts"].get(k, {}), ctx["cpe"].get(k, {})\r
+        ko, kp = ctx["ovr"].get(k, {}), ctx["prev"].get(k, {})\r
+        price: list = []                                             # None: no actual for that quarter\r
+        is_new, spend_4q, volume_4q = True, 0.0, 0.0\r
+        for q in hist:\r
+            x = ka.get(q)\r
+            if x is None:\r
+                price.append(None)\r
+                continue\r
+            price.append(x[1])\r
+            if x[0]:\r
+                is_new = False\r
+            volume_4q += x[0]\r
+            spend_4q += x[2]\r
+        src = ["Actual"] * len(hist)\r
+        latest_q = None\r
+        if ka:\r
+            for q in reversed(ctx["act_q"]):\r
+                x = ka.get(q)\r
+                if x is not None and x[1]:\r
+                    latest_q = q\r
+                    break\r
+        latest = ka[latest_q][1] if latest_q else 0.0\r
+        cyc = ctx.get("cycle", "")\r
+        ko_origin = ctx.get("prev_origin", {}).get(k, {})\r
+        flags = set()\r
+\r
+        def track(use_override: bool) -> tuple[list[float], list[str], list]:\r
+            """Price, source and origin per forecast quarter. The origin is where the price first came from,\r
+            (source, quarter, cycle): for a carried price the quarter it was carried from, for a previous-cycle price\r
+            that cycle's own origin."""\r
+            before, ps, ss, os_ = latest, [], [], []\r
+            org = ("Actual", latest_q, cyc) if latest_q else None\r
+            for i, q in enumerate(fq):\r
+                if use_override and q in ko:\r
+                    p, s, org = ko[q], "Override", ("Override", q, cyc)\r
+                elif kc.get(q):\r
+                    p, s, org = kc[q], "CPE", ("CPE", q, cyc)\r
+                elif kp.get(q):\r
+                    p, s = kp[q], "Previous cycle"\r
+                    org = ko_origin.get(q) or ("Previous cycle", q, cyc)\r
+                elif before:\r
+                    p, s = before, ("Last actual" if i == 0 else "Previous quarter")\r
+                else:\r
+                    p, s, org = 0.0, "Missing", None\r
+                ps.append(p)\r
+                ss.append(s)\r
+                os_.append(org)\r
+                before = p\r
+            return ps, ss, os_\r
+\r
+        fp, fs, fo = track(True)\r
+        calc = track(False)[0] if ko else fp\r
+        price += fp\r
+        src += fs\r
+        if ko:\r
+            flags.add("override")\r
+\r
+        # money, EUR\r
+        kv = ctx["vol"].get(k, {})\r
+        vols = [kv.get(q, 0.0) for q in fq] if kv else [0.0] * len(fq)\r
+        rate = ctx["fx"].get(k)\r
+        if not rate:\r
+            eur = ocs = 0.0\r
+            for x in ka.values():\r
+                eur += x[2]\r
+                ocs += x[3]\r
+            r0 = eur / ocs if eur and ocs else 1.0 if (a["oc"] or "").upper() == "EUR" else 0.0\r
+            rate = [r0] * len(fq)\r
+        ref = latest or next((x for x in kc.values() if x), 0.0) or next((x for x in kp.values() if x), 0.0)\r
+        ref_eur = 0.0 if ref else ctx.get("gli_ref", {}).get((a["gli_code"], a["uom"]), 0.0)   # same GLI elsewhere, EUR\r
+        fc_spend = impact = ovr_impact = exposure = miss_vol = 0.0\r
+        demand_q = priced_q = 0\r
+        miss_demand = miss_any = unvalued = False\r
+        for i, q in enumerate(fq):\r
+            p, v, x = fp[i], vols[i], rate[i]\r
+            if fs[i] == "Missing":\r
+                miss_any = True\r
+            if not v:\r
+                continue\r
+            demand_q += 1\r
+            if not x:\r
+                unvalued = True\r
+            if fs[i] == "Missing":\r
+                miss_demand = True\r
+                miss_vol += v\r
+                exposure += v * ref * x if ref else v * ref_eur\r
+                continue\r
+            priced_q += 1\r
+            fc_spend += p * v * x\r
+            if latest:\r
+                impact += (p - latest) * v * x\r
+            if fs[i] == "Override" and calc[i]:\r
+                ovr_impact += (p - calc[i]) * v * x\r
+        # key level: the largest move against the quarter before, and the change against the previous cycle (weighted by\r
+        # forecast volume where there is some)\r
+        qoq_max, before = None, latest\r
+        for p in fp:\r
+            m = _rel(p, before)\r
+            if m is not None and (qoq_max is None or abs(m) > abs(qoq_max)):\r
+                qoq_max = m\r
+            before = p\r
+        coc_pct = None\r
+        if kp:\r
+            both = [i for i in range(len(fq)) if fp[i] and kp.get(fq[i])]\r
+            w = [vols[i] for i in both] if any(vols[i] for i in both) else [1.0] * len(both)\r
+            den = sum(kp[fq[i]] * wi for i, wi in zip(both, w))\r
+            coc_pct = sum(fp[i] * wi for i, wi in zip(both, w)) / den - 1 if den else None\r
+        if miss_any:\r
+            flags.add("missing")\r
+            flags.add("missing_demand" if miss_demand else "missing_nodemand")\r
+        if unvalued:\r
+            flags.add("unvalued")\r
+        reviewed = ctx["rev"].get(k)\r
+        cls = (a["gli_classification"] or "").upper()\r
+        return {\r
+            **{c: a[c] for c in ATTRS},\r
+            "tier": "Top" if "TOP" in cls else "Tail" if "TAIL" in cls else "",\r
+            "new": is_new, "spend_4q": spend_4q, "volume_4q": volume_4q,\r
+            "latest_actual": latest, "latest_q": latest_q,\r
+            "price": price, "src": src, "fo": fo,\r
+            # the per-quarter detail is built only for the rows shown or downloaded (_detail)\r
+            "_kc": kc, "_kp": kp, "_ko": ko, "_kv": kv, "_rate": rate, "_calc": calc, "_hist": hist, "_fq": fq,\r
+            "fc_volume": (sum(vols) if any(q in kv for q in fq) else None) if kv else None, "qoq_max": qoq_max, "coc_pct": coc_pct,\r
+            "fc_spend": fc_spend, "impact": impact, "ovr_impact": ovr_impact,\r
+            "exposure": exposure, "exposure_valued": bool(ref or ref_eur),\r
+            "exposure_basis": "own" if ref else "same GLI" if ref_eur else "", "missing_volume": miss_vol,\r
+            "demand_q": demand_q, "priced_q": priced_q,\r
+            "reviewed_by": reviewed,\r
+            "flags": flags,\r
+        }\r
+\r
+    def _apply_overrides(self, cycle: str, changes: list[dict]) -> None:\r
+        """Updates the cached result for the changed keys only; later cycles (which read this one) are recalculated."""\r
+        with self._lock:\r
+            res = self._cache.get(cycle)\r
+            if res is None:\r
+                return\r
+            ctx = res["ctx"]\r
+            for c in changes:\r
+                d = ctx["ovr"].setdefault(c["key"], {})\r
+                if c["new"] is None:\r
+                    d.pop(c["quarter"], None)\r
+                else:\r
+                    d[c["quarter"]] = c["new"]\r
+            ks = {c["key"] for c in changes}\r
+            for k in ks:\r
+                res["rows"][k] = self._row(ctx, res["rows"][k])\r
+            self._changed(res, ks)\r
+            for other in [c for c in self._cache if c != "stamp" and _ckey(c) > _ckey(cycle)]:\r
+                del self._cache[other]\r
+\r
+    def set_review(self, cycle: str, keys: list[str], reviewed: bool, user: str) -> list[str]:\r
+        """Marks keys as reviewed (or not). Returns the keys that changed."""\r
+        res = self.compute(cycle)\r
+        unknown = [k for k in keys if k not in res["rows"]]\r
+        if unknown:\r
+            raise InputError(f"Not in the 5 Key master: {', '.join(unknown[:5])}.")\r
+        ctx = res["ctx"]\r
+        changed = [k for k in dict.fromkeys(keys) if (k in ctx["rev"]) != reviewed]\r
+        if not changed:\r
+            return []\r
+        at = now()\r
+        with self.db.tx() as s:\r
+            for k in changed:\r
+                s.ex("DELETE FROM md_bi_review WHERE cycle = ? AND key = ?", (cycle, k))\r
+                if reviewed:\r
+                    s.ex("INSERT INTO md_bi_review VALUES (?, ?, ?, ?)", (cycle, k, user, at))\r
+        with self._lock:\r
+            for k in changed:\r
+                if reviewed:\r
+                    ctx["rev"][k] = (user, at)\r
+                else:\r
+                    ctx["rev"].pop(k, None)\r
+                res["rows"][k] = self._row(ctx, res["rows"][k])\r
+            self._changed(res, changed)\r
+        return changed\r
+\r
+    # ----- exceptions with limits -----\r
+    @staticmethod\r
+    def _flags(r: dict, nh: int, qoq_lim: float, coc_lim: float) -> set[str]:\r
+        f = set(r["flags"])\r
+        before = r["latest_actual"]\r
+        kp, fq, price = r["_kp"], r["_fq"], r["price"]\r
+        for i, q in enumerate(fq):\r
+            p = price[nh + i]\r
+            if before and p and abs(p / before - 1) > qoq_lim:\r
+                f.add("qoq")\r
+            c = kp.get(q) if kp else None\r
+            if c and p and abs(p / c - 1) > coc_lim:\r
+                f.add("coc")\r
+            before = p\r
+        if r["reviewed_by"] or "override" in f:\r
+            f.add("reviewed")\r
+        elif f & REVIEW_FLAGS:\r
+            f.add("pending")\r
+        return f\r
+\r
+    def _select(self, cycle: str, filters: dict[str, str] | None, q: str, exception: str, source: str, tier: str,\r
+                status: str, qoq_limit: float, coc_limit: float):\r
+        """The keys in the attribute filters and search (base, which the KPIs count) and of those the keys the grid\r
+        shows (shown), each with its exception flags."""\r
+        if cycle not in self.cycles():\r
+            raise InputError(f"No transaction data is loaded for cycle '{cycle}'.")\r
+        res = self.compute(cycle)\r
+        nh = len(res["actualised"])\r
+        filters = {k: v for k, v in (filters or {}).items() if k in FILTERS and v}\r
+        terms = [t for t in q.lower().split() if t]\r
+        with self._lock:\r
+            fc = res.setdefault("flags", {}).setdefault((qoq_limit, coc_limit), {})   # flags per limits, kept\r
+        fl = list(filters.items())\r
+        base = []           # keys that pass the attribute filters (the KPIs count these)\r
+        for k, r in res["rows"].items():\r
+            if fl and any((r[a] or "") != v for a, v in fl):\r
+                continue\r
+            if terms:\r
+                hay = r.get("_hay")\r
+                if hay is None:\r
+                    hay = r["_hay"] = " ".join(str(r[c] or "") for c in ATTRS).lower()\r
+                if not all(t in hay for t in terms):\r
+                    continue\r
+            f = fc.get(k)\r
+            if f is None:\r
+                f = fc[k] = self._flags(r, nh, qoq_limit, coc_limit)\r
+            base.append((r, f))\r
+        shown = [(r, f) for r, f in base\r
+                 if (not exception or exception in f)\r
+                 and (not source or source in r["src"][nh:])\r
+                 and (not tier or r["tier"] == tier)\r
+                 and (not status or (status == "new") == r["new"])]\r
+        return res, nh, filters, base, shown\r
+\r
+    def _query(self, cycle: str, filters, q: str, exception: str, source: str, tier: str, status: str, sort: str,\r
+               qoq_limit: float, coc_limit: float, figures: bool = True):\r
+        """The keys for one set of filters, sorted, with the KPIs: kept until something changes, so paging, going back\r
+        to a filter and downloading do not calculate again."""\r
+        res = self.compute(cycle) if cycle in self.cycles() else None\r
+        fkey = (tuple(sorted((k, v) for k, v in (filters or {}).items() if k in FILTERS and v)), q, exception, source,\r
+                tier, status, sort, qoq_limit, coc_limit)\r
+        if res is not None:\r
+            with self._lock:\r
+                hit = res.setdefault("queries", {}).get(fkey)\r
+            if hit and (hit["kpi"] is not None or not figures):\r
+                return res, len(res["actualised"]), dict(fkey[0]), hit\r
+        res, nh, filters, base, shown = self._select(cycle, filters, q, exception, source, tier, status, qoq_limit,\r
+                                                     coc_limit)\r
+        self._sort(shown, sort)\r
+        hit = {"shown": shown, "kpi": None, "summary": None, "mix": None}\r
+        if figures:\r
+            # the figures depend on the attribute filters, search and limits only, not on focus or sort\r
+            bkey = (fkey[0], q, qoq_limit, coc_limit)\r
+            with self._lock:\r
+                fig = res.setdefault("figures", {}).get(bkey)\r
+            if fig is None:\r
+                kpi, mix = self._kpis(base, nh)\r
+                fig = {"kpi": kpi, "mix": mix, "summary": self._summary(base)}\r
+                with self._lock:\r
+                    res["figures"][bkey] = fig\r
+                    while len(res["figures"]) > 16:\r
+                        res["figures"].pop(next(iter(res["figures"])))\r
+            hit.update(fig)\r
+        with self._lock:\r
+            qs = res.setdefault("queries", {})\r
+            qs[fkey] = hit\r
+            while len(qs) > 16:                                   # keep the most recent ones\r
+                qs.pop(next(iter(qs)))\r
+        return res, nh, filters, hit\r
+\r
+    def _changed(self, res: dict, keys) -> None:\r
+        """Rows of these keys were recalculated: drop what was kept for them."""\r
+        for fc in res.get("flags", {}).values():\r
+            for k in keys:\r
+                fc.pop(k, None)\r
+        res.get("queries", {}).clear()\r
+        res.get("figures", {}).clear()\r
+\r
+    # ----- the screen -----\r
+    def view(self, cycle: str, filters: dict[str, str] | None = None, q: str = "", exception: str = "",\r
+             source: str = "", tier: str = "", status: str = "", sort: str = "spend", offset: int = 0, limit: int = 50,\r
+             qoq_limit: float = DEFAULT_LIMIT, coc_limit: float = DEFAULT_LIMIT) -> dict:\r
+        res, nh, filters, qr = self._query(cycle, filters, q, exception, source, tier, status, sort, qoq_limit, coc_limit)\r
+        shown, kpi, summary, mix = qr["shown"], qr["kpi"], qr["summary"], qr["mix"]\r
+        limit = max(1, min(int(limit), 200))\r
+        page = shown[max(0, offset): offset + limit]\r
+        return {\r
+            "cycle": cycle, "previous_cycle": res["previous_cycle"], "previous_used": res["previous"] is not None,\r
+            "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],\r
+            "kpis": kpi, "summary": summary, "source_mix": mix, "has_volume": bool(res["ctx"]["vol"]), "total": len(shown), "offset": offset,\r
+            "rows": [self._out(r, f) for r, f in page],\r
+            "options": self._options_cached(res, filters),\r
+            "precedence": [{"source": s, "rule": w} for s, w in PRECEDENCE],\r
+            "limits": {"qoq": qoq_limit, "coc": coc_limit},\r
+        }\r
+\r
+    @staticmethod\r
+    def _sort(shown: list, sort: str) -> None:\r
+        if sort == "key":\r
+            shown.sort(key=lambda x: x[0]["key"])\r
+        elif sort == "exceptions":\r
+            shown.sort(key=lambda x: (-len(x[1] & (REVIEW_FLAGS | {"missing_nodemand"})), -x[0]["fc_spend"]))\r
+        elif sort == "impact":\r
+            shown.sort(key=lambda x: -abs(x[0]["impact"]))\r
+        elif sort == "qoq":\r
+            shown.sort(key=lambda x: -abs(x[0]["qoq_max"] or 0))\r
+        elif sort == "coc":\r
+            shown.sort(key=lambda x: -abs(x[0]["coc_pct"] or 0))\r
+        elif sort == "volume":\r
+            shown.sort(key=lambda x: -(x[0]["fc_volume"] or 0))\r
+        elif sort == "override_impact":\r
+            shown.sort(key=lambda x: -abs(x[0]["ovr_impact"]))\r
+        elif sort == "exposure":\r
+            shown.sort(key=lambda x: (-x[0]["exposure"], -x[0]["missing_volume"], -x[0]["spend_4q"]))\r
+        elif sort == "spend_4q":\r
+            shown.sort(key=lambda x: -x[0]["spend_4q"])\r
+        else:\r
+            shown.sort(key=lambda x: (-x[0]["fc_spend"], -x[0]["spend_4q"]))\r
+\r
+    @staticmethod\r
+    def _detail(r: dict, name: str) -> list:\r
+        """A per-quarter list over all quarters (actualised + forecast) for one row."""\r
+        hist, fq = r["_hist"], r["_fq"]\r
+        nh = len(hist)\r
+        if name == "origin":\r
+            return [*([None] * nh), *r["fo"]]\r
+        if name == "calc":\r
+            return [*([0.0] * nh), *r["_calc"]]\r
+        if name == "rate":\r
+            return [*([0.0] * nh), *r["_rate"]]\r
+        if name == "vol":\r
+            kv = r["_kv"]\r
+            return [*([None] * nh), *[kv.get(q) for q in fq]]           # None: no volume loaded\r
+        d = {"cpe": r["_kc"], "prev": r["_kp"], "override": r["_ko"]}[name]\r
+        return [d.get(q) for q in (*hist, *fq)]\r
+\r
+    @staticmethod\r
+    def _out(r: dict, f: set[str]) -> dict:\r
+        return {**{k: r[k] for k in ATTRS}, "tier": r["tier"], "status": STATUS[r["new"]],\r
+                "spend_4q": round(r["spend_4q"], 2), "volume_4q": r["volume_4q"], "latest_actual": r["latest_actual"],\r
+                "latest_q": r["latest_q"], "price": r["price"], "src": r["src"],\r
+                **{n: Cockpit._detail(r, n) for n in ("origin", "cpe", "prev", "override", "calc", "vol", "rate")},\r
+                "fc_volume": r["fc_volume"],\r
+                "qoq_max": r["qoq_max"], "coc_pct": r["coc_pct"], "fc_spend": round(r["fc_spend"], 2), "impact": round(r["impact"], 2),\r
+                "ovr_impact": round(r["ovr_impact"], 2), "exposure": round(r["exposure"], 2),\r
+                "exposure_valued": r["exposure_valued"], "exposure_basis": r["exposure_basis"], "missing_volume": r["missing_volume"],\r
+                "reviewed_by": list(r["reviewed_by"]) if r["reviewed_by"] else None, "flags": sorted(f)}\r
+\r
+    @staticmethod\r
+    def _kpis(base: list[tuple[dict, set[str]]], nh: int) -> tuple[list[dict], dict[str, int]]:\r
+        """Line counts and spend per group, and how often each price source is used, in one pass."""\r
+        names = ["Total lines", STATUS[True], STATUS[False], "Top lines", "Tail lines", "QoQ exception", "CoC exception",\r
+                 "Missing price", "Overridden"]\r
+        n = [0] * 9\r
+        s4 = [0.0] * 9\r
+        fc = [0.0] * 9\r
+        mix: dict[str, int] = {s: 0 for s in SOURCES[1:]}\r
+        for r, f in base:\r
+            hit = (True, r["new"], not r["new"], r["tier"] == "Top", r["tier"] == "Tail", "qoq" in f, "coc" in f,\r
+                   "missing" in f, "override" in f)\r
+            a, b = r["spend_4q"], r["fc_spend"]\r
+            for i, h in enumerate(hit):\r
+                if h:\r
+                    n[i] += 1\r
+                    s4[i] += a\r
+                    fc[i] += b\r
+            for x in r["src"][nh:]:\r
+                mix[x] += 1\r
+        return [{"name": names[i], "lines": n[i], "spend_4q": round(s4[i], 2), "fc_spend": round(fc[i], 2)}\r
+                for i in range(9)], mix\r
+\r
+    @staticmethod\r
+    def _summary(base: list[tuple[dict, set[str]]]) -> dict:\r
+        """The headline figures for the keys in the current filters."""\r
+        rs = [r for r, _ in base]\r
+        demand_q = sum(r["demand_q"] for r in rs)\r
+        priced_q = sum(r["priced_q"] for r in rs)\r
+        miss = [r for r, f in base if "missing_demand" in f]\r
+        miss.sort(key=lambda r: (-r["exposure"], -r["missing_volume"]))\r
+        by_basis = lambda b: sum(1 for r in miss if r["exposure_basis"] == b)  # noqa: E731\r
+        count = lambda flag: sum(1 for _, f in base if flag in f)  # noqa: E731\r
+        up = sum(r["impact"] for r in rs if r["impact"] > 0)\r
+        return {\r
+            "forecast_spend": round(sum(r["fc_spend"] for r in rs), 2),\r
+            "lines_with_demand": sum(1 for r in rs if r["demand_q"]),\r
+            "spend_4q": round(sum(r["spend_4q"] for r in rs), 2),\r
+            "coverage": {"priced": priced_q, "with_demand": demand_q,\r
+                         "pct": round(priced_q / demand_q, 4) if demand_q else None},\r
+            "impact": round(sum(r["impact"] for r in rs), 2), "impact_up": round(up, 2),\r
+            "impact_down": round(sum(r["impact"] for r in rs if r["impact"] < 0), 2),\r
+            "override_impact": round(sum(r["ovr_impact"] for r in rs), 2), "overridden": count("override"),\r
+            "reviewed": count("reviewed"), "pending": count("pending"),\r
+            "missing_demand": {"lines": len(miss), "exposure": round(sum(r["exposure"] for r in miss), 2),\r
+                               "not_valued": sum(1 for r in miss if not r["exposure_valued"]),\r
+                               "valued_same_gli": by_basis("same GLI"),\r
+                               "top": [{"key": r["key"], "description": r["description"], "exposure": round(r["exposure"], 2),\r
+                                        "valued": r["exposure_valued"], "basis": r["exposure_basis"],\r
+                                        "missing_volume": r["missing_volume"], "uom": r["uom"]}\r
+                                       for r in miss[:5]]},\r
+            "missing_nodemand": count("missing_nodemand"),\r
+            "unvalued": count("unvalued"),\r
+        }\r
+\r
+    def _options_cached(self, res: dict, filters: dict[str, str]) -> dict[str, list[str]]:\r
+        cache = res.setdefault("options", {})\r
+        k = tuple(sorted(filters.items()))\r
+        if k not in cache:\r
+            cache[k] = self._options(res, filters)\r
+        return cache[k]\r
+\r
+    @staticmethod\r
+    def _options(res: dict, filters: dict[str, str]) -> dict[str, list[str]]:\r
+        """Values for each filter among keys matching the *other* filters, so the lists narrow as you pick."""\r
+        out: dict[str, set[str]] = {k: set() for k in FILTERS}\r
+        for r in res["rows"].values():\r
+            for k in FILTERS:\r
+                if all((r[o] or "") == v for o, v in filters.items() if o != k):\r
+                    if r[k]:\r
+                        out[k].add(r[k])\r
+        return {k: sorted(v) for k, v in out.items()}\r
+\r
+    def key_detail(self, cycle: str, key: str) -> dict:\r
+        res = self.compute(cycle)\r
+        r = res["rows"].get(key)\r
+        if not r:\r
+            raise InputError(f"Key '{key}' is not in the 5 Key master.")\r
+        hist = {q: v for q, v in self.db._q("SELECT quarter, oc_price FROM md_actuals WHERE cycle = ? AND key = ?",\r
+                                                (cycle, key))}\r
+        log = [dict(zip(["quarter", "price_oc", "reason", "by", "at"], x)) for x in self.db._q(\r
+            "SELECT quarter, price_oc, reason, by_user, at FROM md_bi_override WHERE cycle = ? AND key = ?", (cycle, key))]\r
+        history = [dict(zip(["quarter", "old", "new", "reason", "by", "at"], x)) for x in self.db._q(\r
+            "SELECT quarter, old_price, new_price, reason, by_user, at FROM md_bi_override_log WHERE cycle = ? AND key = ?",\r
+            (cycle, key))]\r
+        history.sort(key=lambda h: (h["at"] or "", _qkey(h["quarter"])), reverse=True)\r
+        return {**self._out(r, self._flags(r, len(res["actualised"]), DEFAULT_LIMIT, DEFAULT_LIMIT)),\r
+                "quarters": res["quarters"], "actualised": res["actualised"], "forecast": res["forecast"],\r
+                "actuals_all": dict(sorted(hist.items(), key=lambda kv: _qkey(kv[0]))), "overrides": log,\r
+                "history": history}\r
+\r
+    # ----- overrides -----\r
+    def _validate(self, cycle: str, rows: list[dict]) -> tuple[list[dict], list[dict]]:\r
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the real changes\r
+        ({key, quarter, old, new}) and the rows in error ({key, quarter, error})."""\r
+        res = self.compute(cycle)\r
+        fq = set(res["forecast"])\r
+        latest: dict[tuple[str, str], dict] = {}\r
+        for i, r in enumerate(rows, 1):\r
+            k, q = str(r.get("key", "")).strip(), anaplan_quarter(str(r.get("quarter", "")).strip())\r
+            latest[(k, q)] = {**r, "_i": r.get("_row") or i}      # the last value given for a cell wins\r
+        changes, errors = [], []\r
+\r
+        def err(k: str, q: str, r: dict, problem: str) -> None:\r
+            v = r.get("price")\r
+            errors.append({"row": r["_i"], "key": k, "quarter": q, "value": "" if v is None else str(v), "problem": problem,\r
+                           "error": f"{'Row ' + str(r['_i']) + ': ' if r.get('_row') else ''}{k or '(no 5 Key)'} {q}: {problem}"})\r
+\r
+        for (k, q), r in latest.items():\r
+            try:\r
+                p = _num(r.get("price"))\r
+            except InputError as e:\r
+                err(k, q, r, str(e))\r
+                continue\r
+            if k not in res["rows"]:\r
+                err(k, q, r, "not in the 5 Key master.")\r
+                continue\r
+            if q not in fq:\r
+                err(k, q, r, f"not a forecast quarter of {cycle} ({', '.join(res['forecast'])}).")\r
+                continue\r
+            if p is not None and p <= 0:\r
+                err(k, q, r, "a price must be above zero (write 'remove' to go back to the calculated price).")\r
+                continue\r
+            old = res["rows"][k]["_ko"].get(q)\r
+            if (old is None and p is None) or (old is not None and p is not None and abs(old - p) < 1e-9):\r
+                continue\r
+            changes.append({"key": k, "quarter": q, "old": old, "new": p})\r
+        errors.sort(key=lambda e: (e["row"] if isinstance(e["row"], int) else 0))\r
+        return changes, errors\r
+\r
+    def save_overrides(self, cycle: str, rows: list[dict], reason: str, user: str) -> list[dict]:\r
+        """rows: {key, quarter, price}; an empty price removes the override. Returns the changes (for the audit log)."""\r
+        if not (reason or "").strip():\r
+            raise InputError("Write a reason for these changes.")\r
+        changes, errors = self._validate(cycle, rows)\r
+        if errors:\r
+            more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""\r
+            raise InputError("Nothing was saved. " + " · ".join(e["error"] for e in errors[:5]) + more)\r
+        if changes:\r
+            at = now()\r
+            with self.db.tx() as s:\r
+                for c in changes:\r
+                    s.ex("DELETE FROM md_bi_override WHERE cycle = ? AND key = ? AND quarter = ?", (cycle, c["key"], c["quarter"]))\r
+                    if c["new"] is not None:\r
+                        s.ex("INSERT INTO md_bi_override VALUES (?, ?, ?, ?, ?, ?, ?)",\r
+                             (cycle, c["key"], c["quarter"], c["new"], reason.strip(), user, at))\r
+                    s.ex("INSERT INTO md_bi_override_log VALUES (?, ?, ?, ?, ?, ?, ?, ?)",\r
+                         (cycle, c["key"], c["quarter"], c["old"], c["new"], reason.strip(), user, at))\r
+            self._apply_overrides(cycle, changes)\r
+        return changes\r
+\r
+    def preview(self, cycle: str, rows: list[dict], detail: int = 300, max_errors: int = 200,\r
+                with_rows: bool = False) -> dict:\r
+        """What unsaved override prices would do, without saving them: for each key its forecast prices before and\r
+        after (quarters typed in, and later quarters that change because they carry the price forward), and the\r
+        forecast spend, price impact and override impact before and after, in EUR."""\r
+        changes, errors = self._validate(cycle, rows)\r
+        res = self.compute(cycle)\r
+        ctx, nh, fq = res["ctx"], len(res["actualised"]), res["forecast"]\r
+        by_key: dict[str, dict[str, float | None]] = {}\r
+        for c in changes:\r
+            by_key.setdefault(c["key"], {})[c["quarter"]] = c["new"]\r
+        ovr = dict(ctx["ovr"])\r
+        for k, d in by_key.items():\r
+            o = dict(ovr.get(k, {}))\r
+            for q, p in d.items():\r
+                if p is None:\r
+                    o.pop(q, None)\r
+                else:\r
+                    o[q] = p\r
+            ovr[k] = o\r
+        ctx2 = {**ctx, "ovr": ovr}\r
+        keys, tot = [], {"spend_before": 0.0, "spend_after": 0.0, "impact_before": 0.0, "impact_after": 0.0,\r
+                         "ovr_before": 0.0, "ovr_after": 0.0}\r
+        cells = downstream = 0\r
+        for k, d in by_key.items():\r
+            b = res["rows"][k]\r
+            a = self._row(ctx2, b)\r
+            edited = [q in d for q in fq]\r
+            moved = [not edited[i] and abs(a["price"][nh + i] - b["price"][nh + i]) > 1e-12 for i in range(len(fq))]\r
+            cells += sum(edited)\r
+            downstream += sum(moved)\r
+            spend = lambda r: [r["price"][nh + i] * (r["_kv"].get(q) or 0) * r["_rate"][i]  # noqa: E731\r
+                               if r["src"][nh + i] != "Missing" else 0.0 for i, q in enumerate(fq)]\r
+            for x, y in (("spend", "fc_spend"), ("impact", "impact"), ("ovr", "ovr_impact")):\r
+                tot[f"{x}_before"] += b[y]\r
+                tot[f"{x}_after"] += a[y]\r
+            keys.append({"key": k, "description": b["description"], "oc": b["oc"], "uom": b["uom"],\r
+                         "before": b["price"][nh:], "after": a["price"][nh:], "src_before": b["src"][nh:],\r
+                         "src_after": a["src"][nh:], "edited": edited, "downstream": moved, "vol": [b["_kv"].get(q) for q in fq],\r
+                         "spend_q_before": spend(b), "spend_q_after": spend(a),\r
+                         "spend_before": round(b["fc_spend"], 2), "spend_after": round(a["fc_spend"], 2),\r
+                         "impact_before": round(b["impact"], 2), "impact_after": round(a["impact"], 2),\r
+                         "ovr_before": round(b["ovr_impact"], 2), "ovr_after": round(a["ovr_impact"], 2),\r
+                         "no_volume": not any(b["_kv"].get(q) for q in fq)})\r
+        keys.sort(key=lambda x: -abs(x["spend_after"] - x["spend_before"]))\r
+        return {"cycle": cycle, "forecast": fq, "changes": len(changes), "cells": cells, "downstream": downstream,\r
+                "keys_changed": len(keys), "totals": {k: round(v, 2) for k, v in tot.items()},\r
+                "keys": keys[:detail], "errors": errors[:max_errors], "error_count": len(errors),\r
+                "unchanged": len(rows) - len(changes) - len(errors),\r
+                **({"rows": [{"key": c["key"], "quarter": c["quarter"], "price": "" if c["new"] is None else c["new"]}\r
+                             for c in changes]} if with_rows else {})}\r
+\r
+    def cells(self, cycle: str, quarters: list[str], limit: int = 500_000, **select) -> dict:\r
+        """The current forecast price of every key in the filters for the given quarters (for a bulk change on all of\r
+        them; the screen applies the change to its own draft)."""\r
+        res, nh, _f, qr = self._query(cycle, select.get("filters"), select.get("q", ""), select.get("exception", ""),\r
+                                      select.get("source", ""), select.get("tier", ""), select.get("status", ""), "key",\r
+                                      select.get("qoq_limit", DEFAULT_LIMIT), select.get("coc_limit", DEFAULT_LIMIT),\r
+                                      figures=False)\r
+        shown = qr["shown"]\r
+        qs = [q for q in res["forecast"] if q in set(quarters)]\r
+        if len(shown) * len(qs) > limit:\r
+            raise InputError(f"That is {len(shown) * len(qs):,} prices, more than {limit:,} at once: narrow the filters.")\r
+        idx = [res["quarters"].index(q) for q in qs]\r
+        return {"quarters": qs, "keys": [{"key": r["key"], "price": [r["price"][i] for i in idx],\r
+                                          "src": [r["src"][i] for i in idx]} for r, _ in shown]}\r
+\r
+    def parse_upload(self, cycle: str, filename: str, raw: bytes) -> list[dict]:\r
+        """Override prices from a file: CSV, tab-delimited text or Excel. Either long (5 Key, Quarter, Override price;\r
+        the override template) or wide (5 Key and one column per quarter, as the download gives it). Decimal comma or\r
+        dot. An empty cell changes nothing; 'remove' (or 'calculated') takes the override off. Each row carries its\r
+        row number in the file (_row)."""\r
+        res = self.compute(cycle)\r
+        table = _read_table(filename, raw)\r
+        if not table:\r
+            raise InputError(f"{filename} is empty.")\r
+        head = [_norm(h) for h in table[0]]\r
+        kcol = next((i for i, h in enumerate(head) if h in ("5 key", "key", "5key")), None)\r
+        if kcol is None:\r
+            raise InputError(f"{filename}: no '5 Key' column in the first row.")\r
+        qcol = next((i for i, h in enumerate(head) if h in ("quarter", "time", "period")), None)\r
+        pcol = next((i for i, h in enumerate(head) if h == "override price"), None)\r
+        if pcol is None:\r
+            pcol = next((i for i, h in enumerate(head) if "override" in h or h in ("price", "price oc")), None)\r
+\r
+        def value(v):\r
+            t = "" if v is None else str(v).strip()\r
+            if not t:\r
+                return None                                   # empty: no change\r
+            return "" if t.lower() in ("remove", "calculated", "delete", "clear") else v\r
+\r
+        out = []\r
+        if qcol is not None and pcol is not None:\r
+            for n, r in enumerate(table[1:], 2):\r
+                if len(r) > max(kcol, qcol) and str(r[kcol] or "").strip():\r
+                    v = value(r[pcol] if pcol < len(r) else None)\r
+                    if v is not None:\r
+                        out.append({"key": str(r[kcol]).strip(), "quarter": str(r[qcol] or "").strip(), "price": v, "_row": n})\r
+            return out\r
+        fq = set(res["forecast"])\r
+        cols = {}\r
+        only_ovr = any("override" in h for h in head)       # the download: take the override columns only\r
+        for i, h in enumerate(table[0]):\r
+            raw_h = str(h or "").strip()\r
+            m = re.search(r"(FY\\d{2}-Q[1-4]|Q[1-4]\\s*FY\\d{2})", raw_h, re.I)\r
+            if only_ovr and "override" not in raw_h.lower():\r
+                continue\r
+            if m and i != kcol and not re.search(r"cpe|actual|previous|source|calculated|forecast", raw_h, re.I):\r
+                q = anaplan_quarter(re.sub(r"\\s+", " ", m.group(1).upper()))\r
+                if q in fq:\r
+                    cols[i] = q\r
+        if not cols:\r
+            raise InputError(f"{filename}: no override columns. Use the override template (5 Key, Quarter, Override "\r
+                             f"price), or one column per forecast quarter ({', '.join(res['forecast'])}).")\r
+        for n, r in enumerate(table[1:], 2):\r
+            if len(r) <= kcol or not str(r[kcol] or "").strip():\r
+                continue\r
+            for i, q in cols.items():\r
+                v = value(r[i] if i < len(r) else None)\r
+                if v is not None:\r
+                    out.append({"key": str(r[kcol]).strip(), "quarter": q, "price": v, "_row": n})\r
+        return out\r
+\r
+    def _rows_for_download(self, cycle: str, **kw) -> tuple[dict, list[dict]]:\r
+        sort = kw.pop("sort", "spend")\r
+        for k in ("offset", "limit"):\r
+            kw.pop(k, None)\r
+        res, _nh, _f, qr = self._query(cycle, kw.get("filters"), kw.get("q", ""), kw.get("exception", ""),\r
+                                       kw.get("source", ""), kw.get("tier", ""), kw.get("status", ""), sort,\r
+                                       kw.get("qoq_limit", DEFAULT_LIMIT), kw.get("coc_limit", DEFAULT_LIMIT), figures=False)\r
+        return res, [self._out(r, f) for r, f in qr["shown"]]\r
+\r
+    def export_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:\r
+        """The grid for the keys in the filters (all keys without filters), one row per key."""\r
+        res, rows = self._rows_for_download(cycle, **kw)\r
+        qs, nh = res["quarters"], len(res["actualised"])\r
+        head = ["5 Key", "GLI Code", "Description", "Site", "Supplier", "Buyer", "PC", "UOM", "OC", "GLI Classification",\r
+                "Recent actual volume", "Spend last 4 quarters (EUR)", "Forecast volume", "Forecast spend (EUR)",\r
+                "Price impact vs last actual (EUR)", "Largest QoQ move", "CoC vs previous cycle",\r
+                "Override impact (EUR)", "Missing price exposure (EUR)", "Reviewed by", "Exceptions"]\r
+        head += [f"{q} Actual price" for q in qs[:nh]]\r
+        head += [f"{q} Forecast price" for q in qs[nh:]] + [f"{q} Source" for q in qs[nh:]]\r
+        head += [f"{q} Override price" for q in qs[nh:]]\r
+        out = []\r
+        for r in rows:\r
+            out.append([r["key"], r["gli_code"], r["description"], r["site"], r["supplier"], r["buyer"], r["pc"], r["uom"],\r
+                        r["oc"], r["gli_classification"], r["status"], r["spend_4q"], r["fc_volume"], r["fc_spend"],\r
+                        r["impact"], r["qoq_max"], r["coc_pct"], r["ovr_impact"], r["exposure"],\r
+                        (r["reviewed_by"] or [""])[0],\r
+                        ", ".join(EXCEPTIONS[f] for f in r["flags"] if f not in ("missing", "reviewed")),\r
+                        *r["price"][:nh], *r["price"][nh:], *r["src"][nh:],\r
+                        *["" if x is None else x for x in r["override"][nh:]]])\r
+        return head, out\r
+\r
+    def template_rows(self, cycle: str, **kw) -> tuple[list[str], list[list]]:\r
+        """The override template: one row per key and forecast quarter, with today's price and source; fill\r
+        'Override price' (empty = no change, 'remove' = back to the calculated price) and load it back."""\r
+        res, rows = self._rows_for_download(cycle, **kw)\r
+        nh = len(res["actualised"])\r
+        head = ["5 Key", "Description", "Supplier", "Buyer", "UOM", "OC", "Quarter", "Current price", "Current source",\r
+                "Saved override", "Forecast volume", "Override price"]\r
+        out = []\r
+        for r in rows:\r
+            for i, q in enumerate(res["forecast"]):\r
+                j = nh + i\r
+                out.append([r["key"], r["description"], r["supplier"], r["buyer"], r["uom"], r["oc"], q,\r
+                            r["price"][j] or "", r["src"][j], "" if r["override"][j] is None else r["override"][j],\r
+                            "" if r["vol"][j] is None else r["vol"][j], ""])\r
+        return head, out\r
+\r
+\r
+def _norm(h) -> str:\r
+    return re.sub(r"[^a-z0-9]+", " ", str(h or "").lower()).strip()\r
+\r
+\r
+def _read_table(filename: str, raw: bytes) -> list[list]:\r
+    if filename.lower().endswith((".xlsx", ".xlsm")):\r
+        from openpyxl import load_workbook\r
+        try:\r
+            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)\r
+        except Exception as e:  # noqa: BLE001\r
+            raise InputError(f"{filename}: could not open as an Excel workbook.") from e\r
+        found: list[list] = []\r
+        for ws in wb.worksheets:                 # the sheet with a 5 Key column (a download also has an 'About' sheet)\r
+            rows = [list(r) for r in ws.iter_rows(values_only=True)]\r
+            rows = [r for r in rows if any(c not in (None, "") for c in r)]\r
+            if rows and any(_norm(h) in ("5 key", "key", "5key") for h in rows[0]):\r
+                found = rows\r
+                break\r
+        wb.close()\r
+        return found\r
+    text = raw.decode("utf-8-sig", errors="replace")\r
+    first = text.splitlines()[0] if text else ""\r
+    delim = "\\t" if "\\t" in first else ";" if first.count(";") > first.count(",") else ","\r
+    return [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]\r
+\r
+\r
+def snapshot_sample(cp: "Cockpit", cycle: str) -> tuple[str, bytes]:\r
+    """A made-up previous cycle snapshot to try the feature: for the cycle two months before \`cycle\`, each key's current\r
+    forecast price moved by -6 % to +4 % and its forecast volume by -10 % to +10 % (fixed per key, so the file is the same\r
+    each time). Returns (snapshot cycle, xlsx bytes) in the layout the Data screen loads (master._read_snapshot)."""\r
+    import random\r
+    import zlib\r
+\r
+    from openpyxl import Workbook\r
+\r
+    from app.master import SNAPSHOT_TITLE, cycle_name\r
+\r
+    mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]\r
+    y, m = _ckey(cycle)\r
+    m -= 2\r
+    if m < 0:\r
+        y, m = y - 1, m + 12\r
+    snap = f"{mon[m]}-{y:02d}"\r
+    res = cp.compute(cycle)\r
+    qs, fq, vol = res["quarters"], res["forecast"], res["ctx"]["vol"]\r
+    at = {q: qs.index(q) for q in fq}\r
+    label = lambda q: f"Q{q[-1]} FY{q[2:4]}"  # noqa: E731  FY27-Q1 -> Q1 FY27\r
+    wb = Workbook(write_only=True)\r
+    ws = wb.create_sheet("Snapshot")\r
+    ws.append([SNAPSHOT_TITLE.format(cycle=snap.replace("-", " ")), "Forecast price (OC)", *[None] * (len(fq) - 1),\r
+               "Forecast volume", *[None] * (len(fq) - 1)])\r
+    ws.append(["5 Key", *[label(q) for q in fq], *[label(q) for q in fq]])\r
+    for k, r in res["rows"].items():\r
+        prices = [r["price"][at[q]] if r["src"][at[q]] not in ("Missing", "Actual") else None for q in fq]\r
+        if not any(prices):\r
+            continue\r
+        rnd = random.Random(zlib.crc32(k.encode()))\r
+        pf, vf = 1 + rnd.uniform(-0.06, 0.04), 1 + rnd.uniform(-0.10, 0.10)\r
+        kv = vol.get(k, {})\r
+        ws.append([k, *[round(p * pf, 4) if p else None for p in prices],\r
+                   *[round(kv[q] * vf, 2) if kv.get(q) else None for q in fq]])\r
+    buf = io.BytesIO()\r
+    wb.save(buf)\r
+    assert cycle_name(snap) == snap\r
+    return snap, buf.getvalue()\r
+`,t=`"""Local currency of a country (ISO 4217), used to find a 5 Key's local currency (LC) from its site's country when the\r
+Site master does not give one. Names are matched case-insensitively; a few common spellings are listed."""\r
+\r
+COUNTRY_CURRENCY = {\r
+    # euro area\r
+    "austria": "EUR", "belgium": "EUR", "croatia": "EUR", "cyprus": "EUR", "estonia": "EUR", "finland": "EUR",\r
+    "france": "EUR", "germany": "EUR", "greece": "EUR", "ireland": "EUR", "italy": "EUR", "latvia": "EUR",\r
+    "lithuania": "EUR", "luxembourg": "EUR", "malta": "EUR", "netherlands": "EUR", "the netherlands": "EUR",\r
+    "portugal": "EUR", "slovakia": "EUR", "slovenia": "EUR", "spain": "EUR", "montenegro": "EUR", "kosovo": "EUR",\r
+    # rest of Europe\r
+    "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "england": "GBP", "switzerland": "CHF",\r
+    "norway": "NOK", "sweden": "SEK", "denmark": "DKK", "iceland": "ISK", "poland": "PLN", "czech republic": "CZK",\r
+    "czechia": "CZK", "hungary": "HUF", "romania": "RON", "bulgaria": "BGN", "serbia": "RSD", "bosnia and herzegovina": "BAM",\r
+    "north macedonia": "MKD", "albania": "ALL", "moldova": "MDL", "ukraine": "UAH", "belarus": "BYN", "russia": "RUB",\r
+    "russian federation": "RUB", "turkey": "TRY", "turkiye": "TRY", "türkiye": "TRY", "georgia": "GEL",\r
+    "armenia": "AMD", "azerbaijan": "AZN", "kazakhstan": "KZT", "uzbekistan": "UZS",\r
+    # Americas\r
+    "united states": "USD", "united states of america": "USD", "usa": "USD", "us": "USD", "canada": "CAD",\r
+    "mexico": "MXN", "brazil": "BRL", "argentina": "ARS", "chile": "CLP", "colombia": "COP", "peru": "PEN",\r
+    "ecuador": "USD", "bolivia": "BOB", "paraguay": "PYG", "uruguay": "UYU", "venezuela": "VES",\r
+    "guatemala": "GTQ", "costa rica": "CRC", "panama": "PAB", "honduras": "HNL", "nicaragua": "NIO",\r
+    "el salvador": "USD", "dominican republic": "DOP", "jamaica": "JMD", "trinidad and tobago": "TTD",\r
+    "puerto rico": "USD", "cuba": "CUP", "haiti": "HTG",\r
+    # Middle East and Africa\r
+    "united arab emirates": "AED", "uae": "AED", "saudi arabia": "SAR", "qatar": "QAR", "kuwait": "KWD",\r
+    "bahrain": "BHD", "oman": "OMR", "jordan": "JOD", "lebanon": "LBP", "israel": "ILS", "iraq": "IQD",\r
+    "iran": "IRR", "egypt": "EGP", "morocco": "MAD", "algeria": "DZD", "tunisia": "TND", "libya": "LYD",\r
+    "nigeria": "NGN", "ghana": "GHS", "ivory coast": "XOF", "cote d'ivoire": "XOF", "côte d'ivoire": "XOF",\r
+    "senegal": "XOF", "mali": "XOF", "burkina faso": "XOF", "benin": "XOF", "togo": "XOF", "niger": "XOF",\r
+    "cameroon": "XAF", "gabon": "XAF", "congo": "XAF", "chad": "XAF", "democratic republic of the congo": "CDF",\r
+    "kenya": "KES", "uganda": "UGX", "tanzania": "TZS", "rwanda": "RWF", "ethiopia": "ETB", "south africa": "ZAR",\r
+    "namibia": "NAD", "botswana": "BWP", "zambia": "ZMW", "zimbabwe": "ZWL", "mozambique": "MZN", "angola": "AOA",\r
+    "madagascar": "MGA", "mauritius": "MUR", "sudan": "SDG",\r
+    # Asia Pacific\r
+    "china": "CNY", "hong kong": "HKD", "taiwan": "TWD", "japan": "JPY", "south korea": "KRW", "korea": "KRW",\r
+    "india": "INR", "pakistan": "PKR", "bangladesh": "BDT", "sri lanka": "LKR", "nepal": "NPR",\r
+    "indonesia": "IDR", "malaysia": "MYR", "singapore": "SGD", "thailand": "THB", "vietnam": "VND", "viet nam": "VND",\r
+    "philippines": "PHP", "myanmar": "MMK", "cambodia": "KHR", "laos": "LAK", "mongolia": "MNT",\r
+    "australia": "AUD", "new zealand": "NZD", "papua new guinea": "PGK", "fiji": "FJD",\r
+}\r
+\r
+\r
+def currency_of(country: str | None) -> str | None:\r
+    return COUNTRY_CURRENCY.get((country or "").strip().lower())\r
+`,n=`"""PostgreSQL storage for the planning workspace.\r
+\r
+Same interface as MemoryStore / FileStore in workspace.py: the whole workspace is read into memory at start-up (reads\r
+stay fast) and every change is written through to the database. A workspace action (a load, an edit, an approval, a\r
+stage change) runs inside \`atomic()\`: its writes are committed together or not at all.\r
+\r
+Schema (created on first connect; \`mcb_schema\` records its version):\r
+    mcb_table   one row per input table: name, column order, when and how many rows\r
+    mcb_row     the table's rows, one JSONB object per row ({"column": "value"}), in their original order\r
+    mcb_doc     small JSON documents: cycle stages and history, reviews, frozen results, settings\r
+    mcb_log     append-only logs (the audit log), one JSONB record per entry\r
+\r
+Connection: MCB_DATABASE_URL, e.g. postgresql://user:password@host:5432/dbname (keep it in backend/.env, git-ignored).\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import json\r
+import threading\r
+from contextlib import contextmanager\r
+\r
+import pandas as pd\r
+\r
+SCHEMA_VERSION = 1\r
+DDL = """\r
+CREATE TABLE IF NOT EXISTS mcb_schema (version int NOT NULL);\r
+CREATE TABLE IF NOT EXISTS mcb_table (\r
+    name        text PRIMARY KEY,\r
+    columns     jsonb NOT NULL,\r
+    row_count   int NOT NULL,\r
+    updated_at  timestamptz NOT NULL DEFAULT now()\r
+);\r
+CREATE TABLE IF NOT EXISTS mcb_row (\r
+    table_name  text NOT NULL REFERENCES mcb_table(name) ON DELETE CASCADE,\r
+    ord         int NOT NULL,\r
+    data        jsonb NOT NULL,\r
+    PRIMARY KEY (table_name, ord)\r
+);\r
+CREATE TABLE IF NOT EXISTS mcb_doc (\r
+    name        text PRIMARY KEY,\r
+    body        jsonb NOT NULL,\r
+    updated_at  timestamptz NOT NULL DEFAULT now()\r
+);\r
+CREATE TABLE IF NOT EXISTS mcb_log (\r
+    id          bigserial PRIMARY KEY,\r
+    name        text NOT NULL,\r
+    rec         jsonb NOT NULL,\r
+    created_at  timestamptz NOT NULL DEFAULT now()\r
+);\r
+CREATE INDEX IF NOT EXISTS mcb_log_name ON mcb_log (name, id);\r
+"""\r
+\r
+\r
+def pg_connect(url: str):\r
+    """A PostgreSQL connection that also works through a hosted pooler (e.g. Supabase): no server-side prepared\r
+    statements (a transaction pooler does not keep them) and TCP keep-alives so an idle connection is not dropped."""\r
+    import psycopg\r
+\r
+    return psycopg.connect(url, autocommit=True, prepare_threshold=None,\r
+                           keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5)\r
+\r
+\r
+class PostgresStore:\r
+    def __init__(self, url: str):\r
+        import psycopg  # only needed when a database is configured\r
+\r
+        self._psycopg = psycopg\r
+        self.url = url\r
+        self.conn = pg_connect(url)\r
+        self._lock = threading.RLock()\r
+        self._depth = 0\r
+        with self.conn.cursor() as cur:\r
+            cur.execute("SELECT pg_advisory_lock(727001)")          # one start-up at a time creates the schema\r
+            cur.execute(DDL)\r
+            cur.execute("SELECT version FROM mcb_schema")\r
+            if cur.fetchone() is None:\r
+                cur.execute("INSERT INTO mcb_schema VALUES (%s)", (SCHEMA_VERSION,))\r
+            cur.execute("SELECT pg_advisory_unlock(727001)")\r
+        self._load()\r
+\r
+    # ----- in-memory copy -----\r
+    def _load(self) -> None:\r
+        self.tables: dict[str, str] = {}\r
+        self.docs: dict[str, object] = {}\r
+        self.logs: dict[str, list[dict]] = {}\r
+        with self.conn.cursor() as cur:\r
+            cur.execute("SELECT name, columns FROM mcb_table")\r
+            cols = dict(cur.fetchall())\r
+            rows: dict[str, list[dict]] = {n: [] for n in cols}\r
+            cur.execute("SELECT table_name, data FROM mcb_row ORDER BY table_name, ord")\r
+            for n, d in cur:\r
+                rows[n].append(d)\r
+            for n, c in cols.items():\r
+                self.tables[n] = pd.DataFrame(rows[n], columns=c).fillna("").to_csv(index=False)\r
+            cur.execute("SELECT name, body FROM mcb_doc")\r
+            self.docs = {n: b for n, b in cur.fetchall()}\r
+            cur.execute("SELECT name, rec FROM mcb_log ORDER BY id")\r
+            for n, r in cur:\r
+                self.logs.setdefault(n, []).append(r)\r
+\r
+    # ----- transactions -----\r
+    @contextmanager\r
+    def atomic(self):\r
+        """Writes inside commit together; on an error they are rolled back and the memory copy is reloaded."""\r
+        with self._lock:\r
+            outer = self._depth == 0\r
+            if outer:\r
+                self.conn.execute("BEGIN")\r
+            self._depth += 1\r
+            try:\r
+                yield\r
+            except BaseException:\r
+                self._depth -= 1\r
+                if outer:\r
+                    self.conn.execute("ROLLBACK")\r
+                    self._load()\r
+                raise\r
+            self._depth -= 1\r
+            if outer:\r
+                self.conn.execute("COMMIT")\r
+\r
+    # ----- the store interface (as MemoryStore) -----\r
+    def clear(self) -> None:\r
+        with self.atomic():\r
+            self.conn.execute("TRUNCATE mcb_row, mcb_table, mcb_doc, mcb_log")\r
+        self._load()\r
+\r
+    def read_tables(self) -> dict[str, pd.DataFrame]:\r
+        from app.workspace import _parse\r
+        return {n: _parse(t) for n, t in self.tables.items()}\r
+\r
+    def write_table(self, name: str, df: pd.DataFrame) -> None:\r
+        df = df.astype(str)\r
+        recs = df.to_dict(orient="records")\r
+        with self.atomic(), self.conn.cursor() as cur:\r
+            cur.execute("""INSERT INTO mcb_table (name, columns, row_count) VALUES (%s, %s, %s)\r
+                           ON CONFLICT (name) DO UPDATE SET columns = EXCLUDED.columns, row_count = EXCLUDED.row_count,\r
+                           updated_at = now()""", (name, json.dumps(list(df.columns)), len(recs)))\r
+            cur.execute("DELETE FROM mcb_row WHERE table_name = %s", (name,))\r
+            with cur.copy("COPY mcb_row (table_name, ord, data) FROM STDIN") as cp:\r
+                for i, r in enumerate(recs):\r
+                    cp.write_row((name, i, json.dumps(r)))\r
+        self.tables[name] = df.to_csv(index=False)\r
+\r
+    def read_doc(self, name: str, default):\r
+        return json.loads(json.dumps(self.docs.get(name, default)))\r
+\r
+    def write_doc(self, name: str, obj) -> None:\r
+        body = json.dumps(obj)\r
+        with self.atomic():\r
+            self.conn.execute("""INSERT INTO mcb_doc (name, body) VALUES (%s, %s)\r
+                                 ON CONFLICT (name) DO UPDATE SET body = EXCLUDED.body, updated_at = now()""", (name, body))\r
+        self.docs[name] = json.loads(body)\r
+\r
+    def append(self, name: str, rec: dict) -> None:\r
+        with self.atomic():\r
+            self.conn.execute("INSERT INTO mcb_log (name, rec) VALUES (%s, %s)", (name, json.dumps(rec)))\r
+        self.logs.setdefault(name, []).append(json.loads(json.dumps(rec)))\r
+\r
+    def read_log(self, name: str) -> list[dict]:\r
+        return list(self.logs.get(name, []))\r
+`,r=`"""Excel in and out: workbooks for downloads, and .xlsx files read as the same CSV text the loaders already check.\r
+\r
+Downloads keep values exact: text that is a plain number is written as a number, everything else as text (codes such as\r
+"0012" stay text, so nothing is lost on the way back in). Headers are bold, frozen and filterable.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import csv\r
+import io\r
+import re\r
+from datetime import date, datetime\r
+\r
+import pandas as pd\r
+\r
+from app import service\r
+\r
+_NUM = re.compile(r"-?(\\d+\\.?\\d*|\\.\\d+)([eE][-+]?\\d+)?")\r
+SHEET_MAX = 31\r
+\r
+\r
+def _cell(v):\r
+    if v is None or (isinstance(v, float) and pd.isna(v)):\r
+        return None\r
+    if isinstance(v, (bool,)):\r
+        return v\r
+    if isinstance(v, (int, float)):\r
+        return v\r
+    s = str(v)\r
+    if _NUM.fullmatch(s) and not (len(s) > 1 and s[0] == "0" and s[1] != "."):   # keep leading-zero codes as text\r
+        try:\r
+            f = float(s)\r
+            return int(f) if f.is_integer() and "." not in s and "e" not in s.lower() and abs(f) < 1e15 else f\r
+        except ValueError:\r
+            return s\r
+    return s\r
+\r
+\r
+def sheet_name(name: str, used: set[str]) -> str:\r
+    base = re.sub(r"[\\[\\]:*?/\\\\]", "_", name)[:SHEET_MAX] or "Sheet"\r
+    n, out = 1, base\r
+    while out.lower() in used:\r
+        n += 1\r
+        out = f"{base[:SHEET_MAX - len(str(n)) - 1]}~{n}"\r
+    used.add(out.lower())\r
+    return out\r
+\r
+\r
+def to_xlsx(sheets: dict[str, pd.DataFrame], notes: list[tuple[str, str]] | None = None) -> bytes:\r
+    """One sheet per DataFrame, in order; \`notes\` (label, value) become an 'About' sheet at the front."""\r
+    from openpyxl import Workbook\r
+    from openpyxl.styles import Font, PatternFill\r
+    from openpyxl.utils import get_column_letter\r
+\r
+    wb = Workbook(write_only=False)\r
+    wb.remove(wb.active)\r
+    bold, fill = Font(bold=True), PatternFill("solid", fgColor="EEF1F5")\r
+    if notes:\r
+        ws = wb.create_sheet("About")\r
+        for label, value in notes:\r
+            ws.append([label, value])\r
+            ws.cell(ws.max_row, 1).font = bold\r
+        ws.column_dimensions["A"].width = 22\r
+        ws.column_dimensions["B"].width = 90\r
+    used: set[str] = {"about"} if notes else set()\r
+    for name, df in sheets.items():\r
+        ws = wb.create_sheet(sheet_name(name, used))\r
+        cols = [str(c) for c in df.columns]\r
+        ws.append(cols)\r
+        for c in ws[1]:\r
+            c.font, c.fill = bold, fill\r
+        for row in df.itertuples(index=False, name=None):\r
+            ws.append([_cell(v) for v in row])\r
+        ws.freeze_panes = "A2"\r
+        if len(cols):\r
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{max(ws.max_row, 1)}"\r
+        for i, c in enumerate(cols, 1):\r
+            sample = [len(str(v)) for v in df.iloc[:200, i - 1]] if len(df) else []\r
+            ws.column_dimensions[get_column_letter(i)].width = min(max([len(c), *sample]) + 2, 50)\r
+    buf = io.BytesIO()\r
+    wb.save(buf)\r
+    return buf.getvalue()\r
+\r
+\r
+def _text(v) -> str:\r
+    if v is None:\r
+        return ""\r
+    if isinstance(v, bool):\r
+        return "TRUE" if v else "FALSE"\r
+    if isinstance(v, datetime):\r
+        return v.date().isoformat() if v.time() == datetime.min.time() else v.isoformat(sep=" ")\r
+    if isinstance(v, date):\r
+        return v.isoformat()\r
+    if isinstance(v, float):\r
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)\r
+    return str(v).strip()\r
+\r
+\r
+def _sheet_csv(ws) -> bytes:\r
+    rows = [[_text(v) for v in r] for r in ws.iter_rows(values_only=True)]\r
+    while rows and not any(rows[-1]):\r
+        rows.pop()\r
+    if not rows:\r
+        raise service.DataError(f"The sheet '{ws.title}' is empty.")\r
+    width = max(i + 1 for i, h in enumerate(rows[0]) if h) if any(rows[0]) else 0\r
+    buf = io.StringIO()\r
+    w = csv.writer(buf, lineterminator="\\n")\r
+    for r in rows:\r
+        if any(r):\r
+            w.writerow((r + [""] * width)[:width])\r
+    return buf.getvalue().encode()\r
+\r
+\r
+def _open(raw: bytes):\r
+    from openpyxl import load_workbook\r
+    try:\r
+        return load_workbook(io.BytesIO(raw), read_only=True, data_only=True)\r
+    except Exception as e:  # noqa: BLE001\r
+        raise service.DataError(f"This doesn't look like an Excel workbook (.xlsx) that can be read ({type(e).__name__}).") from e\r
+\r
+\r
+def is_xlsx(filename: str) -> bool:\r
+    return filename.lower().endswith((".xlsx", ".xlsm"))\r
+\r
+\r
+def table_csv(raw: bytes, table: str, label: str = "") -> bytes:\r
+    """The sheet for one table: named after the table (or its label), else the only sheet, else the first one."""\r
+    wb = _open(raw)\r
+    names = [s for s in wb.sheetnames if s.lower() != "about"]\r
+    pick = next((s for s in names if s.lower() in {table.lower(), label.lower()[:SHEET_MAX]}), None) or (names[0] if names else None)\r
+    if pick is None:\r
+        raise service.DataError("The workbook has no sheets.")\r
+    return _sheet_csv(wb[pick])\r
+\r
+\r
+def workbook_tables(raw: bytes, known: set[str]) -> dict[str, bytes]:\r
+    """Every sheet named after a known table, as CSV text (a 'Download everything' workbook loads back in)."""\r
+    wb = _open(raw)\r
+    out = {s: _sheet_csv(wb[s]) for s in wb.sheetnames if s in known}\r
+    if not out:\r
+        raise service.DataError("No sheet in this workbook is named after a table. Start from 'Download everything'.")\r
+    return out\r
+`,i=`"""Edit in Excel: the Buyer input grid is saved as a workbook on this computer and opened in Excel; each time the buyer\r
+saves it there, the changed override prices are picked up (the screen polls \`changes\`) and go into the on-screen draft.\r
+\r
+Only for the app running on the buyer's own computer (start.bat): a hosted app cannot open or watch a local file, and\r
+uses download and upload instead.\r
+\r
+What counts as a change: an override cell whose value differs from the last time the file was read. A cell that held a\r
+price and is cleared means "back to the calculated price"; 'remove' works as in an upload.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import os\r
+import subprocess\r
+import sys\r
+import threading\r
+from pathlib import Path\r
+\r
+\r
+class ExcelLink:\r
+    def __init__(self, folder: Path, open_files: bool = True):\r
+        self.folder = folder\r
+        self.open_files = open_files and not os.environ.get("MCB_NO_OPEN")\r
+        self._links: dict[str, dict] = {}       # cycle -> {"path", "mtime", "snap"}\r
+        self._lock = threading.Lock()\r
+\r
+    def start(self, cockpit, cycle: str, data: bytes) -> dict:\r
+        """Writes the workbook (another name if the previous one is still open in Excel), remembers its override cells\r
+        and opens it."""\r
+        self.folder.mkdir(parents=True, exist_ok=True)\r
+        safe = "".join(ch if ch.isalnum() or ch in "-_ " else "-" for ch in cycle)\r
+        path = None\r
+        for n in range(1, 50):\r
+            p = self.folder / (f"Buyer input {safe}.xlsx" if n == 1 else f"Buyer input {safe} ({n}).xlsx")\r
+            try:\r
+                p.write_bytes(data)\r
+                path = p\r
+                break\r
+            except PermissionError:          # open in Excel (Windows locks it): use the next name\r
+                continue\r
+        if path is None:\r
+            raise OSError("Could not write the workbook: close it in Excel and try again.")\r
+        snap = _snap(cockpit.parse_upload(cycle, path.name, data))\r
+        with self._lock:\r
+            self._links[cycle] = {"path": path, "mtime": path.stat().st_mtime, "snap": snap}\r
+        opened = self._open(path) if self.open_files else False\r
+        return {"path": str(path), "file": path.name, "opened": opened}\r
+\r
+    def stop(self, cycle: str) -> None:\r
+        with self._lock:\r
+            self._links.pop(cycle, None)\r
+\r
+    def active(self, cycle: str) -> dict | None:\r
+        link = self._links.get(cycle)\r
+        return {"path": str(link["path"]), "file": link["path"].name} if link else None\r
+\r
+    def changes(self, cockpit, cycle: str) -> dict:\r
+        """The override cells changed since the file was last read, checked like an upload (cockpit.preview), or\r
+        changed=False when the file was not saved again. busy=True while Excel is writing it."""\r
+        with self._lock:\r
+            link = self._links.get(cycle)\r
+            if not link:\r
+                return {"active": False}\r
+            path: Path = link["path"]\r
+            try:\r
+                mtime = path.stat().st_mtime\r
+            except FileNotFoundError:\r
+                self._links.pop(cycle, None)\r
+                return {"active": False, "gone": True}\r
+            if mtime == link["mtime"]:\r
+                return {"active": True, "changed": False}\r
+            try:\r
+                data = path.read_bytes()\r
+                rows = cockpit.parse_upload(cycle, path.name, data)\r
+            except PermissionError:\r
+                return {"active": True, "changed": False, "busy": True}\r
+            except Exception as e:  # noqa: BLE001  (half-written file or headers changed: try again on the next save)\r
+                link["mtime"] = mtime\r
+                return {"active": True, "changed": False, "problem": str(e)}\r
+            new = _snap(rows)\r
+            old = link["snap"]\r
+            diff = [{"key": k, "quarter": q, "price": v, "_row": r} for (k, q), (v, r) in new.items()\r
+                    if (k, q) not in old or old[(k, q)][0] != v]\r
+            diff += [{"key": k, "quarter": q, "price": "", "_row": r} for (k, q), (_v, r) in old.items() if (k, q) not in new]\r
+            link["mtime"], link["snap"] = mtime, new\r
+        if not diff:\r
+            return {"active": True, "changed": False}\r
+        return {"active": True, "changed": True, "read": len(diff), "file": path.name,\r
+                **cockpit.preview(cycle, diff, max_errors=50_000, with_rows=True)}\r
+\r
+    @staticmethod\r
+    def _open(path: Path) -> bool:\r
+        try:\r
+            if sys.platform == "win32":\r
+                os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606\r
+            elif sys.platform == "darwin":\r
+                subprocess.Popen(["open", str(path)])  # noqa: S603, S607\r
+            else:\r
+                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603, S607\r
+            return True\r
+        except Exception:  # noqa: BLE001  (no program for .xlsx: the screen shows where the file is)\r
+            return False\r
+\r
+\r
+def _snap(rows: list[dict]) -> dict[tuple[str, str], tuple[str, int]]:\r
+    """(key, quarter) -> (value as text, row in the file). The last row wins when a key appears twice."""\r
+    out = {}\r
+    for r in rows:\r
+        v = r["price"]\r
+        t = "" if v == "" else (repr(float(v)) if isinstance(v, (int, float)) else str(v).strip())\r
+        out[(r["key"], r["quarter"])] = (t, r.get("_row", 0))\r
+    return out\r
+`,a=`"""The calculation's inputs built from the Data screen's tables (app/master.py), so every screen runs on loaded data.\r
+\r
+Mapping (Data screen -> calculation input):\r
+\r
+    five_key + gli + site   keys            material = GLI code + description; payment term = Incoterm; LC = the site's\r
+                                            currency, else its country's, else the OC (as for the rates at 5 Key);\r
+                                            pam_key (WAP pool) = GLI · Site · UOM\r
+    actuals                 actuals         actuals carry no cycle in the calculation: for each key and quarter the\r
+                                            latest cycle's row is used\r
+    volume                  forecast_volume\r
+    cpe                     cpe_prices\r
+    fx_currency             fx              rate types pivoted to avg_eur / end_eur / avg_usd / end_usd\r
+    md_bi_override          overrides       the buyers' override prices (Buyer input)\r
+    (derived)               cycles          one per loaded cycle with forecast volume and rates; actualised quarters =\r
+                                            the quarters in its actuals; heavy, churn and price validation on\r
+    (derived)               currencies      EU = euro and the other EU currencies\r
+\r
+Before the first loaded cycle an "Opening" snapshot is built (it is not shown): the actual price and volume for the\r
+actualised quarters, and for later quarters the first cycle's CPE price, else the latest actual price, with its forecast\r
+volume. It is the "previous cycle" the first loaded cycle's forecast falls back on. When a previous cycle snapshot is\r
+loaded for an earlier cycle (Data screen, table "snapshot"), the latest one is used instead: it gives the opening its name\r
+and month, and its prices and volumes replace the made-up forecast part.\r
+\r
+Settings that are not on the Data screen yet come from the Calculation inputs: GLI parameters, price limits,\r
+deviation bands, embedded exposure and the cost model index (rows for other keys or cycles are simply not used).\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import re\r
+\r
+import pandas as pd\r
+\r
+from app.currencies import currency_of\r
+\r
+OPENING = "Opening"\r
+EU = {"EUR", "DKK", "SEK", "PLN", "CZK", "HUF", "RON", "BGN"}\r
+SETTINGS = ["gli_parameters", "validation_limits", "deviation_bands", "embedded_exposure", "cost_model_index"]\r
+RATE_COLS = {"AVG EUR": "avg_eur", "END EUR": "end_eur", "AVG USD": "avg_usd", "END USD": "end_usd"}\r
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]\r
+\r
+\r
+def _month(cycle: str) -> tuple[int, int] | None:\r
+    m = re.match(r"([A-Za-z]{3})-(\\d{2})$", cycle or "")\r
+    return (2000 + int(m.group(2)), MONTHS.index(m.group(1).lower()) + 1) if m and m.group(1).lower() in MONTHS else None\r
+\r
+\r
+def _qi(q: str) -> int:\r
+    m = re.match(r"FY(\\d{2})-Q([1-4])$", q or "")\r
+    return int(m.group(1)) * 4 + int(m.group(2)) - 1 if m else -1\r
+\r
+\r
+def _frame(db, sql: str, cols: list[str]) -> pd.DataFrame:\r
+    return pd.DataFrame(db._q(sql), columns=cols)\r
+\r
+\r
+def stamp(db) -> tuple:\r
+    """Changes whenever a Data screen table is loaded or an override is saved."""\r
+    t = db._q("SELECT COALESCE(MAX(loaded_at), ''), COUNT(*), COALESCE(SUM(rows), 0) FROM md_tables")[0]\r
+    try:\r
+        o = db._q("SELECT COUNT(*), COALESCE(MAX(at), ''), COALESCE(SUM(price_oc), 0) FROM md_bi_override")[0]\r
+    except Exception:  # noqa: BLE001  (no override table yet)\r
+        o = (0, "", 0)\r
+    return tuple(t) + tuple(o)\r
+\r
+\r
+def buyers(db) -> dict[str, str]:\r
+    """5 Key -> buyer label ("Buyer N"), for limiting screens to one buyer's keys."""\r
+    return {k: b for k, b in db._q("SELECT key, buyer FROM md_five_key") if b}\r
+\r
+\r
+def usable_cycles(db) -> list[str]:\r
+    """Loaded cycles the calculation can run: forecast volume and exchange rates loaded, and a readable name."""\r
+    vol = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_volume")}\r
+    fx = {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}\r
+    keys = db._q("SELECT COUNT(*) FROM md_five_key")[0][0]\r
+    return sorted((c for c in vol & fx if _month(c)), key=_month) if keys else []\r
+\r
+\r
+def build(db, settings: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame] | None:\r
+    """All calculation inputs from the Data screen, or None when no cycle there can be calculated yet."""\r
+    cycles = usable_cycles(db)\r
+    if not cycles:\r
+        return None\r
+\r
+    # ----- keys -----\r
+    fk = _frame(db, "SELECT key, gli_code, site_code, uom, incoterm_code, oc, description, country, site, supplier "\r
+                    "FROM md_five_key", ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description",\r
+                                         "country", "site", "supplier"])\r
+    gli = _frame(db, "SELECT gli_code, description, market, category FROM md_gli", ["gli_code", "gli_desc", "market", "category"])\r
+    site = _frame(db, "SELECT site_code, name, country, currency FROM md_site", ["site_code", "site_name", "site_country", "site_currency"])\r
+    k = fk.merge(gli.drop_duplicates("gli_code"), on="gli_code", how="left").merge(site.drop_duplicates("site_code"), on="site_code", how="left")\r
+    k = k.fillna("")\r
+    country = k["site_country"].where(k["site_country"] != "", k["country"])\r
+    lc = [sc or currency_of(c) or oc for sc, c, oc in zip(k["site_currency"], country, k["oc"])]\r
+    desc = k["gli_desc"].where(k["gli_desc"] != "", k["description"])\r
+    keys = pd.DataFrame({\r
+        "key": k["key"], "material_code": k["gli_code"], "material": (k["gli_code"] + " " + desc).str.strip(),\r
+        "category": k["category"].where(k["category"] != "", "Unassigned"),\r
+        "site": (k["site_code"] + " " + k["site_name"].where(k["site_name"] != "", k["site"])).str.strip(),\r
+        "country": country.where(country != "", "Unassigned"), "country_code": "", "uom": k["uom"],\r
+        "payment_term": k["incoterm_code"], "oc": k["oc"], "lc": lc,\r
+        "supplier": k["supplier"].where(k["supplier"] != "", "Unassigned"), "supplier_code": k["supplier"],\r
+        "market": k["market"], "pam_key": k["gli_code"] + "-" + k["site_code"] + "-" + k["uom"], "creation_date": "",\r
+        "purchase_commodity": "", "muc": "", "gli_excluded": False,\r
+    }).drop_duplicates("key")\r
+    known = set(keys["key"])\r
+\r
+    # ----- transactions -----\r
+    act = _frame(db, "SELECT cycle, key, quarter, volume, oc_spend, eur_spend FROM md_actuals",\r
+                 ["cycle", "key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"])\r
+    act = act[act["key"].isin(known)]\r
+    act_q = {c: sorted(set(g["quarter"]), key=_qi) for c, g in act.groupby("cycle")}\r
+    act["_c"] = act["cycle"].map(lambda c: _month(c) or (0, 0))\r
+    actuals = (act.sort_values("_c").drop_duplicates(["key", "quarter"], keep="last")\r
+               .drop(columns=["cycle", "_c"]).reset_index(drop=True))\r
+    vol = _frame(db, "SELECT cycle, key, quarter, volume FROM md_volume", ["cycle", "key", "quarter", "forecast_volume"])\r
+    vol = vol[vol["key"].isin(known) & vol["cycle"].isin(cycles)]\r
+    cpe = _frame(db, "SELECT cycle, key, quarter, cpe_price_oc FROM md_cpe", ["cycle", "key", "quarter", "cpe_price_oc"])\r
+    cpe = cpe[cpe["key"].isin(known) & cpe["cycle"].isin(cycles)]\r
+    try:\r
+        ovr = _frame(db, "SELECT cycle, key, quarter, price_oc FROM md_bi_override", ["cycle", "key", "quarter", "override_price_oc"])\r
+    except Exception:  # noqa: BLE001\r
+        ovr = pd.DataFrame(columns=["cycle", "key", "quarter", "override_price_oc"])\r
+    ovr = ovr[ovr["key"].isin(known) & ovr["cycle"].isin(cycles)]\r
+\r
+    fxl = _frame(db, "SELECT cycle, currency, rate_type, quarter, rate FROM md_fx_currency", ["cycle", "currency", "rate_type", "quarter", "rate"])\r
+    fxl = fxl[fxl["cycle"].isin(cycles) & fxl["rate_type"].isin(RATE_COLS)]\r
+    fx = (fxl.pivot_table(index=["cycle", "currency", "quarter"], columns="rate_type", values="rate", aggfunc="last")\r
+          .rename(columns=RATE_COLS).reset_index())\r
+    for c in RATE_COLS.values():\r
+        if c not in fx:\r
+            fx[c] = 0.0\r
+    fx = fx[["cycle", "currency", "quarter", *RATE_COLS.values()]].fillna(0.0)\r
+\r
+    # ----- cycles: the quarters list the calculation uses starts at the earliest quarter seen -----\r
+    quarters = sorted(set(actuals["quarter"]) | set(vol["quarter"]), key=_qi)\r
+    pos = {q: i for i, q in enumerate(quarters)}\r
+\r
+    def n_act(c: str) -> int:\r
+        qs = act_q.get(c, [])\r
+        return pos[qs[-1]] + 1 if qs and qs[-1] in pos else 0\r
+\r
+    try:\r
+        snaps = [c for c in {r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}\r
+                 if _month(c) and _month(c) < _month(cycles[0])]\r
+    except Exception:  # noqa: BLE001  (older database without the table)\r
+        snaps = []\r
+    loaded = max(snaps, key=_month) if snaps else None\r
+    opening = loaded or OPENING\r
+    y, m = _month(loaded or cycles[0])\r
+    opening_month = f"{y}-{m:02d}" if loaded else f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"\r
+    rows = [{"cycle": opening, "cycle_month": opening_month, "actualised_quarters": n_act(cycles[0]), "heavy": True,\r
+             "consider_gli_code_churn": True, "snapshot_only": True, "apply_price_validation": True, "model_logic": True,\r
+             "segregation_cycle": ""}]\r
+    for c in cycles:\r
+        y, m = _month(c)\r
+        rows.append({"cycle": c, "cycle_month": f"{y}-{m:02d}", "actualised_quarters": n_act(c), "heavy": True,\r
+                     "consider_gli_code_churn": True, "snapshot_only": False, "apply_price_validation": True,\r
+                     "model_logic": True, "segregation_cycle": ""})\r
+    cyc = pd.DataFrame(rows)\r
+    fx = pd.concat([fx[fx["cycle"] == cycles[0]].assign(cycle=opening), fx], ignore_index=True)\r
+\r
+    # ----- the opening snapshot -----\r
+    first = cycles[0]\r
+    n0 = n_act(first)\r
+    a0 = actuals[actuals["quarter"].isin(quarters[:n0])].copy()\r
+    a0["price_oc"] = (a0["actual_spend_oc"] / a0["actual_volume"]).where(a0["actual_volume"] != 0, 0.0)\r
+    a0 = a0[a0["price_oc"] != 0]\r
+    snap_act = a0.assign(volume=a0["actual_volume"], source="Actualized Price", gli_type="Existing")[\r
+        ["key", "quarter", "price_oc", "volume", "source", "gli_type"]]\r
+    last = a0.sort_values("quarter", key=lambda s: s.map(_qi)).drop_duplicates("key", keep="last").set_index("key")["price_oc"]\r
+    v1 = vol[(vol["cycle"] == first) & vol["quarter"].isin(quarters[n0:])][["key", "quarter", "forecast_volume"]]\r
+    c1 = cpe[cpe["cycle"] == first].set_index(["key", "quarter"])["cpe_price_oc"]\r
+    fc = v1.copy()\r
+    idx = pd.MultiIndex.from_frame(fc[["key", "quarter"]])\r
+    cp = pd.Series(c1.reindex(idx).to_numpy(), index=fc.index).fillna(0.0)\r
+    fc["price_oc"] = cp.where(cp != 0, fc["key"].map(last).fillna(0.0))\r
+    fc = fc.assign(volume=fc["forecast_volume"], source="Previous Cycle Price", gli_type="Existing")\r
+    if loaded:   # the loaded snapshot's final forecast, for the quarters after the first cycle's actuals\r
+        ls = pd.DataFrame(db._q("SELECT key, quarter, price_oc, volume FROM md_snapshot WHERE cycle = ?", (loaded,)),\r
+                          columns=["key", "quarter", "price_oc", "volume"])\r
+        cut = _qi(quarters[n0 - 1]) if n0 else -1\r
+        ls = ls[ls["key"].isin(known) & (ls["quarter"].map(_qi) > cut)].fillna({"volume": 0.0})\r
+        fc = ls.assign(source="Previous Cycle Price", gli_type="Existing")\r
+    snap = pd.concat([snap_act, fc[fc["price_oc"] != 0][["key", "quarter", "price_oc", "volume", "source", "gli_type"]]],\r
+                     ignore_index=True)\r
+\r
+    currencies = sorted(set(fx["currency"]) | set(keys["oc"]) | set(keys["lc"]))\r
+    out = {\r
+        "cycles": cyc,\r
+        "currencies": pd.DataFrame({"currency": currencies, "eu_segment": ["EU" if c in EU else "Non EU" for c in currencies]}),\r
+        "fx": fx, "keys": keys, "actuals": actuals, "forecast_volume": vol, "cpe_prices": cpe, "overrides": ovr,\r
+        "snapshot_first_cycle": snap,\r
+    }\r
+    for n in SETTINGS:\r
+        df = settings[n]\r
+        if "cycle" in df.columns:\r
+            df = df[df["cycle"].isin(cycles)]\r
+        if "key" in df.columns:\r
+            df = df[df["key"].isin(known)]\r
+        out[n] = df.reset_index(drop=True)\r
+    return out\r
+`,o=`"""Master and transaction data at 5 Key level, kept in a database (read a page at a time, never whole).\r
+\r
+Tables:\r
+\r
+    site        Site master             site_code, name, country, bu\r
+    gli         GLI / FG master         gli_code, description, network, pt, pc, market, category, ...\r
+    five_key    5 Key master            key (GLI-Site-UOM-Incoterm-OC) and its attributes\r
+    actuals     Actuals                 cycle, key, quarter, volume, OC / EUR price and spend (non-zero rows only)\r
+    cpe         CPE                     cycle, key, quarter, cpe_price_oc (non-zero rows only)\r
+    volume      Forecast volume         cycle, key, quarter, volume (non-zero rows only)\r
+    snapshot    Previous cycle snapshot cycle, key, quarter, price_oc, volume: the final forecast of an earlier cycle,\r
+                                        loaded as a file; it is the "previous cycle" for the next cycle (file format in\r
+                                        _read_snapshot)\r
+    fx_currency Exchange rates          cycle, currency, rate_type (AVG EUR, END EUR, AVG USD, END USD), quarter, rate\r
+    fx_key      Exchange rates at 5 Key cycle, key -> one rate set per rate type (calculated, never loaded)\r
+    fx_rates                            rate_set, rate_type, cycle, quarter, rate\r
+\r
+Loading (\`load_file\`):\r
+- each workbook is recognised from its sheets and headers;\r
+- **full** load: master tables are replaced; transaction tables replace the chosen cycle only;\r
+- **incremental** load: the rows in the file are added or updated (by site code, GLI code or 5 Key; transaction data by\r
+  5 Key within the chosen cycle) and everything else is kept;\r
+- transaction data is loaded for one cycle, chosen on the screen (a CPE file names its cycle and must match; an\r
+  exchange-rate file may hold several cycles, and only the chosen one is read);\r
+- a 5 Key file also adds the sites and GLIs it uses to the Site and GLI masters when they are not there yet (existing\r
+  master rows are never overwritten by it).\r
+\r
+Exchange rates at 5 Key level are calculated from the currency rates (\`calc_fx_key\`), per cycle, after every load\r
+of exchange rates, sites or 5 Keys. A key's local currency (LC) is its site's currency, else the currency of the\r
+site's country (app/currencies.py), else its order currency (OC):\r
+\r
+    End Rate to LC  = 1 if OC = LC, else END EUR[LC] / END EUR[OC]\r
+    LC to EUR       = 1 / AVG EUR[LC]\r
+    OC to EUR       = End Rate to LC x LC to EUR\r
+    OC to EUR (w/o triangulation) = 1 / AVG EUR[OC]\r
+    (rates are units of currency per 1 EUR; a division by zero gives 0)\r
+\r
+They repeat a few hundred patterns across 100k+ keys (one per OC / LC pair), so each pattern is stored once\r
+(fx_rates) and every key points at its patterns (fx_key). The large exchange-rates-at-5-Key-level file is no longer\r
+needed and is skipped if loaded.\r
+\r
+Not loaded on purpose: a 'Mapping' sheet (links masked codes back to original codes and names) and the 'Sheet 1' of\r
+the 5 Key workbook that uses the original codes; total rows ('All'). Buyer e-mail addresses become 'Buyer 1', ....\r
+\r
+Storage: SQLite at backend/.workspace/master.sqlite (nothing to install), or PostgreSQL when MCB_DATABASE_URL is set.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import hashlib\r
+import io\r
+import re\r
+import sqlite3\r
+import threading\r
+import time\r
+from contextlib import contextmanager\r
+from datetime import datetime, timezone\r
+from pathlib import Path\r
+\r
+SCHEMA_VERSION = 2\r
+SCHEMA = {\r
+    "site": ("Site master", "master", ["site_code", "name", "country", "bu", "currency"]),\r
+    "gli": ("GLI / FG master", "master",\r
+            ["gli_code", "description", "network", "pt", "pc", "market", "category", "interspec_code",\r
+             "interspec_description"]),\r
+    "five_key": ("5 Key master", "master",\r
+                 ["key", "gli_code", "site_code", "uom", "incoterm_code", "oc", "description", "network", "pt", "pc",\r
+                  "incoterm", "buyer", "net_productivity_l1", "net_productivity_l2", "bu", "country", "site", "supplier",\r
+                  "gli_classification"]),\r
+    "actuals": ("Actuals", "transaction",\r
+                ["cycle", "key", "quarter", "volume", "oc_price", "oc_spend", "eur_price", "eur_spend"]),\r
+    "cpe": ("CPE", "transaction", ["cycle", "key", "quarter", "cpe_price_oc"]),\r
+    "volume": ("Forecast volume", "transaction", ["cycle", "key", "quarter", "volume"]),\r
+    "snapshot": ("Previous cycle snapshot", "transaction", ["cycle", "key", "quarter", "price_oc", "volume"]),\r
+    "fx_currency": ("Exchange rates", "transaction", ["cycle", "currency", "rate_type", "quarter", "rate"]),\r
+    "fx_key": ("Exchange rates at 5 Key (calculated)", "transaction",\r
+               ["cycle", "key", "oc_to_eur", "oc_to_eur_no_triangulation", "lc_to_eur", "end_rate_to_lc"]),\r
+    "fx_rates": ("Exchange rate sets", "hidden", ["rate_set", "rate_type", "cycle", "quarter", "rate"]),\r
+}\r
+NK = {"site": "site_code", "gli": "gli_code", "five_key": "key", "actuals": "key", "cpe": "key", "volume": "key", "snapshot": "key", "fx_key": "key",\r
+      "fx_currency": "currency"}\r
+RATE_TYPES = {"avg eur": "AVG EUR", "end eur": "END EUR", "avg usd": "AVG USD", "end usd": "END USD"}\r
+NUMERIC = {"volume", "price_oc", "oc_price", "oc_spend", "eur_price", "eur_spend", "cpe_price_oc", "rate"}\r
+FX_TYPES = {"OC to EUR": "oc_to_eur", "OC to EUR(w/o Triangulation)": "oc_to_eur_no_triangulation",\r
+            "LC to EUR": "lc_to_eur", "End Rate to LC": "end_rate_to_lc"}\r
+SKIPPED_SHEETS = {"mapping", "sheet 1"}\r
+MODES = ("auto", "full", "incremental")\r
+FULL_SHARE = 0.95   # a file holding at least this share of the stored codes is a full extract\r
+\r
+\r
+class LoadError(Exception):\r
+    pass\r
+\r
+\r
+ImportError_ = LoadError   # older name\r
+\r
+\r
+# ---------- helpers ----------\r
+def now() -> str:\r
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")\r
+\r
+\r
+def _txt(v) -> str:\r
+    if v is None:\r
+        return ""\r
+    if isinstance(v, float):\r
+        return str(int(v)) if v.is_integer() else repr(v)\r
+    s = str(v).strip()\r
+    return "" if s == "None" else s\r
+\r
+\r
+def _num(v) -> float:\r
+    if v is None or v == "":\r
+        return 0.0\r
+    try:\r
+        return float(v)\r
+    except (TypeError, ValueError):\r
+        return 0.0\r
+\r
+\r
+def _is_total(v) -> bool:\r
+    """Exports carry a top-level total row ('All'); it is not a real key."""\r
+    return _txt(v).lower() in {"all", "total"}\r
+\r
+\r
+def _norm(h) -> str:\r
+    return re.sub(r"[^a-z0-9]+", " ", _txt(h).lower()).strip()\r
+\r
+\r
+def quarter(label) -> str:\r
+    """'Q1 FY25' -> 'FY25-Q1' (the app's quarter format)."""\r
+    m = re.fullmatch(r"Q([1-4])\\s*FY(\\d{2})", _txt(label).replace("\\xa0", " "))\r
+    return f"FY{m.group(2)}-Q{m.group(1)}" if m else _txt(label)\r
+\r
+\r
+def cycle_name(label) -> str:\r
+    """'Oct 26 Cycle' or 'oct-26' -> 'Oct-26'."""\r
+    m = re.match(r"\\s*([A-Za-z]{3})[\\s\\-_]*(\\d{2})", _txt(label))\r
+    return f"{m.group(1).title()}-{m.group(2)}" if m else _txt(label)\r
+\r
+\r
+def _qkey(q: str):\r
+    m = re.match(r"FY(\\d{2})-Q(\\d)", q or "")\r
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)\r
+\r
+\r
+def _ckey(c: str):\r
+    mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]\r
+    m = re.match(r"([A-Za-z]{3})-(\\d{2})", c or "")\r
+    return (int(m.group(2)), mon.index(m.group(1).lower())) if m and m.group(1).lower() in mon else (0, 0)\r
+\r
+\r
+# ---------- database ----------\r
+class _Sql:\r
+    def __init__(self, cur, kind: str):\r
+        self.cur, self.kind = cur, kind\r
+\r
+    def ex(self, sql: str, args=()):\r
+        self.cur.execute(sql.replace("?", "%s") if self.kind == "postgres" else sql, args)\r
+        return self.cur\r
+\r
+    def insert(self, table: str, cols: list[str], rows: list[tuple]) -> None:\r
+        if not rows:\r
+            return\r
+        if self.kind == "sqlite":\r
+            self.cur.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", rows)\r
+        else:\r
+            with self.cur.copy(f"COPY {table} ({', '.join(cols)}) FROM STDIN") as cp:\r
+                for r in rows:\r
+                    cp.write_row(r)\r
+\r
+\r
+class MasterDB:\r
+    def __init__(self, path: Path | None = None, url: str | None = None):\r
+        self.decision = ""                     # how the last write was done, for the load log\r
+        self.lock = threading.RLock()          # writes: one at a time, on self.conn\r
+        self.read_lock = threading.Lock()      # reads use their own connection, so a long load never blocks the screen\r
+        self._local = threading.local()\r
+        self.path, self.url = path, url\r
+        if url:\r
+            from app.db import pg_connect\r
+            self.conn = pg_connect(url)\r
+            self.kind = "postgres"\r
+        else:\r
+            path = Path(path)\r
+            path.parent.mkdir(parents=True, exist_ok=True)\r
+            self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)\r
+            self.conn.execute("PRAGMA journal_mode=WAL")\r
+            self.kind = "sqlite"\r
+        self._reader = None\r
+        self._ddl()\r
+\r
+    def _read_conn(self):\r
+        """SQLite: one connection per thread (WAL lets them read while a load writes). PostgreSQL: one shared reader."""\r
+        if self.kind == "sqlite":\r
+            c = getattr(self._local, "conn", None)\r
+            if c is None:\r
+                c = self._local.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=60)\r
+            return c\r
+        if self._reader is None:\r
+            from app.db import pg_connect\r
+            self._reader = pg_connect(self.url)\r
+        return self._reader\r
+\r
+    @contextmanager\r
+    def tx(self):\r
+        with self.lock:\r
+            if self.kind == "sqlite":\r
+                with self.conn:\r
+                    yield _Sql(self.conn.cursor(), "sqlite")\r
+            else:\r
+                with self.conn.transaction(), self.conn.cursor() as cur:\r
+                    yield _Sql(cur, "postgres")\r
+\r
+    def _q(self, sql: str, args=()) -> list[tuple]:\r
+        if self.kind == "sqlite":\r
+            cur = self._read_conn().cursor()\r
+            try:\r
+                return _Sql(cur, "sqlite").ex(sql, args).fetchall()\r
+            finally:\r
+                cur.close()\r
+        with self.read_lock, self._read_conn().cursor() as cur:\r
+            return _Sql(cur, "postgres").ex(sql, args).fetchall()\r
+\r
+    def _ddl(self) -> None:\r
+        with self.tx() as s:\r
+            s.ex("CREATE TABLE IF NOT EXISTS md_meta (version integer)")\r
+            v = s.ex("SELECT version FROM md_meta").fetchone()\r
+            # the first layout had no version row: tables without one are old too\r
+            had_tables = s.ex("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'md_tables'" if self.kind == "sqlite"\r
+                              else "SELECT 1 FROM information_schema.tables WHERE table_name = 'md_tables'").fetchone()\r
+            if (v is not None and v[0] != SCHEMA_VERSION) or (v is None and had_tables):   # older layout: start again (files are reloaded)\r
+                for name in [*SCHEMA, "tables"]:\r
+                    s.ex(f"DROP TABLE IF EXISTS md_{name}")\r
+                s.ex("DELETE FROM md_meta")\r
+                v = None\r
+            if v is None:\r
+                s.ex("INSERT INTO md_meta VALUES (?)", (SCHEMA_VERSION,))\r
+            s.ex("CREATE TABLE IF NOT EXISTS md_tables (name text PRIMARY KEY, rows integer, source text, loaded_at text, mode text)")\r
+            for name, (_, _, cols) in SCHEMA.items():\r
+                coldefs = ", ".join(f"{c} {'double precision' if c in NUMERIC else 'text'}" for c in cols)\r
+                s.ex(f"CREATE TABLE IF NOT EXISTS md_{name} ({coldefs})")\r
+                have = ({r[1] for r in s.ex(f"PRAGMA table_info(md_{name})").fetchall()} if self.kind == "sqlite" else\r
+                        {r[0] for r in s.ex("SELECT column_name FROM information_schema.columns WHERE table_name = ?",\r
+                                            (f"md_{name}",)).fetchall()})\r
+                for c in cols:   # columns added since the table was made (e.g. the site's currency)\r
+                    if c not in have:\r
+                        s.ex(f"ALTER TABLE md_{name} ADD COLUMN {c} {'double precision' if c in NUMERIC else 'text'}")\r
+            for t, c in [("five_key", "key"), ("five_key", "site_code"), ("five_key", "gli_code"), ("site", "site_code"),\r
+                         ("gli", "gli_code"), ("actuals", "cycle, key"), ("cpe", "cycle, key"), ("fx_key", "cycle, key"),\r
+                         ("actuals", "key"), ("cpe", "key"), ("fx_key", "key"),\r
+                         ("volume", "cycle, key"), ("volume", "key"), ("snapshot", "cycle, key"), ("fx_currency", "cycle, currency"),\r
+                         ("fx_rates", "rate_set")]:\r
+                s.ex(f"CREATE INDEX IF NOT EXISTS md_{t}_{c.replace(', ', '_')} ON md_{t} ({c})")\r
+\r
+    # ----- writing -----\r
+    def write(self, name: str, rows: list[tuple], source: str, mode: str, cycle: str | None = None) -> int:\r
+        """Full: replace the table (transaction tables: the cycle). Incremental: replace only the rows for the\r
+        site codes / GLI codes / 5 Keys in the file (transaction tables: within the cycle), keep the rest."""\r
+        if mode not in MODES:\r
+            raise LoadError(f"Unknown load type '{mode}'.")\r
+        cols = SCHEMA[name][2]\r
+        scoped = "cycle" in cols\r
+        if scoped and not cycle:\r
+            raise LoadError(f"{SCHEMA[name][0]} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")\r
+        where, args = (" WHERE cycle = ?", (cycle,)) if scoped else ("", ())\r
+        with self.tx() as s:\r
+            if mode == "auto":\r
+                mode, self.decision = self._decide(s, name, rows, where, args)\r
+            if mode == "full":\r
+                s.ex(f"DELETE FROM md_{name}{where}", args)\r
+            else:\r
+                k = cols.index(NK[name])\r
+                s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")\r
+                s.ex("DELETE FROM md_inc")\r
+                s.insert("md_inc", ["k"], [(x,) for x in {r[k] for r in rows}])\r
+                s.ex(f"DELETE FROM md_{name} WHERE {NK[name]} IN (SELECT k FROM md_inc)"\r
+                     + (" AND cycle = ?" if scoped else ""), args)\r
+            s.insert(f"md_{name}", cols, rows)\r
+            self._count(s, name, source, mode)\r
+        return len(rows)\r
+\r
+    def _decide(self, s: _Sql, name: str, rows: list[tuple], where: str, args) -> tuple[str, str]:\r
+        """Full or incremental, worked out from the file: a file that holds (nearly) every stored code is a full\r
+        extract, so codes missing from it are removed; a smaller file only adds and updates."""\r
+        k = SCHEMA[name][2].index(NK[name])\r
+        stored = {r[0] for r in s.ex(f"SELECT DISTINCT {NK[name]} FROM md_{name}{where}", args).fetchall()}\r
+        if not stored:\r
+            return "full", "first load"\r
+        in_file = {r[k] for r in rows}\r
+        both = len(stored & in_file)\r
+        if both >= FULL_SHARE * len(stored):\r
+            gone = len(stored) - both\r
+            return "full", (f"full load: the file holds {both:,} of the {len(stored):,} stored codes"\r
+                            + (f"; {gone:,} not in the file were removed" if gone else ""))\r
+        return "incremental", (f"update: the file holds {len(in_file):,} codes ({len(in_file - stored):,} new); "\r
+                               f"the other {len(stored) - both:,} stored codes were kept")\r
+\r
+    def add_missing(self, name: str, rows: list[tuple], source: str) -> int:\r
+        """Adds rows whose code is not in the table yet; never changes an existing row."""\r
+        k = SCHEMA[name][2].index(NK[name])\r
+        with self.tx() as s:\r
+            have = {r[0] for r in s.ex(f"SELECT {NK[name]} FROM md_{name}").fetchall()}\r
+            new, seen = [], set()\r
+            for r in rows:\r
+                if r[k] and r[k] not in have and r[k] not in seen:\r
+                    seen.add(r[k])\r
+                    new.append(r)\r
+            s.insert(f"md_{name}", SCHEMA[name][2], new)\r
+            if new:\r
+                self._count(s, name, source, "added from 5 Key")\r
+        return len(new)\r
+\r
+    def add_rate_sets(self, rows: list[tuple]) -> None:\r
+        with self.tx() as s:\r
+            have = {r[0] for r in s.ex("SELECT DISTINCT rate_set FROM md_fx_rates").fetchall()}\r
+            s.insert("md_fx_rates", SCHEMA["fx_rates"][2], [r for r in rows if r[0] not in have])\r
+\r
+    def _count(self, s: _Sql, name: str, source: str, mode: str) -> None:\r
+        total = s.ex(f"SELECT COUNT(*) FROM md_{name}").fetchone()[0]\r
+        s.ex("DELETE FROM md_tables WHERE name = ?", (name,))\r
+        s.ex("INSERT INTO md_tables VALUES (?, ?, ?, ?, ?)", (name, total, source, now(), mode))\r
+\r
+    # ----- reading -----\r
+    def cycles(self) -> list[str]:\r
+        out: set[str] = set()\r
+        for t in ("actuals", "cpe", "volume", "fx_currency", "fx_key"):\r
+            out |= {r[0] for r in self._q(f"SELECT DISTINCT cycle FROM md_{t}")}\r
+        return sorted(out, key=_ckey)\r
+\r
+    def tables(self) -> list[dict]:\r
+        info = {r[0]: r for r in self._q("SELECT name, rows, source, loaded_at, mode FROM md_tables")}\r
+        out = []\r
+        for name, (label, section, cols) in SCHEMA.items():\r
+            if section == "hidden":\r
+                continue\r
+            r = info.get(name)\r
+            by_cycle = ({c: int(n) for c, n in self._q(f"SELECT cycle, COUNT(*) FROM md_{name} GROUP BY cycle")}\r
+                        if "cycle" in cols else None)\r
+            out.append({"name": name, "label": label, "section": section, "rows": int(r[1]) if r else 0,\r
+                        "source": r[2] if r else None, "loaded_at": r[3] if r else None, "mode": r[4] if r else None,\r
+                        "by_cycle": by_cycle})\r
+        return out\r
+\r
+    def _where(self, name: str, q: str, cycle: str | None) -> tuple[str, list]:\r
+        parts, args = [], []\r
+        if cycle and "cycle" in SCHEMA[name][2]:\r
+            parts.append("cycle = ?")\r
+            args.append(cycle)\r
+        cols = ["key"] if name == "fx_key" else [c for c in SCHEMA[name][2] if c not in NUMERIC and c != "cycle"]\r
+        like = "ILIKE" if self.kind == "postgres" else "LIKE"\r
+        for t in [t for t in (q or "").split() if t][:5]:\r
+            parts.append("(" + " OR ".join(f"{c} {like} ?" for c in cols) + ")")\r
+            args += [f"%{t}%"] * len(cols)\r
+        return (" WHERE " + " AND ".join(parts) if parts else ""), args\r
+\r
+    def page(self, name: str, q: str = "", offset: int = 0, limit: int = 100, cycle: str | None = None) -> dict:\r
+        if name not in SCHEMA or SCHEMA[name][1] == "hidden":\r
+            raise KeyError(name)\r
+        limit = max(1, min(int(limit), 500))\r
+        where, args = self._where(name, q, cycle)\r
+        total = self._q(f"SELECT COUNT(*) FROM md_{name}{where}", args)[0][0]\r
+        rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {limit} OFFSET {max(0, int(offset))}", args)\r
+        recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]\r
+        if name == "fx_key":\r
+            recs = self._fx_view(recs)\r
+        return {"name": name, "total": int(total), "offset": offset, "rows": recs}\r
+\r
+    def _fx_view(self, recs: list[dict]) -> list[dict]:\r
+        types = list(FX_TYPES.values())\r
+        ids = {r[t] for r in recs for t in types if r[t]}\r
+        sets: dict[str, dict[str, float]] = {}\r
+        if ids:\r
+            marks = ", ".join("?" * len(ids))\r
+            for sid, _, _, qtr, v in self._q(f"SELECT * FROM md_fx_rates WHERE rate_set IN ({marks})", list(ids)):\r
+                sets.setdefault(sid, {})[qtr] = v\r
+        return [{"cycle": r["cycle"], "key": r["key"], "rate_type": t,\r
+                 **dict(sorted(sets.get(r[t], {}).items(), key=lambda kv: _qkey(kv[0])))} for r in recs for t in types]\r
+\r
+    def iter_rows(self, name: str, cycle: str | None = None, batch: int = 20000):\r
+        where, args = self._where(name, "", cycle)\r
+        off = 0\r
+        while True:\r
+            rows = self._q(f"SELECT * FROM md_{name}{where} LIMIT {batch} OFFSET {off}", args)\r
+            if not rows:\r
+                return\r
+            recs = [dict(zip(SCHEMA[name][2], r)) for r in rows]\r
+            yield from (self._fx_view(recs) if name == "fx_key" else recs)\r
+            off += batch\r
+\r
+    def columns(self, name: str, cycle: str | None = None) -> list[str]:\r
+        if name != "fx_key":\r
+            return SCHEMA[name][2]\r
+        where, args = (" WHERE cycle = ?", [cycle]) if cycle else ("", [])\r
+        qs = sorted({r[0] for r in self._q(f"SELECT DISTINCT quarter FROM md_fx_rates{where}", args)}, key=_qkey)\r
+        return ["cycle", "key", "rate_type", *qs]\r
+\r
+    # ----- checks before a cycle -----\r
+    def checks(self) -> list[dict]:\r
+        """Cross-table checks a data maintainer runs before a cycle opens. Each: what, how many fail, a few examples."""\r
+        loaded = {t["name"]: t["rows"] for t in self.tables()}\r
+        out = []\r
+\r
+        def check(title: str, needs: list[str], sql_from: str, col: str, why: str) -> None:\r
+            if not all(loaded.get(n) for n in needs):\r
+                out.append({"title": title, "status": "waiting", "count": None, "examples": [], "why": why,\r
+                            "needs": [SCHEMA[n][0] for n in needs if not loaded.get(n)]})\r
+                return\r
+            n = self._q(f"SELECT COUNT(*) FROM (SELECT DISTINCT {col} {sql_from}) t")[0][0]\r
+            ex = [r[0] for r in self._q(f"SELECT DISTINCT {col} {sql_from} LIMIT 5")]\r
+            out.append({"title": title, "status": "ok" if n == 0 else "issue", "count": int(n), "examples": ex, "why": why,\r
+                        "needs": []})\r
+\r
+        check("Every 5 Key's site is in the Site master", ["five_key", "site"],\r
+              "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_site s WHERE s.site_code = k.site_code)", "k.site_code",\r
+              "Sites missing from the Site master get no country or BU in reports.")\r
+        check("Every 5 Key's GLI is in the GLI / FG master", ["five_key", "gli"],\r
+              "FROM md_five_key k WHERE NOT EXISTS (SELECT 1 FROM md_gli g WHERE g.gli_code = k.gli_code)", "k.gli_code",\r
+              "GLIs missing from the GLI / FG master get no network, PT or PC.")\r
+        check("Every key with actuals is in the 5 Key master", ["actuals", "five_key"],\r
+              "FROM md_actuals a WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = a.key)", "a.key",\r
+              "Actuals on unknown keys are left out of every report.")\r
+        check("Every key with a CPE price is in the 5 Key master", ["cpe", "five_key"],\r
+              "FROM md_cpe c WHERE NOT EXISTS (SELECT 1 FROM md_five_key k WHERE k.key = c.key)", "c.key",\r
+              "CPE prices on unknown keys are never used.")\r
+        check("Every key with actuals or a CPE price has exchange rates for that cycle", ["fx_key", "five_key"],\r
+              "FROM (SELECT cycle, key FROM md_actuals UNION SELECT cycle, key FROM md_cpe) u "\r
+              "WHERE NOT EXISTS (SELECT 1 FROM md_fx_key f WHERE f.cycle = u.cycle AND f.key = u.key)",\r
+              "u.cycle || ': ' || u.key", "Without rates for the cycle the key cannot be shown in EUR.")\r
+        check("Every 5 Key has a buyer", ["five_key"],\r
+              "FROM md_five_key k WHERE k.buyer IS NULL OR k.buyer = ''", "k.key",\r
+              "Lines without a buyer do not appear in anyone's cockpit.")\r
+        check("Every 5 Key has a GLI classification (Top / Tail)", ["five_key"],\r
+              "FROM md_five_key k WHERE k.gli_classification IS NULL OR k.gli_classification = ''", "k.key",\r
+              "Price precedence differs for Top and Tail lines.")\r
+        return out\r
+\r
+    def summary(self) -> dict:\r
+        one = lambda sql: self._q(sql)[0][0]  # noqa: E731\r
+        if not one("SELECT COUNT(*) FROM md_five_key"):\r
+            return {}\r
+        return {\r
+            "keys": int(one("SELECT COUNT(*) FROM md_five_key")),\r
+            "keys_with_actuals": int(one("SELECT COUNT(DISTINCT key) FROM md_actuals")),\r
+            "keys_with_cpe": int(one("SELECT COUNT(DISTINCT key) FROM md_cpe")),\r
+            "buyers": int(one("SELECT COUNT(DISTINCT buyer) FROM md_five_key")),\r
+            "currencies": int(one("SELECT COUNT(DISTINCT oc) FROM md_five_key")),\r
+            "sites": int(one("SELECT COUNT(DISTINCT site_code) FROM md_five_key")),\r
+        }\r
+\r
+\r
+# ---------- loading files ----------\r
+class Job:\r
+    """One load at a time, in the background; the screen polls \`status()\`."""\r
+\r
+    def __init__(self):\r
+        self.state: dict = {"running": False, "log": [], "error": None, "finished": None}\r
+        self.lock = threading.Lock()\r
+\r
+    def status(self) -> dict:\r
+        with self.lock:\r
+            return {**self.state, "log": list(self.state["log"][-40:])}\r
+\r
+    def say(self, msg: str) -> None:\r
+        with self.lock:\r
+            self.state["log"].append({"time": now(), "msg": msg})\r
+\r
+    def start(self, db: MasterDB, files: list[tuple[str, Path]], mode: str, cycle: str | None) -> dict:\r
+        if mode not in MODES:\r
+            raise LoadError(f"Unknown load type '{mode}'.")\r
+        with self.lock:\r
+            if self.state["running"]:\r
+                raise LoadError("A load is already running. Wait for it to finish.")\r
+            self.state = {"running": True, "log": [], "error": None, "finished": None}\r
+        threading.Thread(target=self._run, args=(db, files, mode, cycle), daemon=True).start()\r
+        return self.status()\r
+\r
+    def _run(self, db, files, mode, cycle) -> None:\r
+        try:\r
+            changed: set[str] = set()\r
+            for name, path in files:\r
+                changed |= set(load_file(db, name, path, mode, cycle, self.say))\r
+            if changed & FX_INPUTS:\r
+                recalc_fx(db, self.say)\r
+            self.say("Done.")\r
+        except Exception as e:  # noqa: BLE001\r
+            with self.lock:\r
+                self.state["error"] = str(e) if isinstance(e, LoadError) else f"{type(e).__name__}: {e}"\r
+        finally:\r
+            for _, p in files:\r
+                p.unlink(missing_ok=True)\r
+            with self.lock:\r
+                self.state["running"], self.state["finished"] = False, now()\r
+\r
+\r
+def _open(path: Path):\r
+    from openpyxl import load_workbook\r
+    try:\r
+        return load_workbook(str(path), read_only=True, data_only=True)\r
+    except Exception as e:  # noqa: BLE001\r
+        raise LoadError(f"Could not open as an Excel workbook ({type(e).__name__}).") from e\r
+\r
+\r
+def load_file(db: MasterDB, filename: str, path: Path, mode: str = "auto", cycle: str | None = None, say=print) -> list[str]:\r
+    """Works out what each sheet is from its headers and loads it. Returns the tables written."""\r
+    cycle = cycle_name(cycle) if cycle else None\r
+    wb = _open(path)\r
+    done: list[str] = []\r
+    sheets = {s.lower(): s for s in wb.sheetnames}\r
+    how = {"full": " (full load)", "incremental": " (update)"}.get(mode, "")\r
+    found = []\r
+    for low, real in sheets.items():\r
+        if low in SKIPPED_SHEETS and "5 key - new" in sheets:\r
+            say(f"{filename}: skipped sheet '{real}' (original codes / code mapping, not needed).")\r
+            continue\r
+        it = wb[real].iter_rows(values_only=True)\r
+        kind = _detect(low, [next(it, ()) for _ in range(2)], filename)\r
+        if kind == "fx":\r
+            say(f"{filename}: exchange rates at 5 Key level are calculated from the Exchange rate file, so this file is "\r
+                "not needed. Skipped.")\r
+            done.append("skipped")\r
+            continue\r
+        if kind is None:\r
+            say(f"{filename}: sheet '{real}' not recognised, skipped.")\r
+        else:\r
+            found.append((ORDER.index(kind), real, kind))\r
+    # site and GLI masters first, so a 5 Key sheet in the same workbook only fills the gaps they leave\r
+    for _, real, kind in sorted(found):\r
+        rows = wb[real].iter_rows(values_only=True)\r
+        head = [next(rows, ()) for _ in range(2)]\r
+        table = kind\r
+        scoped = "cycle" in SCHEMA[table][2] and kind != "snapshot"   # a snapshot names its own cycle\r
+        say(f"{filename}: reading '{real}' as {SCHEMA[table][0]}{f' for {cycle}' if scoped and cycle else ''}{how}…")\r
+        t0 = time.time()\r
+        db.decision = ""\r
+        n = READERS[kind](db, head, rows, filename, mode, cycle, say)\r
+        say(f"{filename}: {n:,} rows, {db.decision or ('full load' if mode == 'full' else 'update')} ({time.time() - t0:.0f} s).")\r
+        done.append(table)\r
+    wb.close()\r
+    done = [t for t in done if t != "skipped"] or (["skipped"] if done else [])\r
+    if not done:\r
+        raise LoadError(f"{filename}: no sheet looks like a Site, GLI / FG, 5 Key, Actuals, CPE, Forecast volume, Previous cycle snapshot or Exchange rate file.")\r
+    return done\r
+\r
+\r
+def _detect(sheet: str, head: list[tuple], filename: str = "") -> str | None:\r
+    h0 = [_norm(x) for x in head[0]]\r
+    h1 = [_norm(x) for x in head[1]] if len(head) > 1 else []\r
+    is_q = lambda xs: any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in xs)  # noqa: E731\r
+    if sheet == "5 key - new" or (h0[:1] == ["5 key"] and "gli code" in h0):\r
+        return "five_key"\r
+    if "code" in h0 and "interspec code" in h0:\r
+        return "gli"\r
+    if {"site code", "name", "country", "bu"} <= set(h0) and len([x for x in h0 if x]) <= 6:\r
+        return "site"\r
+    if "volume" in h0 and "oc spend" in h0:\r
+        return "actuals"\r
+    if "oc price" in h0 and "network" in h1:\r
+        return "cpe"\r
+    if len(h1) > 2 and h1[0].endswith("cycle") and h1[2] in RATE_TYPES and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h0):\r
+        return "fx_currency"\r
+    if any("snapshot" in x for x in h0) and is_q(h1):\r
+        return "snapshot"\r
+    # forecast volume: 'Oct 26 Cycle | Final Volume' over 'Network, PT, PC, ... quarters' (like CPE), quarter columns\r
+    # under a 'Volume' row (like Actuals, without spend), or quarters in the first row of a sheet or file named for volume\r
+    if any("volume" in x for x in h0) and "oc spend" not in h0 and is_q(h1):\r
+        return "volume"\r
+    if is_q(h0) and ("volume" in sheet or "volume" in filename.lower()):\r
+        return "volume"\r
+    if any(x.endswith("cycle") for x in h0) and any(re.fullmatch(r"q[1-4] fy\\d\\d", x) for x in h1):\r
+        return "fx"     # exchange rates at 5 Key level: calculated now, so the file is skipped\r
+    return None\r
+\r
+\r
+def _cols(header: tuple) -> dict[str, list[int]]:\r
+    out: dict[str, list[int]] = {}\r
+    for i, h in enumerate(header):\r
+        out.setdefault(_norm(h), []).append(i)\r
+    return out\r
+\r
+\r
+def _need_cycle(cycle, what):\r
+    if not cycle:\r
+        raise LoadError(f"{what} belongs to a cycle, and there is no open cycle. Open one on the Cycles screen first.")\r
+    return cycle\r
+\r
+\r
+def _read_site(db, head, rows, src, mode, cycle, say):\r
+    c = _cols(head[0])\r
+    get = lambda r, k: _txt(r[c[k][0]]) if k in c and c[k][0] < len(r) else ""  # noqa: E731\r
+    out, seen = [], set()\r
+    for r in [head[1], *rows]:\r
+        code = get(r, "site code") if r else ""\r
+        if not code or code in seen or _is_total(r[0]):\r
+            continue\r
+        seen.add(code)\r
+        ccy = get(r, "currency") or get(r, "local currency") or get(r, "lc")\r
+        out.append((code, get(r, "name"), get(r, "country"), get(r, "bu"), ccy.upper()))\r
+    return db.write("site", out, src, mode)\r
+\r
+\r
+def _read_gli(db, head, rows, src, mode, cycle, say):\r
+    c = _cols(head[0])\r
+    names = {"gli_code": "code", "description": "description", "network": "network", "pt": "pt", "pc": "pc",\r
+             "market": "market", "category": "category", "interspec_code": "interspec code",\r
+             "interspec_description": "interspec description"}\r
+    idx = {k: c.get(v, [None])[0] for k, v in names.items()}\r
+    if idx["interspec_description"] is None:        # long headers may be cut short\r
+        idx["interspec_description"] = next((c[k][0] for k in c if k.startswith("interspec desc")), None)\r
+    out = []\r
+    for r in [head[1], *rows]:\r
+        if not r:\r
+            continue\r
+        rec = tuple(_txt(r[i]) if i is not None and i < len(r) else "" for i in idx.values())\r
+        if rec[0] and not _is_total(rec[0]):\r
+            out.append(rec)\r
+    return db.write("gli", out, src, mode)\r
+\r
+\r
+def _read_five_key(db, head, rows, src, mode, cycle, say):\r
+    c = _cols(head[0])\r
+    col = lambda k: c.get(k, [None])[0]  # noqa: E731\r
+    npl = [i for k, v in c.items() if k.startswith("net productivity") for i in v]\r
+    pick = {"key": col("5 key") if col("5 key") is not None else 0, "gli_code": col("gli code"), "site_code": col("site code"),\r
+            "uom": col("uom"), "incoterm_code": col("incoterm code"), "oc": col("oc"), "description": col("description"),\r
+            "network": col("network"), "pt": col("pt"), "pc": col("pc"), "incoterm": col("incoterm"), "buyer": col("buyer"),\r
+            "net_productivity_l1": npl[0] if npl else None, "net_productivity_l2": npl[1] if len(npl) > 1 else None,\r
+            "bu": col("bu"), "country": col("country"), "site": col("site"), "supplier": col("supplier"),\r
+            "gli_classification": col("gli classification")}\r
+    buyers: dict[str, str] = {}\r
+    out = []\r
+    names = list(pick)\r
+    bi = names.index("buyer")\r
+    for r in [head[1], *rows]:\r
+        if not r:\r
+            continue\r
+        rec = [_txt(r[i]) if i is not None and i < len(r) else "" for i in pick.values()]\r
+        if not rec[0] or _is_total(rec[0]):\r
+            continue\r
+        if rec[bi]:   # people's e-mail addresses are not stored: a stable label per buyer instead\r
+            rec[bi] = buyers.setdefault(rec[bi], f"Buyer {len(buyers) + 1}")\r
+        out.append(tuple(rec))\r
+    if buyers:\r
+        say(f"{src}: {len(buyers)} buyers stored as 'Buyer 1' … 'Buyer {len(buyers)}' (no e-mail addresses kept).")\r
+    n = db.write("five_key", out, src, mode)\r
+    # the masters this file implies: add the sites and GLIs that are not there yet\r
+    f = {k: names.index(k) for k in names}\r
+    sites = [(r[f["site_code"]], r[f["site"]], r[f["country"]], r[f["bu"]], "") for r in out]\r
+    glis = [(r[f["gli_code"]], r[f["description"]], r[f["network"]], r[f["pt"]], r[f["pc"]], "", "", "", "") for r in out]\r
+    ns, ng = db.add_missing("site", sites, src), db.add_missing("gli", glis, src)\r
+    if ns or ng:\r
+        say(f"{src}: added {ns:,} new sites to the Site master and {ng:,} new GLIs to the GLI / FG master.")\r
+    return n\r
+\r
+\r
+def _read_volume(db, head, rows, src, mode, cycle, say):\r
+    """Forecast volume per 5 Key and quarter (year columns are ignored); zero quarters are not stored."""\r
+    in_file = cycle_name(head[0][0]) if head[0] and _norm(head[0][0]).endswith("cycle") else None\r
+    if cycle and in_file and in_file != cycle:\r
+        raise LoadError(f"{src} holds forecast volume for {in_file}, but the current cycle is {cycle}. Load the {cycle} volume file.")\r
+    cycle = _need_cycle(cycle or in_file, "Forecast volume")\r
+    on_h0 = any(re.fullmatch(r"q[1-4] fy\\d\\d", _norm(x)) for x in head[0])\r
+    qrow = head[0] if on_h0 else head[1]\r
+    cols = [(i, quarter(q)) for i, q in enumerate(qrow) if i and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]\r
+    out, seen = [], set()\r
+    for r in ([head[1]] if on_h0 else []) + list(rows):\r
+        if not r or not _txt(r[0]) or _is_total(r[0]) or _norm(r[0]) in ("5 key", "key"):\r
+            continue\r
+        k = _txt(r[0])\r
+        seen.add(k)\r
+        for i, q in cols:\r
+            v = _num(r[i]) if i < len(r) else 0.0\r
+            if v:\r
+                out.append((cycle, k, q, v))\r
+    if mode != "full":   # keys in the file with only zeros still clear their old volume\r
+        _clear_keys(db, "volume", cycle, seen - {r[1] for r in out})\r
+    return db.write("volume", out, src, mode, cycle)\r
+\r
+\r
+SNAPSHOT_TITLE = "{cycle} Cycle | Snapshot"\r
+SNAPSHOT_MEASURES = {"forecast price oc": "price_oc", "price oc": "price_oc", "forecast price": "price_oc", "price": "price_oc",\r
+                     "forecast volume": "volume", "volume": "volume"}\r
+\r
+\r
+def _read_snapshot(db, head, rows, src, mode, cycle, say):\r
+    """Previous cycle snapshot: the final forecast price (order currency) and volume per 5 Key and quarter of an earlier\r
+    cycle. Layout (like Actuals):\r
+\r
+        row 1   'Aug 26 Cycle | Snapshot'   'Forecast price (OC)' over its quarters   'Forecast volume' over its quarters\r
+        row 2   '5 Key'                      Q1 FY27  Q2 FY27 ...                      Q1 FY27  Q2 FY27 ...\r
+        row 3+  one row per 5 Key\r
+\r
+    The file names its own cycle, which must be before the current cycle. Empty and zero cells are not stored. A file\r
+    always replaces that cycle's whole snapshot."""\r
+    snap = cycle_name(head[0][0]) if head[0] else ""\r
+    if not re.fullmatch(r"[A-Z][a-z]{2}-\\d{2}", snap or "") or _ckey(snap) == (0, 0):\r
+        raise LoadError(f"{src}: the first cell must name the snapshot's cycle, e.g. 'Aug 26 Cycle | Snapshot'.")\r
+    if cycle and _ckey(snap) >= _ckey(cycle):\r
+        raise LoadError(f"{src} is a snapshot of {snap}, but the current cycle is {cycle}: a snapshot must be of an earlier "\r
+                        "cycle.")\r
+    cur, cols = "", []\r
+    for i, (m, q) in enumerate(zip(head[0], head[1])):\r
+        if i == 0:\r
+            continue\r
+        cur = SNAPSHOT_MEASURES.get(_norm(m), cur) if _norm(m) else cur\r
+        if cur and re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q)):\r
+            cols.append((i, cur, quarter(q)))\r
+    if not any(m == "price_oc" for _, m, _ in cols):\r
+        raise LoadError(f"{src}: no 'Forecast price (OC)' columns found in the snapshot.")\r
+    out = []\r
+    for r in rows:\r
+        if not r or not _txt(r[0]) or _is_total(r[0]):\r
+            continue\r
+        by_q: dict[str, dict] = {}\r
+        for i, m, q in cols:\r
+            v = _num(r[i]) if i < len(r) else 0.0\r
+            if v:\r
+                by_q.setdefault(q, {})[m] = v\r
+        for q, d in sorted(by_q.items(), key=lambda x: _qkey(x[0])):\r
+            if d.get("price_oc"):\r
+                out.append((snap, _txt(r[0]), q, d["price_oc"], d.get("volume", 0.0)))\r
+    db.decision = f"snapshot of {snap}, replaced"\r
+    return db.write("snapshot", out, src, "full", snap)\r
+\r
+\r
+def snapshot_cycles(db: MasterDB) -> list[str]:\r
+    return sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_snapshot")}, key=_ckey)\r
+\r
+\r
+def _read_actuals(db, head, rows, src, mode, cycle, say):\r
+    cycle = _need_cycle(cycle, "Actuals")\r
+    measures = {"volume": "volume", "oc price": "oc_price", "oc spend": "oc_spend", "eur price": "eur_price",\r
+                "eur spend": "eur_spend"}\r
+    cur, cols = "", []\r
+    for i, (m, q) in enumerate(zip(head[0], head[1])):\r
+        cur = _norm(m) or cur\r
+        if i and cur in measures:\r
+            cols.append((i, measures[cur], quarter(q)))\r
+    qs = sorted({q for _, _, q in cols}, key=_qkey)\r
+    out, seen = [], set()\r
+    for r in rows:\r
+        if not r or not _txt(r[0]) or _is_total(r[0]):\r
+            continue\r
+        k = _txt(r[0])\r
+        seen.add(k)\r
+        by_q: dict[str, dict] = {}\r
+        for i, m, q in cols:\r
+            v = _num(r[i]) if i < len(r) else 0.0\r
+            if v:\r
+                by_q.setdefault(q, {})[m] = v\r
+        for q in qs:\r
+            d = by_q.get(q)\r
+            if d:\r
+                out.append((cycle, k, q, d.get("volume", 0.0), d.get("oc_price", 0.0), d.get("oc_spend", 0.0),\r
+                            d.get("eur_price", 0.0), d.get("eur_spend", 0.0)))\r
+    if mode != "full":   # keys in the file with only zeros still clear their old values\r
+        _clear_keys(db, "actuals", cycle, seen - {r[1] for r in out})\r
+    return db.write("actuals", out, src, mode, cycle)\r
+\r
+\r
+def _clear_keys(db: MasterDB, name: str, cycle: str, keys: set[str]) -> None:\r
+    if not keys:\r
+        return\r
+    with db.tx() as s:\r
+        s.ex("CREATE TEMP TABLE IF NOT EXISTS md_inc (k text)")\r
+        s.ex("DELETE FROM md_inc")\r
+        s.insert("md_inc", ["k"], [(k,) for k in keys])\r
+        s.ex(f"DELETE FROM md_{name} WHERE cycle = ? AND key IN (SELECT k FROM md_inc)", (cycle,))\r
+\r
+\r
+def _read_cpe(db, head, rows, src, mode, cycle, say):\r
+    in_file = cycle_name(head[0][0]) if head[0] and _txt(head[0][0]) else None\r
+    if cycle and in_file and in_file != cycle:\r
+        raise LoadError(f"{src} holds CPE prices for {in_file}, but the current cycle is {cycle}. Load the {cycle} CPE file.")\r
+    cycle = _need_cycle(cycle or in_file, "CPE")\r
+    cols = [(i, quarter(q)) for i, q in enumerate(head[1]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(q))]\r
+    out, seen = [], set()\r
+    for r in rows:\r
+        if not r or not _txt(r[0]) or _is_total(r[0]):\r
+            continue\r
+        seen.add(_txt(r[0]))\r
+        for i, q in cols:\r
+            v = _num(r[i]) if i < len(r) else 0.0\r
+            if v:\r
+                out.append((cycle, _txt(r[0]), q, v))\r
+    if mode != "full":\r
+        _clear_keys(db, "cpe", cycle, seen - {r[1] for r in out})\r
+    return db.write("cpe", out, src, mode, cycle)\r
+\r
+\r
+def _read_fx_currency(db, head, rows, src, mode, cycle, say):\r
+    """Rates per currency: one row per cycle x currency x rate type (AVG EUR, END EUR, AVG USD, END USD), one column\r
+    per quarter (year columns are ignored). Only the rows of the cycle being loaded are read."""\r
+    qcols = [(i, quarter(h)) for i, h in enumerate(head[0]) if re.fullmatch(r"q[1-4] fy\\d\\d", _norm(h))]\r
+    found: list[str] = []\r
+    out = []\r
+    for r in [head[1], *rows]:\r
+        if not r or len(r) < 3 or not _txt(r[0]) or not _txt(r[1]):\r
+            continue\r
+        c = cycle_name(r[0])\r
+        if c not in found:\r
+            found.append(c)\r
+        rt = RATE_TYPES.get(_norm(r[2]))\r
+        if rt is None or c != cycle:\r
+            continue\r
+        out += [(c, _txt(r[1]).upper(), rt, q, _num(r[i]) if i < len(r) else 0.0) for i, q in qcols]\r
+    if not cycle:\r
+        raise LoadError(f"{src} holds exchange rates for {', '.join(found)}, and there is no open cycle. Open one on the Cycles screen first.")\r
+    if not out:\r
+        raise LoadError(f"{src} has no rates for the current cycle, {cycle} (it holds {', '.join(found)}).")\r
+    return db.write("fx_currency", out, src, "full", cycle)\r
+\r
+\r
+def _div(a: float, b: float) -> float:\r
+    return a / b if b else 0.0\r
+\r
+\r
+def calc_fx_key(db: MasterDB, cycle: str) -> int:\r
+    """Exchange rates at 5 Key for one cycle, from the currency rates and each key's OC and LC (formulas in the\r
+    module docstring). Replaces the cycle's rates at 5 Key. Returns the number of keys."""\r
+    from app.currencies import currency_of\r
+    rates: dict[tuple[str, str], dict[str, float]] = {}\r
+    for ccy, rt, q, v in db._q("SELECT currency, rate_type, quarter, rate FROM md_fx_currency WHERE cycle = ?", (cycle,)):\r
+        rates.setdefault((ccy, rt), {})[q] = v or 0.0\r
+    qs = sorted({q for d in rates.values() for q in d}, key=_qkey)\r
+    rate = lambda ccy, rt, q: rates.get((ccy, rt), {}).get(q, 0.0)  # noqa: E731\r
+    keys = db._q("SELECT k.key, k.oc, s.currency, COALESCE(NULLIF(s.country, ''), k.country) "\r
+                 "FROM md_five_key k LEFT JOIN md_site s ON s.site_code = k.site_code")\r
+    pairs: dict[tuple[str, str], dict[str, str]] = {}\r
+    sets: list[tuple] = []\r
+    rows = []\r
+    for key, oc, site_ccy, country in keys:\r
+        oc = (oc or "").upper()\r
+        lc = (site_ccy or "").upper() or currency_of(country) or oc\r
+        ids = pairs.get((oc, lc))\r
+        if ids is None:\r
+            vecs = {\r
+                "end_rate_to_lc": [1.0 if oc == lc else _div(rate(lc, "END EUR", q), rate(oc, "END EUR", q)) for q in qs],\r
+                "lc_to_eur": [_div(1.0, rate(lc, "AVG EUR", q)) for q in qs],\r
+                "oc_to_eur_no_triangulation": [_div(1.0, rate(oc, "AVG EUR", q)) for q in qs],\r
+            }\r
+            vecs["oc_to_eur"] = [a * b for a, b in zip(vecs["end_rate_to_lc"], vecs["lc_to_eur"])]\r
+            ids = {}\r
+            for col, vec in vecs.items():\r
+                sid = f"{cycle}:{col}:{hashlib.sha1(repr(tuple(round(x, 12) for x in vec)).encode()).hexdigest()[:12]}"\r
+                ids[col] = sid\r
+                sets += [(sid, col, cycle, q, v) for q, v in zip(qs, vec)]\r
+            pairs[(oc, lc)] = ids\r
+        rows.append((cycle, key, ids["oc_to_eur"], ids["oc_to_eur_no_triangulation"], ids["lc_to_eur"], ids["end_rate_to_lc"]))\r
+    with db.tx() as s:\r
+        s.ex("DELETE FROM md_fx_rates WHERE cycle = ?", (cycle,))\r
+    db.add_rate_sets(sets)\r
+    db.write("fx_key", rows, "calculated from the exchange rates", "full", cycle)\r
+    return len(rows)\r
+\r
+\r
+def recalc_fx(db: MasterDB, say=print) -> None:\r
+    """Recalculates the rates at 5 Key for every cycle that has currency rates."""\r
+    for c in sorted({r[0] for r in db._q("SELECT DISTINCT cycle FROM md_fx_currency")}, key=_ckey):\r
+        t0 = time.time()\r
+        n = calc_fx_key(db, c)\r
+        say(f"Exchange rates at 5 Key calculated for {c}: {n:,} keys ({time.time() - t0:.0f} s).")\r
+\r
+\r
+ORDER = ["site", "gli", "five_key", "actuals", "cpe", "volume", "snapshot", "fx_currency"]\r
+READERS = {"site": _read_site, "gli": _read_gli, "five_key": _read_five_key, "actuals": _read_actuals,\r
+           "cpe": _read_cpe, "volume": _read_volume, "snapshot": _read_snapshot, "fx_currency": _read_fx_currency}\r
+FX_INPUTS = {"site", "five_key", "fx_currency"}   # a load of any of these recalculates the rates at 5 Key\r
+\r
+\r
+def import_file(db, filename, path, say=print, mode="auto", cycle=None):   # older call shape\r
+    return load_file(db, filename, path, mode, cycle, say)\r
+\r
+\r
+# ---------- downloads ----------\r
+def to_csv_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:\r
+    import csv\r
+    buf = io.StringIO()\r
+    w = csv.DictWriter(buf, fieldnames=db.columns(name, cycle), extrasaction="ignore", lineterminator="\\n")\r
+    w.writeheader()\r
+    for r in db.iter_rows(name, cycle):\r
+        w.writerow(r)\r
+    return ("﻿" + buf.getvalue()).encode("utf-8")\r
+\r
+\r
+def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:\r
+    from openpyxl import Workbook\r
+    wb = Workbook(write_only=True)\r
+    ws = wb.create_sheet(name)\r
+    cols = db.columns(name, cycle)\r
+    ws.append(cols)\r
+    for r in db.iter_rows(name, cycle):\r
+        ws.append([r.get(c) for c in cols])\r
+    buf = io.BytesIO()\r
+    wb.save(buf)\r
+    return buf.getvalue()\r
+`,s=`"""Keeps the big calculation from slowing the app, and from being repeated after every restart.\r
+\r
+- The calculation runs in a separate worker process (\`calculate\`): Python runs one thing at a time inside a process, so a\r
+  calculation of several minutes in the app's own process made every screen wait behind it. The worker is started once and\r
+  fresh for each calculation, so its memory (gigabytes on a large data set) is given back; it stops when the app stops. MCB_CALC_PROCESS=0 runs it in the app's process (tests).\r
+- Results are saved to disk (\`Saved\`): the calculated figures and the comparisons the screens asked for, each under a\r
+  fingerprint of the inputs and of the calculation code. At start-up the saved figures are shown at once; when the inputs or\r
+  the code changed since, they are recalculated in the background (the screens say so) and saved again.\r
+  On Windows the files go to %LOCALAPPDATA% (not a synced folder such as OneDrive); elsewhere to .workspace/results.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import hashlib\r
+import os\r
+import pickle\r
+import threading\r
+import time\r
+import zlib\r
+from pathlib import Path\r
+\r
+import pandas as pd\r
+\r
+_pool = None\r
+_pool_lock = threading.Lock()\r
+KEEP_FRAMES = 6\r
+CODE = [Path(__file__).resolve().parents[1] / p for p in ("engine", "app/service.py", "app/from_master.py")]\r
+\r
+\r
+# ---------- the worker process ----------\r
+def _watch_parent(pid: int) -> None:\r
+    """In the worker: stop when the app stops (it is not always told, e.g. when the window is closed)."""\r
+    def run():\r
+        if os.name == "nt":\r
+            import ctypes\r
+            k = ctypes.windll.kernel32\r
+            h = k.OpenProcess(0x00100000, False, pid)       # SYNCHRONIZE\r
+            if h:\r
+                k.WaitForSingleObject(h, 0xFFFFFFFF)       # until the app's process ends\r
+            os._exit(0)\r
+        while True:\r
+            time.sleep(2)\r
+            if os.getppid() != pid:\r
+                os._exit(0)\r
+    threading.Thread(target=run, daemon=True).start()\r
+\r
+\r
+def _run_model(files: dict[str, bytes]) -> pd.DataFrame:\r
+    from app import service\r
+    return service.run_model(service.read_model_inputs(files))\r
+\r
+\r
+def calculate(files: dict[str, bytes]) -> pd.DataFrame:\r
+    """The calculation on these inputs (table name -> CSV bytes), in the worker process when it is switched on."""\r
+    if os.environ.get("MCB_CALC_PROCESS", "1") == "0":\r
+        return _run_model(files)\r
+    global _pool\r
+    from concurrent.futures import ProcessPoolExecutor\r
+    from concurrent.futures.process import BrokenProcessPool\r
+    import multiprocessing as mp\r
+    with _pool_lock:\r
+        if _pool is None:\r
+            _pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"), max_tasks_per_child=1,\r
+                                        initializer=_watch_parent, initargs=(os.getpid(),))   # a new worker each time:\r
+                                                                                              # its memory is given back\r
+        pool = _pool\r
+    try:\r
+        return pool.submit(_run_model, files).result()\r
+    except BrokenProcessPool:          # the worker died (e.g. out of memory): start a new one next time, run here now\r
+        with _pool_lock:\r
+            _pool = None\r
+        print("The calculation worker stopped; calculating in the app instead.", flush=True)\r
+        return _run_model(files)\r
+\r
+\r
+# ---------- saved results ----------\r
+def default_dir(workspace: Path) -> Path:\r
+    base = os.environ.get("LOCALAPPDATA")\r
+    return Path(base) / "MaterialCostPlanning" / "results" if os.name == "nt" and base else workspace / "results"\r
+\r
+\r
+def _code_hash() -> str:\r
+    h = hashlib.blake2b(digest_size=8)\r
+    for p in CODE:\r
+        for f in sorted(p.rglob("*.py")) if p.is_dir() else [p]:\r
+            h.update(f.read_bytes())\r
+    return h.hexdigest()\r
+\r
+\r
+def fingerprint(files: dict[str, bytes], extra: str = "") -> str:\r
+    h = hashlib.blake2b(digest_size=16)\r
+    h.update(_code_hash().encode())\r
+    for n in sorted(files):\r
+        h.update(n.encode())\r
+        h.update(files[n])\r
+    h.update(extra.encode())\r
+    return h.hexdigest()\r
+\r
+\r
+class Saved:\r
+    def __init__(self, folder: Path):\r
+        self.dir = folder\r
+\r
+    def _write(self, path: Path, obj) -> None:\r
+        try:\r
+            self.dir.mkdir(parents=True, exist_ok=True)\r
+            tmp = path.with_suffix(".tmp")\r
+            with open(tmp, "wb") as f:     # compressed: about a tenth of the size, under a second\r
+                f.write(zlib.compress(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), 1))\r
+            os.replace(tmp, path)\r
+        except Exception as e:  # noqa: BLE001  (saving is a speed-up only)\r
+            print(f"Could not save results: {e}", flush=True)\r
+\r
+    def _read(self, path: Path):\r
+        try:\r
+            with open(path, "rb") as f:\r
+                return pickle.loads(zlib.decompress(f.read()))\r
+        except Exception:  # noqa: BLE001  (missing, partly written or from an older version: calculate again)\r
+            return None\r
+\r
+    # the figures: one file, the latest\r
+    def save_figures(self, fp: str, rows: pd.DataFrame, source: str, is_demo: bool) -> None:\r
+        self._write(self.dir / "figures.pkl", {"fp": fp, "rows": rows, "source": source, "is_demo": is_demo})\r
+        for f in self.dir.glob("frame-*.pkl"):          # comparisons of older figures\r
+            if not f.name.startswith(f"frame-{fp[:12]}-"):\r
+                f.unlink(missing_ok=True)\r
+\r
+    def figures(self) -> dict | None:\r
+        d = self._read(self.dir / "figures.pkl")\r
+        return d if isinstance(d, dict) and {"fp", "rows"} <= set(d) else None\r
+\r
+    # the comparisons the screens asked for, per figures\r
+    def _frame_path(self, fp: str, key: tuple) -> Path:\r
+        k = hashlib.blake2b(repr(key).encode(), digest_size=6).hexdigest()\r
+        return self.dir / f"frame-{fp[:12]}-{k}.pkl"\r
+\r
+    def frame(self, fp: str, key: tuple) -> pd.DataFrame | None:\r
+        p = self._frame_path(fp, key)\r
+        return self._read(p) if p.exists() else None\r
+\r
+    def save_frame(self, fp: str, key: tuple, df: pd.DataFrame) -> None:\r
+        self._write(self._frame_path(fp, key), df)\r
+        old = sorted(self.dir.glob("frame-*.pkl"), key=lambda f: f.stat().st_mtime)[:-KEEP_FRAMES]\r
+        for f in old:\r
+            f.unlink(missing_ok=True)\r
+`,c=`"""One entry point for every workspace operation, used by the browser demo (Pyodide), where there is no HTTP\r
+server. The FastAPI routes in app/main.py call the same Workspace methods."""\r
+\r
+from __future__ import annotations\r
+\r
+import json\r
+\r
+from app import service\r
+from app.workspace import Denied, MemoryStore, Workspace\r
+\r
+_ws: dict = {}\r
+\r
+\r
+def ws() -> Workspace:\r
+    if "w" not in _ws:\r
+        _ws["w"] = Workspace(MemoryStore())\r
+    return _ws["w"]\r
+\r
+\r
+def call(op: str, args_json: str) -> str:\r
+    a = json.loads(args_json or "{}")\r
+    user, role = a.pop("user", "unknown"), a.pop("role", "viewer")\r
+    w = ws()\r
+    try:\r
+        if op == "meta":\r
+            out = w.dataset().meta()\r
+        elif op == "lines":\r
+            out = w.dataset().lines(a["mode"], a["current"], a.get("base"))\r
+        elif op == "agg":\r
+            kw = {k: a.get(k) for k in ("quarters", "filters", "by", "metric", "top", "cap")}\r
+            out = w.dataset().agg(a.get("mode", "coc"), a["current"], a.get("base") if a.get("mode", "coc") == "coc" else None, **kw)\r
+        elif op == "workspace":\r
+            out = w.info()\r
+        elif op == "tables":\r
+            out = w.table_list()\r
+        elif op == "table":\r
+            out = w.table_rows(a["name"], a.get("cycle"))\r
+        elif op == "csv":\r
+            df = w._table(a["name"])\r
+            if a.get("cycle") and "cycle" in df.columns and a["name"] != "cycles":\r
+                df = df[df["cycle"] == a["cycle"]]\r
+            out = df.to_csv(index=False)\r
+        elif op == "preview":\r
+            out = w.preview(a["name"], a["filename"], a["text"].encode("utf-8"), user, role)\r
+        elif op == "accept":\r
+            out = w.accept(a["id"], user, role)\r
+        elif op == "discard":\r
+            w.discard(a["id"])\r
+            out = {"ok": True}\r
+        elif op == "upsert":\r
+            out = w.upsert_many(a["name"], a.get("rows") or [a["row"]], a.get("reason", ""), user, role)\r
+        elif op == "delete":\r
+            out = w.delete_row(a["name"], a["row"], a.get("reason", ""), user, role)\r
+        elif op == "flags":\r
+            out = w.flags(a["cycle"])\r
+        elif op == "act":\r
+            out = w.act(a["cycle"], a["action"], user, role, a.get("note", ""))\r
+        elif op == "audit":\r
+            out = w.audit()\r
+        elif op == "reset":\r
+            _ws.clear()\r
+            out = ws().dataset().meta()\r
+        else:\r
+            raise service.DataError(f"Unknown operation '{op}'.")\r
+        return json.dumps({"ok": True, "data": out}, default=str)\r
+    except Denied as e:\r
+        return json.dumps({"ok": False, "status": 403, "error": str(e)})\r
+    except service.DataError as e:\r
+        return json.dumps({"ok": False, "status": 400, "error": str(e)})\r
+`,l=`"""Dataset handling around the pure engines: load inputs, run the model, run a comparison, cache results.\r
+\r
+A dataset is either\r
+  * model inputs: the tables of engine/pipeline.INPUTS (a folder, or a .zip of CSVs) -> Forecast Engine\r
+    (04.02) + price validation run here, then the impact modules; or\r
+  * engine-ready rows: one CSV with the impacts.py input columns (forecast price already computed elsewhere).\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import io\r
+import re\r
+import threading\r
+import zipfile\r
+from dataclasses import dataclass, field\r
+from datetime import datetime\r
+from pathlib import Path\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine import impacts, nmci_breakdown, pipeline\r
+from engine.embedded import embedded_key\r
+\r
+ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency", "buyer"]\r
+# buyer: not a calculation input; added to the results per 5 Key from the Data screen (Workspace._run), else "Unassigned"\r
+REQUIRED = [\r
+    "cycle", "key", "quarter", "actualised", "last_actualised",\r
+    "actual_price", "actual_volume", "actual_spend", "forecast_price", "forecast_volume",\r
+    "display_fx", "fx", "avg_eur_rate_lc", "oc_eq_lc",\r
+    "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "price_validation",\r
+    "churn_coc", "churn_yoy", "wap_price",\r
+]\r
+BOOLS = ["actualised", "last_actualised", "oc_eq_lc", "churn_coc", "churn_yoy"]\r
+NUMERIC = [c for c in REQUIRED if c not in ("cycle", "key", "quarter", *BOOLS)]\r
+TRACE_STR = ["price_source"]\r
+TRACE_NUM = ["forecast_price_rmpm", "final_net_index", "embedded_factor", "forecast_price", "prev_price_oc",\r
+             "coc_movement", "qoq_movement", "nmci_pre_validation"]\r
+TRACE_BOOL = ["coc_outlier", "nmci_outlier", "approved"]\r
+MODES = ("coc", "yoy", "qoq")\r
+ID_COLS = {c: str for c in [\r
+    "cycle", "key", "quarter", "currency", "table", "group", "category", "country", "market", "source", "month",\r
+    "embedded_key", "pam_key", "country_code", "supplier_code", "muc",\r
+    "purchase_commodity", "oc", "lc", "creation_date", "classification", "eu_segment", "type", "material_code",\r
+    "cycle_month", "gli_type", "uom", "payment_term", "supplier", "site", "material", "segregation_cycle",\r
+    "segregation_basis", "new_gli_after"]}\r
+\r
+DEMO_DIR = Path(__file__).resolve().parents[2] / "samples" / "beverages"\r
+\r
+\r
+class DataError(ValueError):\r
+    pass\r
+\r
+\r
+def _to_bool(s: pd.Series) -> pd.Series:\r
+    if s.dtype == bool:\r
+        return s\r
+    return s.astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y", "t"])\r
+\r
+\r
+def _cycle_sort_key(name: str, order: int):\r
+    for fmt, rx in (("%b-%y", r"^[A-Za-z]{3}-\\d{2}"), ("%Y-%m", r"^\\d{4}-\\d{2}")):\r
+        m = re.match(rx, str(name))\r
+        if m:\r
+            try:\r
+                return (0, datetime.strptime(m.group(0), fmt), order)\r
+            except ValueError:\r
+                pass\r
+    return (1, datetime.min, order)\r
+\r
+\r
+def _read(raw: bytes, name: str) -> pd.DataFrame:\r
+    try:\r
+        return pd.read_csv(io.BytesIO(raw), dtype=dict(ID_COLS), encoding="utf-8-sig", keep_default_na=False, na_values=[""])\r
+    except Exception as e:  # noqa: BLE001\r
+        raise DataError(f"{name}: could not read as CSV ({e})") from e\r
+\r
+\r
+# ---------- model inputs ----------\r
+\r
+def read_model_inputs(files: dict[str, bytes]) -> dict[str, pd.DataFrame]:\r
+    tables = {}\r
+    for name, cols in pipeline.INPUTS.items():\r
+        raw = files.get(name)\r
+        if raw is None:\r
+            raise DataError(f"Missing file: {name}.csv")\r
+        df = _read(raw, f"{name}.csv")\r
+        df.columns = [c.strip().lower() for c in df.columns]\r
+        missing = [c for c in cols if c not in df.columns]\r
+        if missing:\r
+            raise DataError(f"{name}.csv is missing columns: {', '.join(missing)}")\r
+        if "quarter" in df.columns and len(df):\r
+            bad = ~df["quarter"].astype(str).str.match(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", case=False)\r
+            if bad.any():\r
+                raise DataError(f"{name}.csv row {int(bad.idxmax()) + 2}: quarter must look like FY26-Q1.")\r
+        tables[name] = df\r
+    for name, cols in pipeline.OPTIONAL.items():          # optional tables: used when present\r
+        raw = files.get(name)\r
+        if raw is None:\r
+            continue\r
+        df = _read(raw, f"{name}.csv")\r
+        df.columns = [c.strip().lower() for c in df.columns]\r
+        missing = [c for c in cols if c not in df.columns]\r
+        if missing:\r
+            raise DataError(f"{name}.csv is missing columns: {', '.join(missing)}")\r
+        tables[name] = df\r
+    dup = tables["keys"]["key"].duplicated()\r
+    if dup.any():\r
+        raise DataError(f"keys.csv row {int(dup.idxmax()) + 2}: duplicate key {tables['keys']['key'][dup].iloc[0]}.")\r
+    unknown = set(tables["actuals"]["key"]) - set(tables["keys"]["key"])\r
+    if unknown:\r
+        raise DataError(f"actuals.csv has {len(unknown)} key(s) not in keys.csv, e.g. {sorted(unknown)[0]}.")\r
+    return tables\r
+\r
+\r
+def run_model(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:\r
+    try:\r
+        return pipeline.run(tables)\r
+    except Exception as e:  # noqa: BLE001\r
+        raise DataError(f"The model could not run on these inputs: {e}") from e\r
+\r
+\r
+def files_from_zip(raw: bytes) -> dict[str, bytes]:\r
+    try:\r
+        z = zipfile.ZipFile(io.BytesIO(raw))\r
+    except zipfile.BadZipFile as e:\r
+        raise DataError("The file is not a valid .zip.") from e\r
+    out = {}\r
+    for info in z.infolist():\r
+        if info.is_dir() or not info.filename.lower().endswith(".csv") or "__macosx" in info.filename.lower():\r
+            continue\r
+        out[Path(info.filename).stem.lower()] = z.read(info)\r
+    return out\r
+\r
+\r
+# ---------- engine-ready rows ----------\r
+\r
+def parse_rows(raw: bytes) -> pd.DataFrame:\r
+    df = _read(raw, "file")\r
+    df.columns = [c.strip().lower() for c in df.columns]\r
+    missing = [c for c in REQUIRED if c not in df.columns]\r
+    if missing:\r
+        raise DataError("Missing columns: " + ", ".join(missing))\r
+    if df.empty:\r
+        raise DataError("The file has a header but no data rows.")\r
+    for c in NUMERIC:\r
+        num = pd.to_numeric(df[c], errors="coerce")\r
+        bad = num.isna() & df[c].notna()\r
+        if bad.any():\r
+            raise DataError(f"Row {int(bad.idxmax()) + 2}: '{c}' is not a number.")\r
+        df[c] = num.fillna(0.0)\r
+    for c in BOOLS:\r
+        df[c] = _to_bool(df[c])\r
+    bad_q = ~df["quarter"].astype(str).str.match(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", case=False)\r
+    if bad_q.any():\r
+        raise DataError(f"Row {int(bad_q.idxmax()) + 2}: quarter must look like FY27-Q1.")\r
+    dup = df.duplicated(["cycle", "key", "quarter"])\r
+    if dup.any():\r
+        raise DataError(f"Row {int(dup.idxmax()) + 2}: duplicate cycle × key × quarter.")\r
+    return df\r
+\r
+\r
+def _plain(df: pd.DataFrame) -> pd.DataFrame:\r
+    """Category columns back to plain text, for the calculations that compare and merge them."""\r
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]\r
+    return df.astype({c: object for c in cat}) if cat else df\r
+\r
+\r
+def _normalise(rows: pd.DataFrame) -> pd.DataFrame:\r
+    df = rows.copy(deep=False)\r
+    for c in ATTRS:\r
+        if c not in df.columns:\r
+            df[c] = "Unassigned"\r
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):      # kept compact (see engine/pipeline._compact)\r
+            col = df[c].cat.rename_categories(lambda v: v if v not in ("", "nan") else "Unassigned") if df[c].cat.categories.isin(["", "nan"]).any() and "Unassigned" not in df[c].cat.categories else df[c]\r
+            df[c] = col.cat.add_categories("Unassigned").fillna("Unassigned") if col.isna().any() and "Unassigned" not in col.cat.categories else col.fillna("Unassigned") if col.isna().any() else col\r
+        else:\r
+            df[c] = df[c].fillna("Unassigned").astype(str)\r
+    for c in TRACE_STR:\r
+        if c not in df.columns:\r
+            df[c] = ""\r
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):\r
+            if df[c].isna().any():          # rows of a snapshot cycle have no trail\r
+                col = df[c] if "" in df[c].cat.categories else df[c].cat.add_categories("")\r
+                df[c] = col.fillna("")\r
+        else:\r
+            df[c] = df[c].fillna("").astype(str)\r
+    for c in TRACE_NUM:\r
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0) if c in df.columns else 0.0\r
+    for c in TRACE_BOOL:\r
+        df[c] = _to_bool(df[c]) if c in df.columns else False\r
+    return df\r
+\r
+\r
+@dataclass\r
+class Dataset:\r
+    rows: pd.DataFrame\r
+    source: str\r
+    is_demo: bool\r
+    model_run: bool\r
+    loaded_at: datetime = field(default_factory=datetime.now)\r
+\r
+    def __post_init__(self):\r
+        self.rows = _normalise(self.rows)\r
+\r
+    @property\r
+    def cycles(self) -> list[str]:\r
+        seen = list(dict.fromkeys(self.rows["cycle"]))\r
+        return sorted(seen, key=lambda c: _cycle_sort_key(c, seen.index(c)))\r
+\r
+    @property\r
+    def snapshot_cycles(self) -> list[str]:\r
+        """Loaded previous cycle snapshots: a base for cycle on cycle, never the current cycle (they have no impacts)."""\r
+        if "snapshot_cycle" not in self.rows.columns:\r
+            return []\r
+        s = self.rows["snapshot_cycle"].fillna(False).astype(bool)\r
+        return [c for c in self.cycles if c in set(self.rows.loc[s, "cycle"].astype(str))]\r
+\r
+    @property\r
+    def quarters(self) -> list[str]:\r
+        return sorted(self.rows["quarter"].unique(), key=impacts.quarter_index)\r
+\r
+    def meta(self) -> dict:\r
+        r = self.rows\r
+        return {\r
+            "source": self.source,\r
+            "is_demo": self.is_demo,\r
+            "model_run": self.model_run,\r
+            "loaded_at": self.loaded_at.isoformat(timespec="seconds"),\r
+            "row_count": int(len(r)),\r
+            "key_count": int(r["key"].nunique()),\r
+            "cycles": self.cycles,\r
+            "snapshot_cycles": self.snapshot_cycles,\r
+            "quarters": self.quarters,\r
+            "dimensions": {a: sorted(r[a].unique().tolist()) for a in ATTRS},\r
+            "actualised": {c: sorted(r[(r.cycle == c) & r.actualised]["quarter"].unique(), key=impacts.quarter_index)\r
+                           for c in self.cycles},\r
+        }\r
+\r
+    def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:\r
+        """The comparison's lines (key x quarter) as a table, kept until the data changes."""\r
+        k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)\r
+        used = self.__dict__.setdefault("used", [])      # redone in the background after the next recalculation\r
+        if k[2:] not in used:\r
+            used.append(k[2:])\r
+        if k in _cache:\r
+            return _cache[k]\r
+        with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once\r
+            if k not in _cache:\r
+                fp, saved = getattr(self, "fingerprint", None), getattr(self, "saved", None)\r
+                df = saved.frame(fp, k[2:]) if fp and saved else None\r
+                if df is None:\r
+                    df = _run(self, mode, current, base)\r
+                    if fp and saved:\r
+                        saved.save_frame(fp, k[2:], df)\r
+                if len(_cache) > 16:\r
+                    _cache.clear()\r
+                    _frame_locks.clear()\r
+                _cache[k] = df\r
+        return _cache[k]\r
+\r
+    def lines(self, mode: str, current: str, base: str | None) -> list[dict]:\r
+        return self.frame(mode, current, base).replace({np.nan: None}).to_dict(orient="records")\r
+\r
+    def agg(self, mode: str, current: str, base: str | None, **kw) -> dict:\r
+        return aggregate(self.frame(mode, current, base), **kw)\r
+\r
+\r
+_cache: dict[tuple, pd.DataFrame] = {}\r
+_frame_locks: dict[tuple, threading.Lock] = {}\r
+\r
+# ---------- totals for the screens (the browser never gets every line of a large dataset) ----------\r
+SUMS = ["base_spend", "cur_spend", "price", "volume", "direct_fx", "embedded_fx", "nmci", "unexplained", "excluded_spend",\r
+        "base_volume", "cur_volume", *nmci_breakdown.COLS]\r
+EX_KINDS = ["limits", "missing", "jump", "unexplained"]\r
+GROUP_BY = {*ATTRS, "key", "quarter"}\r
+JUMP = 0.15\r
+\r
+\r
+def _exceptions(L: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:\r
+    """What needs attention on each line (as the Home page shows it): the kind, its amount and the price move."""\r
+    bp, cp = L["base_price"].astype(float), L["cur_price"].astype(float)\r
+    move = pd.Series(np.divide(cp, bp, out=np.full(len(L), np.nan), where=bp.to_numpy() != 0) - 1, index=L.index)\r
+    act = L["actualised"].fillna(False).astype(bool)\r
+    lim = L["validation"] == 1\r
+    miss = ~lim & ~act & (L["price_source"] == "Missing Price") & (L["cur_volume"] > 0)\r
+    jump = ~lim & ~miss & ~act & move.notna() & (L["cur_spend"] > 0) & (move.abs() > JUMP)\r
+    unex = ~lim & ~miss & ~jump & L["cause"].notna() & (L["unexplained"].abs() >= 0.5)\r
+    kind = pd.Series(np.select([lim, miss, jump, unex], EX_KINDS, ""), index=L.index)\r
+    amt = np.select([lim, miss, jump, unex], [L["excluded_spend"], -L["base_spend"], -L["price"], -L["unexplained"]], 0.0)\r
+    return kind, pd.Series(np.abs(amt), index=L.index), move\r
+\r
+\r
+def aggregate(L: pd.DataFrame, quarters: list[str] | None = None, filters: dict[str, list[str]] | None = None,\r
+              by: list[str] | None = None, metric: str | None = None, top: int | None = None,\r
+              cap: int | None = None) -> dict:\r
+    """Lines added up by \`by\` (attributes, key, quarter), for the chosen quarters and filters. Rows look like lines:\r
+    the grouped attributes are filled, the others blank; money and volumes are sums, prices EUR per unit. Each row\r
+    also counts what needs attention (ex_<kind>_keys, ex_<kind>_amt, ex_jump_move). \`top\` keeps the largest rows\r
+    by |metric| (change or a driver, as an effect on spend). With \`cap\`, a grouping by key that would give more rows\r
+    falls back to the other attributes (keys_omitted)."""\r
+    by = [b for b in (by or []) if b in GROUP_BY]\r
+    m = pd.Series(True, index=L.index)\r
+    if quarters:\r
+        m &= L["quarter"].isin(quarters)\r
+    for d, vals in (filters or {}).items():\r
+        if vals and d in GROUP_BY:\r
+            m &= L[d].isin(vals)\r
+    L = L[m]\r
+    if {"key", "quarter"} <= set(by):          # one row per line already: the lines themselves, with all their detail\r
+        rows = L if not cap else L.head(cap)\r
+        return {"rows": rows.replace({np.nan: None}).to_dict(orient="records"), "total": len(L), "keys_omitted": len(L) > len(rows), "by": by}\r
+    omitted = False\r
+    if cap and "key" in by and L.groupby([b for b in by if b != "quarter"] or ["key"], observed=True).ngroups > cap:\r
+        by, omitted = [b for b in by if b != "key"], True\r
+    sums = [c for c in SUMS if c in L.columns]\r
+    kind, amt, move = _exceptions(L)\r
+    W = L[list(dict.fromkeys([*by, "key", *sums]))].copy()\r
+    W["n"] = 1\r
+    W["flagged"] = L["cause"].notna().astype(int)\r
+    W["actual_spend"] = L["cur_spend"].where(L["actualised"].fillna(False).astype(bool), 0.0)\r
+    for k in EX_KINDS:\r
+        W[f"ex_{k}_amt"] = amt.where(kind == k, 0.0)\r
+    W["_kind"], W["_move"] = kind, move.where(kind == "jump")\r
+    keys = by or ["_all"]\r
+    if not by:\r
+        W["_all"] = ""\r
+    g = W.groupby(keys, sort=False, observed=True)\r
+    out = g[[*sums, "n", "flagged", "actual_spend", *[f"ex_{k}_amt" for k in EX_KINDS]]].sum()\r
+    for k in EX_KINDS:\r
+        hit = W[W["_kind"] == k]\r
+        out[f"ex_{k}_keys"] = (hit.groupby(keys, sort=False, observed=True)["key"].nunique().reindex(out.index).fillna(0).astype(int)\r
+                               if len(hit) else 0)\r
+    jm = W.dropna(subset=["_move"])\r
+    out["ex_jump_move"] = jm.loc[jm.groupby(keys, sort=False, observed=True)["_move"].apply(lambda s: s.abs().idxmax())].set_index(keys)["_move"] if len(jm) else np.nan\r
+    out = out.reset_index()\r
+    total = len(out)\r
+    if metric and top:\r
+        eff = out["cur_spend"] - out["base_spend"] if metric == "change" else -out[metric]\r
+        out = out.loc[eff.abs().sort_values(ascending=False).index[:top]]\r
+    out["base_price"] = np.divide(out["base_spend"], out["base_volume"], out=np.zeros(len(out)), where=out["base_volume"].to_numpy() != 0)\r
+    out["cur_price"] = np.divide(out["cur_spend"], out["cur_volume"], out=np.zeros(len(out)), where=out["cur_volume"].to_numpy() != 0)\r
+    for d in ATTRS:\r
+        if d not in by:\r
+            out[d] = ""\r
+    if "key" not in by:\r
+        out["key"] = out[by].astype(str).agg(" · ".join, axis=1) if by else "Total"\r
+    if "quarter" not in by:\r
+        out["quarter"] = ""\r
+    out = out.drop(columns=["_all"], errors="ignore")\r
+    out["ex_jump_move"] = out["ex_jump_move"].astype(float)\r
+    return {"rows": out.replace({np.nan: None}).to_dict(orient="records"), "total": total, "keys_omitted": omitted, "by": by}\r
+\r
+\r
+def _causes(out: pd.DataFrame) -> list[str | None]:\r
+    res = []\r
+    for u, v, ch, b, c in zip(out["unexplained"], out["validation"], out["churn"].fillna(False), out["base_spend"], out["cur_spend"]):\r
+        if v == 1:\r
+            res.append("Excluded by price validation")\r
+        elif abs(u) < 0.5:\r
+            res.append(None)\r
+        elif ch:\r
+            res.append("Code churn")\r
+        elif b == 0 and c != 0:\r
+            res.append("New key")\r
+        elif c == 0 and b != 0:\r
+            res.append("Discontinued key")\r
+        else:\r
+            res.append("Actual spend ≠ price × volume")\r
+    return res\r
+\r
+\r
+def _breakdown(ds: Dataset, mode: str, cur: pd.DataFrame, base: str | None, lines: pd.DataFrame) -> pd.DataFrame:\r
+    """NMCI breakdown (07.x 'Feedstock Impacts'). Needs the model-run columns; an engine-ready CSV upload has\r
+    none, so its whole NMCI shows as Others."""\r
+    need = set(pipeline.BREAKDOWN_IN) | {"price_source", "wap_oc"}\r
+    if not need <= set(cur.columns):\r
+        return lines[["key", "quarter"]].assign(**{c: 0.0 for c in nmci_breakdown.COLS}, nmci_others=lines["nmci"])\r
+    if mode == "coc":\r
+        return nmci_breakdown.coc(lines, cur, _plain(ds.rows[ds.rows.cycle == base]))\r
+    return (nmci_breakdown.yoy if mode == "yoy" else nmci_breakdown.qoq)(lines, cur)\r
+\r
+\r
+def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame:\r
+    if mode not in MODES:\r
+        raise DataError(f"Unknown comparison '{mode}'.")\r
+    cycles = ds.cycles\r
+    if current not in cycles:\r
+        raise DataError(f"Unknown cycle '{current}'.")\r
+    if current in ds.snapshot_cycles:\r
+        raise DataError(f"{current} is a previous cycle snapshot: it can only be the base of a comparison.")\r
+    cur = _plain(ds.rows[ds.rows.cycle == current])\r
+    if mode == "coc":\r
+        if not base or base not in cycles:\r
+            raise DataError("Cycle on cycle needs a base cycle.")\r
+        if base == current:\r
+            raise DataError("Base cycle must differ from the current cycle.")\r
+        out = impacts.coc(cur, _plain(ds.rows[ds.rows.cycle == base]))\r
+    elif mode == "yoy":\r
+        out = impacts.yoy(cur)\r
+    else:\r
+        out = impacts.qoq(cur)\r
+\r
+    out = out.merge(_breakdown(ds, mode, cur, base, out), on=["key", "quarter"], how="left")\r
+    info = cur[["key", "quarter", "price_validation", "actualised", "churn_coc", "churn_yoy", *ATTRS, *TRACE_STR, *TRACE_NUM, *TRACE_BOOL]]\r
+    out = out.merge(info, on=["key", "quarter"], how="left")\r
+    out["churn"] = out["churn_coc"] if mode == "coc" else (out["churn_yoy"] if mode == "yoy" else False)\r
+    out["validation"] = out["price_validation"].fillna(0).astype(int)\r
+    out["cause"] = _causes(out)\r
+    out = out.drop(columns=["price_validation", "churn_coc", "churn_yoy"])\r
+    num = out.select_dtypes("number").columns\r
+    out[num] = out[num].round(6)\r
+    return out.replace({np.nan: None})\r
+\r
+\r
+def load_demo() -> Dataset:\r
+    files = {p.stem: p.read_bytes() for p in DEMO_DIR.glob("*.csv")}\r
+    rows = run_model(read_model_inputs(files))\r
+    return Dataset(rows, source="Demo: soft drinks (made up)", is_demo=True, model_run=True)\r
+\r
+\r
+def load_upload(name: str, raw: bytes) -> Dataset:\r
+    if name.lower().endswith(".zip"):\r
+        rows = run_model(read_model_inputs(files_from_zip(raw)))\r
+        return Dataset(rows, source=name, is_demo=False, model_run=True)\r
+    if name.lower().endswith(".csv"):\r
+        return Dataset(parse_rows(raw), source=name, is_demo=False, model_run=False)\r
+    raise DataError("Upload a .zip of the model input CSVs, or one engine-ready .csv.")\r
+\r
+\r
+def template_zip() -> bytes:\r
+    """A small, self-consistent slice of the demo inputs (a few keys and everything they need), as a starting point."""\r
+    t = {n: pd.read_csv(DEMO_DIR / f"{n}.csv", dtype=str, keep_default_na=False) for n in pipeline.INPUTS}\r
+    k = t["keys"]\r
+    cm = k["key"].isin(set(t["cost_model_index"]["key"]))\r
+    pick = pd.concat([k[cm].groupby("category").head(2), k[~cm].head(2)])\r
+    keys = set(pick["key"])\r
+    emb = set(embedded_key(pick))\r
+    for n, df in t.items():\r
+        if "key" in df.columns:\r
+            t[n] = df[df["key"].isin(keys)]\r
+        elif n == "embedded_exposure":\r
+            t[n] = df[df["embedded_key"].isin(emb)]\r
+    buf = io.BytesIO()\r
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:\r
+        for name, df in t.items():\r
+            z.writestr(f"{name}.csv", df.to_csv(index=False))\r
+        for name, cols in pipeline.OPTIONAL.items():       # optional tables: headers only\r
+            z.writestr(f"{name}.csv", ",".join(cols) + "\\n")\r
+    return buf.getvalue()\r
+`,u=`"""Planning workspace: the input tables of every cycle, the cycle workflow, file loads with checks and preview,\r
+planner edits, and an audit log.\r
+\r
+Storage sits behind \`Store\`, so the files used now (FileStore) can be swapped for PostgreSQL without touching\r
+the rules here. MemoryStore keeps everything in memory (tests, and the browser demo).\r
+\r
+Who is acting comes in as (user, role). There is no sign-in yet, so the role is trusted as given.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import io\r
+import functools\r
+import json\r
+import threading\r
+from contextlib import contextmanager\r
+import re\r
+import uuid\r
+from datetime import datetime\r
+from pathlib import Path\r
+\r
+import pandas as pd\r
+\r
+from app import results, service\r
+from engine import pipeline\r
+\r
+# ---------- cycle workflow ----------\r
+\r
+# Roles are kept in the code for when sign-in arrives, but not enforced for now (the owner's choice, Dec 2026).\r
+ENFORCE_ROLES = False\r
+\r
+STATES = ["open", "locked", "closed"]\r
+STATE_LABEL = {"open": "Open", "locked": "Locked", "closed": "Closed"}\r
+# Stores written before the workflow was simplified hold the old seven stages; they read as these.\r
+OLD_STATES = {"setup": "open", "loading": "open", "calculated": "open", "buyer_input": "open", "validation": "open"}\r
+# action: (from state, to state, roles, label)\r
+ACTIONS = {\r
+    "lock": ("open", "locked", {"fpa"}, "Lock the cycle"),\r
+    "unlock": ("locked", "open", {"fpa"}, "Unlock"),\r
+    "close": ("locked", "closed", {"fpa"}, "Close and freeze"),\r
+}\r
+RUN_STATES = {"open", "locked", "closed"}   # calculated once a cycle has its data (see _ready)\r
+\r
+ROLES = {"admin": "Model owner", "data": "Data integration", "analyst": "Commodity analyst", "buyer": "Buyer",\r
+         "fpa": "FP&A", "viewer": "Viewer"}\r
+\r
+# ---------- tables ----------\r
+# kind: master (all year), transaction (loaded each cycle), planner (typed in during buyer input), parameter\r
+T = dict\r
+TABLES: dict[str, dict] = {\r
+    "keys": T(label="Material keys and attributes", kind="master", owners={"admin"}, nk=["key"]),\r
+    "currencies": T(label="Currencies", kind="master", owners={"admin"}, nk=["currency"]),\r
+    "gli_parameters": T(label="GLI Top/Tail cut-off by category", kind="master", owners={"admin"}, nk=["category"]),\r
+    "validation_limits": T(label="Price validation limits", kind="master", owners={"admin"}, nk=["table", "country", "group"]),\r
+    "deviation_bands": T(label="Code churn deviation bands", kind="master", owners={"admin"}, nk=["category"]),\r
+    "snapshot_first_cycle": T(label="Opening snapshot (first cycle)", kind="master", owners={"admin"}, nk=["key", "quarter"]),\r
+    "actuals": T(label="Actual purchases", kind="transaction", owners={"data"}, nk=["key", "quarter"]),\r
+    "forecast_volume": T(label="Forecast volume", kind="transaction", owners={"data"}, nk=["cycle", "key", "quarter"]),\r
+    "fx": T(label="FX rates", kind="transaction", owners={"data"}, nk=["cycle", "currency", "quarter"]),\r
+    "cpe_prices": T(label="Contract prices (CPE)", kind="transaction", owners={"buyer", "data"}, nk=["cycle", "key", "quarter"]),\r
+    "cost_model_index": T(label="Cost model index", kind="transaction", owners={"analyst", "data"}, nk=["cycle", "key", "quarter"]),\r
+    "embedded_exposure": T(label="Embedded currency exposure", kind="transaction", owners={"analyst"}, nk=["cycle", "embedded_key", "currency", "quarter"]),\r
+    "overrides": T(label="Override prices", kind="planner", owners={"buyer"}, nk=["cycle", "key", "quarter"]),\r
+    "gli_overrides": T(label="GLI class overrides", kind="planner", owners={"buyer"}, nk=["cycle", "country", "material_code"]),\r
+    "cycles": T(label="Cycle settings", kind="parameter", owners={"fpa"}, nk=["cycle"]),\r
+}\r
+COLUMNS = {**pipeline.INPUTS, **pipeline.OPTIONAL}\r
+# when each kind of cycle-scoped table may change, by the cycle's state\r
+OPEN_FOR = {"transaction": {"open"}, "planner": {"open"}, "parameter": {"open"}}\r
+# per-cycle tables a cycle needs before it can be calculated\r
+REQUIRED_FOR_RUN = ["forecast_volume", "fx", "cost_model_index", "embedded_exposure"]\r
+# what a cycle needs on the Data screen (the first two to be calculated at all)\r
+MASTER_READY = [("forecast_volume", "Forecast volume"), ("fx", "Exchange rates"), ("cpe_prices", "CPE prices")]\r
+# Cost models are not built for now: their result comes in as the cost model index. Workspaces saved before that hold\r
+# these tables; they are ignored.\r
+RETIRED = {"models", "model_feedstocks", "model_conversion", "commodities", "commodity_prices", "conversion_cost",\r
+           "price_index", "commodity_buyer_input", "index_overrides"}\r
+\r
+NUMERIC = set(pipeline.NUMERIC)\r
+BOOLEAN = {"heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic",\r
+           "applicable", "gli_excluded"}\r
+Q_RX = re.compile(r"^(?:FY)?\\d{2,4}-?Q[1-4]$", re.I)\r
+M_RX = re.compile(r"^\\d{4}-\\d{2}$")\r
+\r
+\r
+class Denied(PermissionError):\r
+    pass\r
+\r
+\r
+def now() -> str:\r
+    return datetime.now().isoformat(timespec="seconds")\r
+\r
+\r
+# ---------- storage ----------\r
+\r
+class MemoryStore:\r
+    def __init__(self):\r
+        self.tables: dict[str, str] = {}\r
+        self.docs: dict[str, object] = {}\r
+        self.logs: dict[str, list[dict]] = {}\r
+\r
+    def clear(self) -> None:\r
+        self.__init__()\r
+\r
+    @contextmanager\r
+    def atomic(self):\r
+        yield\r
+\r
+    def read_tables(self) -> dict[str, pd.DataFrame]:\r
+        return {n: _parse(t) for n, t in self.tables.items()}\r
+\r
+    def write_table(self, name: str, df: pd.DataFrame) -> None:\r
+        self.tables[name] = df.to_csv(index=False)\r
+\r
+    def read_doc(self, name: str, default):\r
+        return json.loads(json.dumps(self.docs.get(name, default)))\r
+\r
+    def write_doc(self, name: str, obj) -> None:\r
+        self.docs[name] = json.loads(json.dumps(obj))\r
+\r
+    def append(self, name: str, rec: dict) -> None:\r
+        self.logs.setdefault(name, []).append(rec)\r
+\r
+    def read_log(self, name: str) -> list[dict]:\r
+        return list(self.logs.get(name, []))\r
+\r
+\r
+class FileStore(MemoryStore):\r
+    """One folder: tables/<name>.csv, <doc>.json and <log>.jsonl."""\r
+\r
+    def __init__(self, root: Path):\r
+        super().__init__()\r
+        self.root = Path(root)\r
+        (self.root / "tables").mkdir(parents=True, exist_ok=True)\r
+        for p in (self.root / "tables").glob("*.csv"):\r
+            self.tables[p.stem] = p.read_text(encoding="utf-8")\r
+        for p in self.root.glob("*.json"):\r
+            self.docs[p.stem] = json.loads(p.read_text(encoding="utf-8"))\r
+        for p in self.root.glob("*.jsonl"):\r
+            self.logs[p.stem] = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]\r
+\r
+    def clear(self) -> None:\r
+        # only this store's own files: the folder also holds the Data screen's database (master.sqlite)\r
+        import shutil\r
+        shutil.rmtree(self.root / "tables", ignore_errors=True)\r
+        for p in [*self.root.glob("*.json"), *self.root.glob("*.jsonl")]:\r
+            p.unlink(missing_ok=True)\r
+        self.__init__(self.root)\r
+\r
+    def write_table(self, name, df):\r
+        super().write_table(name, df)\r
+        (self.root / "tables" / f"{name}.csv").write_text(self.tables[name], encoding="utf-8")\r
+\r
+    def write_doc(self, name, obj):\r
+        super().write_doc(name, obj)\r
+        (self.root / f"{name}.json").write_text(json.dumps(obj, indent=1), encoding="utf-8")\r
+\r
+    def append(self, name, rec):\r
+        super().append(name, rec)\r
+        with open(self.root / f"{name}.jsonl", "a", encoding="utf-8") as f:\r
+            f.write(json.dumps(rec) + "\\n")\r
+\r
+\r
+def _parse(text: str | bytes) -> pd.DataFrame:\r
+    raw = text.encode() if isinstance(text, str) else text\r
+    df = pd.read_csv(io.BytesIO(raw), dtype=str, keep_default_na=False, encoding="utf-8-sig")\r
+    df.columns = [c.strip().lower() for c in df.columns]\r
+    return df.apply(lambda s: s.str.strip())\r
+\r
+\r
+def _same(a: str, b: str) -> bool:\r
+    if a == b:\r
+        return True\r
+    try:\r
+        return abs(float(a) - float(b)) < 1e-9\r
+    except ValueError:\r
+        return a.strip().lower() == b.strip().lower()\r
+\r
+\r
+# ---------- the workspace ----------\r
+\r
+def _action(fn):\r
+    """A change to the workspace: one at a time (several people may save at once), and saved all-or-nothing."""\r
+    @functools.wraps(fn)\r
+    def run(self, *a, **kw):\r
+        with self._lock:\r
+            try:\r
+                with self.store.atomic():\r
+                    return fn(self, *a, **kw)\r
+            except (Denied, service.DataError):\r
+                raise\r
+            except Exception:\r
+                # an unexpected failure (for example the database went away): drop what is in memory, re-read storage\r
+                self.tables = self._read()\r
+                self._invalidate()\r
+                raise\r
+    return run\r
+\r
+\r
+class Workspace:\r
+    def __init__(self, store: MemoryStore, seed_files: dict[str, bytes] | None = None, source: str | None = None,\r
+                 seed_state: dict | None = None, master=None):\r
+        """An empty store is seeded from \`seed_files\` (table name -> CSV bytes), or from the made-up demo data.\r
+        \`master\` (a callable returning the Data screen's MasterDB) makes the calculation run on the Data screen's tables\r
+        once a cycle there has forecast volume and rates (app/from_master.py); until then it runs on these tables."""\r
+        self.store = store\r
+        self.pending: dict[str, dict] = {}\r
+        self._ds: service.Dataset | None = None\r
+        self._master = master\r
+        self._mstamp: tuple | None = None\r
+        self._mtables: dict[str, pd.DataFrame] | None = None\r
+        self._lock = threading.RLock()        # changes: one at a time\r
+        # The calculation has its own locks, so screens that only need the cycle list or settings never wait for a\r
+        # recalculation (one takes minutes on a large data set).\r
+        self._mlock = threading.RLock()       # building the calculation's inputs from the Data screen\r
+        self._calc_lock = threading.Lock()    # one calculation at a time (time and memory)\r
+        self._bg_lock = threading.Lock()\r
+        self._bg: threading.Thread | None = None\r
+        self._gen = 0                         # goes up whenever the inputs change\r
+        self._ds_gen = -1                     # the inputs the last finished result was calculated from\r
+        self.saved: results.Saved | None = None   # results kept on disk between restarts (set by the app, not in tests)\r
+        self._tried_saved = False\r
+        self._saved_lock = threading.Lock()\r
+        with store.atomic():\r
+            self._seed(seed_files, source, seed_state)\r
+\r
+    def _read(self) -> dict[str, pd.DataFrame]:\r
+        t = self.store.read_tables()\r
+        for n, cols in pipeline.OPTIONAL.items():\r
+            t.setdefault(n, pd.DataFrame(columns=cols))\r
+        return t\r
+\r
+    def _seed(self, seed_files, source, seed_state) -> None:\r
+        store = self.store\r
+        if not store.tables:\r
+            demo = seed_files is None\r
+            files = seed_files if seed_files is not None else {p.stem: p.read_bytes() for p in service.DEMO_DIR.glob("*.csv")}\r
+            service.read_model_inputs(files)                       # refuse an incomplete set with a clear message\r
+            for n, raw in sorted(files.items()):\r
+                if n in TABLES:\r
+                    store.write_table(n, _parse(raw))\r
+            store.write_doc("meta", {"source": source or ("Demo: soft drinks (made up)" if demo else "Uploaded inputs"),\r
+                                     "is_demo": demo, "created": now()})\r
+        self.tables = self._read()\r
+        # A workspace from an older version: add the new tables and never delete anything (a reset once wiped a user's\r
+        # loaded data). A demo workspace gets the demo's rows for the new table, an own workspace an empty table.\r
+        missing = [n for n in pipeline.INPUTS if n not in self.tables]\r
+        demo = store.read_doc("meta", {}).get("is_demo")\r
+        for n in missing:\r
+            f = service.DEMO_DIR / f"{n}.csv"\r
+            df = _parse(f.read_bytes()) if demo and f.exists() else pd.DataFrame(columns=pipeline.INPUTS[n])\r
+            store.write_table(n, df)\r
+            self.tables[n] = df\r
+        if not store.read_doc("cycle_state", {}):\r
+            cyc = list(self.tables["cycles"]["cycle"])\r
+            st = seed_state or {c: ("open" if c == cyc[-1] else "closed") for c in cyc}\r
+            store.write_doc("cycle_state", {c: {"state": s, "history": [{"time": now(), "user": "system", "to": s}]}\r
+                                            for c, s in st.items()})\r
+\r
+    # ----- helpers -----\r
+    @property\r
+    def cycle_state(self) -> dict:\r
+        cs = self.store.read_doc(self._doc("cycle_state"), {})\r
+        for c in cs.values():                         # stages saved before the workflow was simplified\r
+            c["state"] = OLD_STATES.get(c["state"], c["state"])\r
+            for h in c.get("history", []):\r
+                h["to"] = OLD_STATES.get(h.get("to"), h.get("to"))\r
+        return cs\r
+\r
+    def state_of(self, cycle: str) -> str:\r
+        s = self.cycle_state.get(cycle)\r
+        if not s:\r
+            raise service.DataError(f"Unknown cycle '{cycle}'.")\r
+        return s["state"]\r
+\r
+    def _set_state(self, cycle: str, to: str, user: str, note: str = "") -> None:\r
+        cs = self.cycle_state\r
+        cs.setdefault(cycle, {"state": to, "history": []})\r
+        cs[cycle]["state"] = to\r
+        cs[cycle]["history"].append({"time": now(), "user": user, "to": to, **({"note": note} if note else {})})\r
+        self.store.write_doc(self._doc("cycle_state"), cs)\r
+\r
+    def _audit(self, user: str, role: str, action: str, **kw) -> None:\r
+        self.store.append("audit", {"time": now(), "user": user, "role": role, "action": action, **kw})\r
+\r
+    def _save(self, name: str, df: pd.DataFrame) -> None:\r
+        df = df.reset_index(drop=True)\r
+        self.tables[name] = df\r
+        self.store.write_table(name, df)\r
+        self._mstamp = None\r
+        self._invalidate()\r
+\r
+    def _invalidate(self) -> None:\r
+        """The inputs changed: the last result is out of date (it is still shown while the new one is calculated)."""\r
+        self._gen += 1\r
+\r
+    def _check_role(self, role: str, owners: set[str]) -> None:\r
+        if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything\r
+            return\r
+        if role not in ROLES:\r
+            raise Denied(f"Unknown role '{role}'.")\r
+        if role != "admin" and role not in owners:\r
+            names = ", ".join(sorted(ROLES[o] for o in owners | {"admin"}))\r
+            raise Denied(f"Your role ({ROLES[role]}) can't do this. Allowed: {names}.")\r
+\r
+    def _check_open(self, name: str, cycles: set[str]) -> None:\r
+        kind = TABLES[name]["kind"]\r
+        if kind not in OPEN_FOR:\r
+            return\r
+        for c in sorted(cycles):\r
+            st = self.cycle_state.get(c, {}).get("state")\r
+            if st is None:\r
+                raise service.DataError(f"Cycle '{c}' doesn't exist.")\r
+            if st not in OPEN_FOR[kind]:\r
+                need = " or ".join(STATE_LABEL[s] for s in STATES if s in OPEN_FOR[kind])\r
+                raise Denied(f"{TABLES[name]['label']} for {c} can't change now: the cycle is {STATE_LABEL[st]}. "\r
+                             f"It must be {need}.")\r
+\r
+    # ----- model run -----\r
+    def model_tables(self) -> dict[str, pd.DataFrame]:\r
+        """What the calculation reads: the Data screen's tables when a cycle there can be calculated, else this\r
+        workspace's own tables (the demo). Rebuilt whenever the Data screen or an override changes."""\r
+        if self._master is None:\r
+            return self.tables\r
+        from app import from_master\r
+        try:\r
+            db = self._master()\r
+            st = from_master.stamp(db)\r
+        except Exception:  # noqa: BLE001  (no Data screen database)\r
+            return self.tables\r
+        with self._mlock:\r
+            if st != self._mstamp:\r
+                self._mtables = from_master.build(db, {n: self.tables[n] for n in from_master.SETTINGS})\r
+                self._mstamp = st\r
+                self._invalidate()\r
+                if self._mtables is not None:\r
+                    self._add_states([c for c in self._mtables["cycles"]["cycle"]])\r
+        return self._mtables if self._mtables is not None else self.tables\r
+\r
+    @property\r
+    def on_master(self) -> bool:\r
+        return self.model_tables() is not self.tables\r
+\r
+    def _doc(self, name: str) -> str:\r
+        """Cycle states and frozen numbers are kept apart for the Data screen's cycles and the demo's (names can match)."""\r
+        return f"{name}_md" if self.on_master else name\r
+\r
+    def _add_states(self, cycles: list[str]) -> None:\r
+        """Cycles first seen on the Data screen start open. Locking is hidden for now (owner), so cycles the app itself\r
+        locked on first sight (earlier versions did that) are opened again; a lock someone chose stays."""\r
+        cs = self.store.read_doc("cycle_state_md", {})\r
+        changed = False\r
+        for c in cycles:\r
+            h = cs.get(c, {}).get("history", [])\r
+            if c not in cs or (cs[c].get("state") == "locked" and len(h) == 1 and h[0].get("user") == "system"):\r
+                cs[c] = {"state": "open", "history": [{"time": now(), "user": "system", "to": "open", "note": "from the Data screen"}]}\r
+                changed = True\r
+        if changed:\r
+            self.store.write_doc("cycle_state_md", cs)\r
+\r
+    def dataset(self, wait: bool = True) -> service.Dataset:\r
+        """The calculated figures. With wait=False (the screens) an out-of-date result is returned at once while the new\r
+        one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a\r
+        change that breaks the calculation is refused."""\r
+        if self._ds is None and not self._tried_saved and self.saved is not None:\r
+            with self._saved_lock:       # after a restart: show the saved figures at once (checked against the inputs later)\r
+                if not self._tried_saved:\r
+                    d = self.saved.figures()\r
+                    if d is not None and self._ds is None:\r
+                        ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")),\r
+                                             model_run=True)\r
+                        ds.fingerprint, ds.saved = d["fp"], self.saved\r
+                        self._ds, self._ds_gen = ds, -1\r
+                    self._tried_saved = True\r
+        if not wait and self._ds is not None and self._ds_gen == -1:\r
+            self._recalc_in_background()     # saved figures not checked yet: shown now, checked (and if needed recalculated)\r
+            return self._ds\r
+        self.model_tables()          # notices a Data screen load or a saved override\r
+        ds = self._ds\r
+        if ds is not None and self._ds_gen == self._gen:\r
+            return ds\r
+        if ds is not None and not wait:\r
+            self._recalc_in_background()\r
+            return ds\r
+        return self._calculate()\r
+\r
+    @property\r
+    def updating(self) -> bool:\r
+        """True while the figures shown are older than the data (a recalculation is running or due)."""\r
+        return self._ds is not None and self._ds_gen != self._gen\r
+\r
+    def _calculate(self) -> service.Dataset:\r
+        with self._calc_lock:\r
+            t = self.model_tables()\r
+            gen = self._gen\r
+            if self._ds is not None and self._ds_gen == gen:     # done meanwhile by another request\r
+                return self._ds\r
+            files = self._model_files(t)\r
+            fp = results.fingerprint(files, self._fp_extra(t))\r
+            if self._ds is not None and getattr(self._ds, "fingerprint", None) == fp:   # the saved figures are still right\r
+                self._ds_gen = gen\r
+                return self._ds\r
+            ds = self._run(tables=t, files=files)\r
+            ds.fingerprint, ds.saved = fp, self.saved\r
+            self._ds, self._ds_gen = ds, gen    # a change made during the run leaves it out of date: recalculated next time\r
+            if self.saved is not None:\r
+                self.saved.save_figures(fp, ds.rows, ds.source, ds.is_demo)\r
+            return ds\r
+\r
+    def _fp_extra(self, t) -> str:\r
+        """What else the figures depend on: frozen cycles, and the Data screen's state (buyers)."""\r
+        extra = json.dumps(self.store.read_doc(self._doc("frozen"), {}), sort_keys=True)\r
+        if t is not self.tables and self._master is not None:\r
+            from app import from_master\r
+            extra += repr(from_master.stamp(self._master()))\r
+        return extra\r
+\r
+    def _model_files(self, src: dict, extra: str | None = None) -> dict[str, bytes]:\r
+        cs = self.cycle_state\r
+        run = [c for c in src["cycles"]["cycle"] if (cs.get(c, {}).get("state") in RUN_STATES and self._ready(c))\r
+               or c == extra]\r
+        t = {n: df for n, df in src.items() if n in COLUMNS and n != "approvals"}   # no approvals in the model\r
+        t["cycles"] = t["cycles"][t["cycles"]["cycle"].isin(run)]\r
+        return {n: df.to_csv(index=False).encode() for n, df in t.items()}\r
+\r
+    def _recalc_in_background(self) -> None:\r
+        with self._bg_lock:\r
+            if self._bg is not None and self._bg.is_alive():\r
+                return\r
+\r
+            def run():\r
+                try:\r
+                    old = self._ds\r
+                    new = self._calculate()\r
+                    if old is not None and new is not old:   # the comparisons the screens used, ready before they ask again\r
+                        for key in list(getattr(old, "used", []))[-4:]:\r
+                            if key[1] in new.cycles and (key[2] is None or key[2] in new.cycles):\r
+                                new.frame(*key)\r
+                except Exception as e:  # noqa: BLE001  (the previous figures stay; the next change shows the error)\r
+                    print(f"recalculation failed: {e}", flush=True)\r
+            self._bg = threading.Thread(target=run, daemon=True, name="recalculation")\r
+            self._bg.start()\r
+\r
+    def _run(self, extra: str | None = None, tables: dict | None = None, files: dict | None = None) -> service.Dataset:\r
+        src = tables if tables is not None else self.model_tables()\r
+        rows = results.calculate(files if files is not None else self._model_files(src, extra))\r
+        # closed cycles show their frozen numbers, not a recalculation\r
+        frozen = self.store.read_doc(self._doc("frozen"), {})\r
+        keep = [rows[~rows["cycle"].isin(frozen)]]\r
+        for c, csv in frozen.items():\r
+            if c in set(rows["cycle"]):\r
+                f = pd.read_csv(io.StringIO(csv), dtype={k: str for k in ["cycle", "key", "quarter", *service.ATTRS]})\r
+                keep.append(f)\r
+        rows = pd.concat(keep, ignore_index=True)\r
+        m = self.store.read_doc("meta", {})\r
+        if src is not self.tables:\r
+            from app import from_master\r
+            rows = rows[rows["cycle"].astype(str) != from_master.OPENING].reset_index(drop=True)   # made up: not shown\r
+            try:                                 # who buys each key: screens can be limited to one buyer's keys\r
+                b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)\r
+                rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")\r
+            except Exception:  # noqa: BLE001\r
+                pass\r
+            return service.Dataset(rows, source="Data screen", is_demo=False, model_run=True)\r
+        return service.Dataset(rows, source=m.get("source", "Planning workspace"), is_demo=bool(m.get("is_demo")),\r
+                               model_run=True)\r
+\r
+    # ----- reads -----\r
+    def info(self) -> dict:\r
+        t = self.model_tables()\r
+        cs = self.cycle_state\r
+        cyc = t["cycles"]\r
+        need = MASTER_READY if t is not self.tables else [(n, TABLES[n]["label"]) for n in REQUIRED_FOR_RUN]\r
+        out = []\r
+        for _, r in cyc.iterrows():\r
+            c = r["cycle"]\r
+            s = cs.get(c, {"state": "open", "history": []})\r
+            out.append({\r
+                "cycle": c, "state": s["state"], "label": STATE_LABEL[s["state"]], "history": s["history"][-12:],\r
+                "settings": {k: r[k] for k in cyc.columns if k != "cycle"},\r
+                "readiness": [{"table": n, "label": label, "rows": int((t[n]["cycle"] == c).sum())} for n, label in need],\r
+                "actions": [{"id": a, "label": v[3], "roles": sorted(v[2] | {"admin"})}\r
+                            for a, v in ACTIONS.items() if v[0] == s["state"]],\r
+                "frozen": c in self.store.read_doc(self._doc("frozen"), {}),\r
+                "snapshot_only": str(r.get("snapshot_only", "")).lower() == "true",\r
+            })\r
+        return {"cycles": out, "states": [{"id": s, "label": STATE_LABEL[s]} for s in STATES], "roles": ROLES,\r
+                "open_for": {k: sorted(v) for k, v in OPEN_FOR.items()}}\r
+\r
+    def table_list(self) -> list[dict]:\r
+        loads = {}\r
+        for rec in self.store.read_log("audit"):\r
+            if rec["action"] in ("load", "edit", "add_row", "delete_row"):\r
+                loads[rec.get("table")] = {"time": rec["time"], "user": rec["user"], "action": rec["action"]}\r
+        return [{"name": n, **{k: v for k, v in m.items() if k != "owners"}, "owners": sorted(m["owners"] | {"admin"}),\r
+                 "rows": int(len(self.tables.get(n, []))), "columns": COLUMNS[n],\r
+                 "cycle_scoped": "cycle" in COLUMNS[n] and n != "cycles", "last_change": loads.get(n)}\r
+                for n, m in TABLES.items()]\r
+\r
+    def table_rows(self, name: str, cycle: str | None = None, limit: int = 5000) -> dict:\r
+        df = self._table(name)\r
+        if cycle and "cycle" in df.columns and name != "cycles":\r
+            df = df[df["cycle"] == cycle]\r
+        return {"name": name, "columns": list(df.columns), "total": int(len(df)),\r
+                "rows": df.head(limit).to_dict(orient="records")}\r
+\r
+    def _table(self, name: str) -> pd.DataFrame:\r
+        if name not in TABLES:\r
+            raise service.DataError(f"Unknown table '{name}'.")\r
+        return self.tables[name]\r
+\r
+    def audit(self, limit: int = 500, table: str | None = None, cycle: str | None = None) -> list[dict]:\r
+        recs = self.store.read_log("audit")\r
+        recs = [r for r in recs if (not table or r.get("table") == table) and (not cycle or r.get("cycle") == cycle)]\r
+        return recs[::-1][:limit]\r
+\r
+    # ----- file loads: check, preview, accept -----\r
+    def preview(self, name: str, filename: str, raw: bytes, user: str, role: str) -> dict:\r
+        self._table(name)\r
+        self._check_role(role, TABLES[name]["owners"])\r
+        errors: list[str] = []\r
+        try:\r
+            new = _parse(raw)\r
+        except Exception as e:  # noqa: BLE001\r
+            raise service.DataError(f"{filename}: could not read as CSV ({e}).") from e\r
+        cols, nk = COLUMNS[name], TABLES[name]["nk"]\r
+        missing = [c for c in cols if c not in new.columns]\r
+        if missing:\r
+            raise service.DataError(f"{filename} is missing columns: {', '.join(missing)}.")\r
+        extra = [c for c in new.columns if c not in cols and c not in self.tables[name].columns]\r
+        new = new[[c for c in new.columns if c not in extra]]\r
+        if new.empty:\r
+            raise service.DataError(f"{filename} has a header but no rows.")\r
+        errors += self._row_errors(name, new)\r
+        dup = new.duplicated(nk, keep=False)\r
+        if dup.any():\r
+            i = int(dup.idxmax())\r
+            errors.append(f"Row {i + 2}: {sum(dup)} rows repeat the same {' × '.join(nk)} (e.g. {' · '.join(new.loc[i, nk])}).")\r
+        scope_cycles = set(new["cycle"]) if "cycle" in new.columns and name != "cycles" else set()\r
+        try:\r
+            self._check_open(name, scope_cycles)\r
+        except (Denied, service.DataError) as e:\r
+            errors.append(str(e))\r
+\r
+        cur = self.tables[name]\r
+        in_scope = cur[cur["cycle"].isin(scope_cycles)] if scope_cycles else cur\r
+        diff = _diff(in_scope, new, nk)\r
+        pid = uuid.uuid4().hex[:12]\r
+        self.pending[pid] = {"name": name, "new": new, "scope_cycles": sorted(scope_cycles), "filename": filename,\r
+                             "user": user, "errors": errors, "counts": diff["counts"]}\r
+        return {"id": pid, "table": name, "label": TABLES[name]["label"], "filename": filename,\r
+                "scope": (f"Replaces {name} rows for {', '.join(sorted(scope_cycles))}" if scope_cycles\r
+                          else f"Replaces the whole {name} table"),\r
+                "ignored_columns": extra, "errors": errors[:50], "error_count": len(errors), **diff}\r
+\r
+    def _row_errors(self, name: str, df: pd.DataFrame) -> list[str]:\r
+        errs: list[str] = []\r
+\r
+        def flag(mask: pd.Series, msg: str):\r
+            if mask.any():\r
+                i = int(mask.idxmax())\r
+                errs.append(f"Row {i + 2}: {msg} ({int(mask.sum())} row{'s' if mask.sum() > 1 else ''}).")\r
+\r
+        for c in df.columns:\r
+            v = df[c]\r
+            if c in NUMERIC:\r
+                bad = (v != "") & pd.to_numeric(v, errors="coerce").isna()\r
+                flag(bad, f"'{c}' is not a number: '{v[bad].iloc[0]}'" if bad.any() else "")\r
+            elif c in BOOLEAN:\r
+                flag(~v.str.lower().isin(["true", "false", "1", "0", "yes", "no", ""]), f"'{c}' must be True or False")\r
+            elif c == "quarter":\r
+                flag(~v.str.match(Q_RX), "quarter must look like FY26-Q1")\r
+            elif c in ("month", "cycle_month"):\r
+                flag(~v.str.match(M_RX), f"'{c}' must look like 2026-10")\r
+        if "key" in df.columns and name not in ("keys",):\r
+            flag(~df["key"].isin(set(self.tables["keys"]["key"])), "key not in the material keys table")\r
+        if "cycle" in df.columns and name != "cycles":\r
+            flag(~df["cycle"].isin(set(self.tables["cycles"]["cycle"])), "cycle not set up yet")\r
+        if "currency" in df.columns and name in ("fx",):\r
+            flag(~df["currency"].isin(set(self.tables["currencies"]["currency"])), "currency not in the currencies table")\r
+        return errs\r
+\r
+    @_action\r
+    def accept(self, pid: str, user: str, role: str) -> dict:\r
+        p = self.pending.pop(pid, None)\r
+        if p is None:\r
+            raise service.DataError("This preview has expired. Load the file again.")\r
+        name = p["name"]\r
+        self._check_role(role, TABLES[name]["owners"])\r
+        if p["errors"]:\r
+            raise service.DataError(f"The file has {len(p['errors'])} problem(s). Fix them and load it again.")\r
+        self._check_open(name, set(p["scope_cycles"]))\r
+        cur = self.tables[name]\r
+        keep = cur[~cur["cycle"].isin(p["scope_cycles"])] if p["scope_cycles"] else cur.iloc[0:0]\r
+        new = p["new"].reindex(columns=list(dict.fromkeys([*cur.columns, *p["new"].columns])), fill_value="")\r
+        merged = pd.concat([keep.reindex(columns=new.columns, fill_value=""), new], ignore_index=True)\r
+        before = self.tables[name]\r
+        self._save(name, merged)\r
+        try:\r
+            self._recalc_check()\r
+        except service.DataError:\r
+            self._save(name, before)\r
+            raise\r
+        self._audit(user, role, "load", table=name, cycle=", ".join(p["scope_cycles"]) or None,\r
+                    detail=f"{p['filename']}: {p['counts']['added']} added, {p['counts']['changed']} changed, "\r
+                           f"{p['counts']['removed']} removed")\r
+        return {"ok": True, "counts": p["counts"]}\r
+\r
+    def discard(self, pid: str) -> None:\r
+        self.pending.pop(pid, None)\r
+\r
+    def _recalc_check(self) -> None:\r
+        """Recalculate now so a change that breaks the model is refused, not stored."""\r
+        self._invalidate()\r
+        self.dataset()\r
+\r
+    # ----- planner edits -----\r
+    def upsert(self, name: str, row: dict, reason: str, user: str, role: str) -> dict:\r
+        return self.upsert_many(name, [row], reason, user, role)\r
+\r
+    @_action\r
+    def upsert_many(self, name: str, rows: list[dict], reason: str, user: str, role: str) -> dict:\r
+        """Add or change rows (matched on the table's natural key); one recalculation for the whole batch."""\r
+        df = self._table(name)\r
+        self._check_role(role, TABLES[name]["owners"])\r
+        if not reason.strip():\r
+            raise service.DataError("Give a reason for the change.")\r
+        nk = TABLES[name]["nk"]\r
+        new, logs = df.copy(), []\r
+        for row in rows:\r
+            row = {k: str(v).strip() for k, v in row.items() if k in df.columns or k in COLUMNS[name]}\r
+            miss = [k for k in nk if not row.get(k)]\r
+            if miss:\r
+                raise service.DataError(f"Missing {', '.join(miss)}.")\r
+            one = pd.DataFrame([{c: row.get(c, "") for c in new.columns}])\r
+            errs = self._row_errors(name, one)\r
+            if errs:\r
+                raise service.DataError(f"{' · '.join(row[k] for k in nk)}: " + errs[0].replace("Row 2: ", "").replace(" (1 row)", ""))\r
+            if "cycle" in nk:\r
+                self._check_open(name, {row["cycle"]})\r
+            hit = (new[nk] == pd.Series({k: row[k] for k in nk})).all(axis=1)\r
+            old = new[hit].iloc[0].to_dict() if hit.any() else None\r
+            if old:\r
+                changes = {c: {"old": old.get(c), "new": row[c]} for c in row if c not in nk and not _same(str(old.get(c, "")), row[c])}\r
+                if not changes:\r
+                    continue\r
+                for c, v in row.items():\r
+                    new.loc[hit, c] = v\r
+            else:\r
+                changes = {c: {"old": None, "new": row[c]} for c in row if c not in nk}\r
+                new = pd.concat([new, one], ignore_index=True)\r
+            logs.append(dict(action="edit" if old else "add_row", table=name, cycle=row.get("cycle"),\r
+                             row={k: row[k] for k in nk}, changes=changes, reason=reason.strip()))\r
+        if not logs:\r
+            return {"ok": True, "changed": 0}\r
+        self._save(name, new)\r
+        try:\r
+            self._recalc_check()\r
+        except service.DataError:\r
+            self._save(name, df)\r
+            raise\r
+        for rec in logs:\r
+            self._audit(user, role, **rec)\r
+        return {"ok": True, "changed": len(logs)}\r
+\r
+    @_action\r
+    def delete_row(self, name: str, match: dict, reason: str, user: str, role: str) -> dict:\r
+        df = self._table(name)\r
+        self._check_role(role, TABLES[name]["owners"])\r
+        if not reason.strip():\r
+            raise service.DataError("Give a reason for the change.")\r
+        nk = TABLES[name]["nk"]\r
+        if "cycle" in nk:\r
+            self._check_open(name, {str(match.get("cycle", ""))})\r
+        hit = (df[nk] == pd.Series({k: str(match.get(k, "")) for k in nk})).all(axis=1)\r
+        if not hit.any():\r
+            raise service.DataError("That row doesn't exist.")\r
+        old = df[hit].iloc[0].to_dict()\r
+        self._save(name, df[~hit])\r
+        self._recalc_check()\r
+        self._audit(user, role, "delete_row", table=name, cycle=match.get("cycle"), row={k: match[k] for k in nk},\r
+                    changes={c: {"old": old[c], "new": None} for c in df.columns if c not in nk}, reason=reason.strip())\r
+        return {"ok": True}\r
+\r
+    # ----- price validation (Anaplan 04.02): outliers, read-only -----\r
+    def _ready(self, cycle: str) -> bool:\r
+        """A cycle is calculated once each per-cycle table it needs has rows for it (a snapshot-only cycle needs none)."""\r
+        cyc = self.model_tables()["cycles"]\r
+        so = cyc.loc[cyc["cycle"] == cycle, "snapshot_only"].astype(str).str.lower().eq("true")\r
+        if so.any():\r
+            return True\r
+        return not self._missing(cycle)\r
+\r
+    def _missing(self, cycle: str) -> list[str]:\r
+        """Per-cycle tables with no rows for this cycle. A table that is empty in every cycle (e.g. no model uses a price\r
+        index) is not needed."""\r
+        t = self.model_tables()\r
+        need = [n for n, _ in MASTER_READY[:2]] if t is not self.tables else REQUIRED_FOR_RUN\r
+        return [n for n in need if len(t[n]) and not (t[n]["cycle"] == cycle).any()]\r
+\r
+    def flags(self, cycle: str) -> dict:\r
+        ds = self.dataset()\r
+        r = ds.rows[ds.rows["cycle"] == cycle]\r
+        f = r[(r["coc_outlier"]) | (r["nmci_outlier"])]\r
+        lim = self.tables["validation_limits"]\r
+        settings = self.model_tables()["cycles"].set_index("cycle")\r
+        on = cycle in settings.index and str(settings.at[cycle, "apply_price_validation"]).lower() == "true"\r
+        out = []\r
+        for _, x in f.sort_values(["category", "key", "quarter"]).iterrows():\r
+            fp = x["category"] == "Finished Products"            # limits by market (03.12), else by category (03.11)\r
+            grp, tbl = (x.get("market", ""), "03.12") if fp else (x["category"], "03.11")\r
+            L = lim[(lim["country"] == x["country"]) & (lim["group"] == grp)\r
+                    & (lim["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v)) == tbl)]\r
+            l0 = L.iloc[0] if len(L) else None\r
+            out.append({\r
+                "key": x["key"], "quarter": x["quarter"], "material": x["material"], "category": x["category"],\r
+                "country": x["country"], "supplier": x["supplier"], "price_source": x["price_source"],\r
+                "forecast_price": float(x["forecast_price"]), "prev_price_oc": float(x["prev_price_oc"]),\r
+                "coc_movement": float(x["coc_movement"]), "nmci": float(x["nmci_pre_validation"]),\r
+                "coc_outlier": bool(x["coc_outlier"]), "nmci_outlier": bool(x["nmci_outlier"]),\r
+                "coc_limit": [float(l0["coc_min"]), float(l0["coc_max"])] if l0 is not None else None,\r
+                "nmci_limit": [float(l0["nmci_min"]), float(l0["nmci_max"])] if l0 is not None else None,\r
+                "currency": x["org_currency"],\r
+            })\r
+        return {"cycle": cycle, "state": self.state_of(cycle), "validation_on": on, "flags": out}\r
+\r
+    # ----- cycle actions -----\r
+    @_action\r
+    def act(self, cycle: str, action: str, user: str, role: str, note: str = "") -> dict:\r
+        if action not in ACTIONS:\r
+            raise service.DataError(f"Unknown action '{action}'.")\r
+        frm, to, roles, label = ACTIONS[action]\r
+        st = self.state_of(cycle)\r
+        if st != frm:\r
+            raise service.DataError(f"'{label}' needs the cycle to be {STATE_LABEL[frm]}; {cycle} is {STATE_LABEL[st]}.")\r
+        self._check_role(role, roles)\r
+        if action in ("lock", "close") and not self._ready(cycle):\r
+            empty = [TABLES[n]["label"] for n in self._missing(cycle)]\r
+            raise service.DataError(f"{cycle} has no data yet for: {', '.join(empty)}. Load those first.")\r
+        if action == "close":\r
+            ds = self.dataset()\r
+            frozen = self.store.read_doc(self._doc("frozen"), {})\r
+            frozen[cycle] = ds.rows[ds.rows["cycle"] == cycle].to_csv(index=False)\r
+            self.store.write_doc(self._doc("frozen"), frozen)\r
+        self._set_state(cycle, to, user, note)\r
+        self._invalidate()\r
+        self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",\r
+                    reason=note or None)\r
+        return {"ok": True, "state": to}\r
+\r
+    @_action\r
+    def edit_settings(self, cycle: str, settings: dict, reason: str, user: str, role: str) -> dict:\r
+        row = {"cycle": cycle, **settings}\r
+        return self.upsert("cycles", row, reason, user, role)\r
+\r
+\r
+def _diff(cur: pd.DataFrame, new: pd.DataFrame, nk: list[str]) -> dict:\r
+    cols = [c for c in new.columns if c not in nk]\r
+    a = cur.set_index(nk) if len(cur) else pd.DataFrame(columns=cols, index=pd.MultiIndex.from_arrays([[]] * len(nk), names=nk))\r
+    b = new.drop_duplicates(nk).set_index(nk)\r
+    ka, kb = set(a.index), set(b.index)\r
+    added = [k for k in b.index if k not in ka]\r
+    removed = [k for k in a.index if k not in kb]\r
+    changed = []\r
+    for k in b.index:\r
+        if k in ka:\r
+            ra, rb = a.loc[k], b.loc[k]\r
+            if isinstance(ra, pd.DataFrame):\r
+                ra = ra.iloc[0]\r
+            d = {c: {"old": str(ra.get(c, "")), "new": str(rb[c])} for c in cols if not _same(str(ra.get(c, "")), str(rb[c]))}\r
+            if d:\r
+                changed.append((k, d))\r
+\r
+    def key(k):\r
+        return dict(zip(nk, k if isinstance(k, tuple) else (k,)))\r
+\r
+    return {\r
+        "counts": {"added": len(added), "changed": len(changed), "removed": len(removed),\r
+                   "unchanged": len(kb & ka) - len(changed), "rows": int(len(new))},\r
+        "key_columns": nk,\r
+        "sample_added": [{**key(k), **{c: str(b.loc[k][c]) for c in cols}} for k in added[:20]],\r
+        "sample_changed": [{"row": key(k), "changes": d} for k, d in changed[:30]],\r
+        "sample_removed": [key(k) for k in removed[:20]],\r
+    }\r
+`,d=`"""Embedded currency factors (Anaplan 06.02 Embedded Exposure % -> 06.03 Embedded Exposure Factor), for one cycle.\r
+\r
+Exposure % is entered per embedded key x embedded currency x quarter (06.02). With\r
+    END rate to LC     = 1 if embedded currency = LC else END EUR[LC] / END EUR[embedded currency]\r
+    Average rate to EUR = END rate to LC / AVG EUR[LC]\r
+each factor is summed over the embedded currencies of the key:\r
+    COC (original / local display, used by 04.02) = Exposure % / ERL x (ERL - ERL[previous cycle])\r
+    COC (EUR display, used by 07.02)              = Exposure % / ARE x (ARE - ARE[previous cycle])\r
+    YOY                                           = Exposure % x (ERL[same quarter last year] - ERL) / ERL\r
+    QOQ                                           = Exposure % x (ERL[previous quarter] - ERL) / ERL\r
+COC is (new - old) while YOY / QOQ are (old - new); 07.02 multiplies by -1, so all three use one sign in the\r
+impacts (this settles what looked like a sign inconsistency).\r
+\r
+Embedded key (00.01): Finished Products  country code - GLI code - supplier code;\r
+                      otherwise          country code - purchase commodity code - MUC code.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine.impacts import quarter_index\r
+\r
+OUT = ["embedded_key", "quarter", "coc_oc", "coc_eur", "yoy", "qoq"]\r
+\r
+\r
+def embedded_key(keys: pd.DataFrame) -> pd.Series:\r
+    fp = keys["category"].astype(str).str.upper().eq("FINISHED PRODUCTS")\r
+    a = keys["country_code"].astype(str) + "-" + keys["material_code"].astype(str) + "-" + keys["supplier_code"].astype(str)\r
+    b = keys["country_code"].astype(str) + "-" + keys["purchase_commodity"].astype(str) + "-" + keys["muc"].astype(str)\r
+    return pd.Series(np.where(fp, a, b), index=keys.index)\r
+\r
+\r
+def _rates(fx: pd.DataFrame) -> pd.DataFrame:\r
+    r = fx[["currency", "quarter", "end_eur", "avg_eur"]].copy()\r
+    r["qi"] = r["quarter"].map(quarter_index)\r
+    return r\r
+\r
+\r
+def factors(exposure: pd.DataFrame, key_lc: pd.DataFrame, fx: pd.DataFrame, fx_prev: pd.DataFrame | None) -> pd.DataFrame:\r
+    """exposure: embedded_key, currency, quarter, exposure_pct (this cycle).\r
+    key_lc: embedded_key, lc (one local currency per embedded key). fx / fx_prev: this / previous cycle's rates."""\r
+    if exposure.empty:\r
+        return pd.DataFrame(columns=OUT)\r
+    e = exposure.merge(key_lc.drop_duplicates("embedded_key"), on="embedded_key", how="inner")\r
+    e["qi"] = e["quarter"].map(quarter_index)\r
+    e["exp"] = pd.to_numeric(e["exposure_pct"], errors="coerce").fillna(0.0)\r
+\r
+    def erl_are(rates: pd.DataFrame, shift: int = 0) -> tuple[np.ndarray, np.ndarray]:\r
+        r = rates.copy()\r
+        r["qi"] += shift\r
+        emb = e[["currency", "qi"]].merge(r[["currency", "qi", "end_eur"]], on=["currency", "qi"], how="left")["end_eur"]\r
+        loc = e[["lc", "qi"]].merge(r.rename(columns={"currency": "lc"})[["lc", "qi", "end_eur", "avg_eur"]], on=["lc", "qi"], how="left")\r
+        emb, end_lc, avg_lc = (s.fillna(0.0).to_numpy(float) for s in (emb, loc["end_eur"], loc["avg_eur"]))\r
+        same = (e["currency"] == e["lc"]).to_numpy()\r
+        erl = np.where(same, 1.0, np.divide(end_lc, emb, out=np.zeros_like(end_lc), where=emb != 0))\r
+        are = np.divide(erl, avg_lc, out=np.zeros_like(erl), where=avg_lc != 0)\r
+        return erl, are\r
+\r
+    cur = _rates(fx)\r
+    erl, are = erl_are(cur)\r
+    erl_py, _ = erl_are(cur, 4)        # rate of the same quarter last year, moved onto this quarter\r
+    erl_pq, _ = erl_are(cur, 1)\r
+    if fx_prev is not None and len(fx_prev):\r
+        erl_pc, are_pc = erl_are(_rates(fx_prev))\r
+    else:\r
+        erl_pc, are_pc = np.zeros_like(erl), np.zeros_like(are)\r
+\r
+    x = e["exp"].to_numpy(float)\r
+    ok = (erl != 0) & (erl_pc != 0)\r
+    e["coc_oc"] = np.where(ok, np.divide(x, erl, out=np.zeros_like(x), where=erl != 0) * (erl - erl_pc), 0.0)\r
+    ok = (are != 0) & (are_pc != 0)\r
+    e["coc_eur"] = np.where(ok, np.divide(x, are, out=np.zeros_like(x), where=are != 0) * (are - are_pc), 0.0)\r
+    e["yoy"] = np.divide(x * (erl_py - erl), erl, out=np.zeros_like(x), where=erl != 0)\r
+    e["qoq"] = np.divide(x * (erl_pq - erl), erl, out=np.zeros_like(x), where=erl != 0)\r
+    return e.groupby(["embedded_key", "quarter"], as_index=False)[["coc_oc", "coc_eur", "yoy", "qoq"]].sum()[OUT]\r
+`,f=`"""Forecast Engine (Anaplan 04.02): forecast price per key x quarter for one cycle.\r
+\r
+Replicates the four steps documented in docs/anaplan_logic.md:\r
+  1. price source   2. base price (Forecast Price RMPM)   3. index uplift (Final Net index)\r
+  4. final forecast price (incl. embedded factor)\r
+plus CC Volume. Price validation needs the COC NMCI, so it lives in engine/pipeline.py.\r
+\r
+Pure function: DataFrames in, DataFrame out. Prices are in original (purchase) currency.\r
+\r
+Input \`grid\`: one row per key x quarter of the cycle, every quarter present, with columns\r
+    key, quarter, actualised, category, gli_tier, gli_status, has_cost_model (a cost model index is given), oc_eq_lc,\r
+    actual_price_oc, latest4q_price_oc, cpe_price_oc, override_price_oc, wap_0503_oc, wap_1601_oc,\r
+    final_index (the cost model index, given as data), emb_factor_coc, actual_volume, forecast_volume,\r
+    prev_price_oc, prev_source            (previous cycle snapshot, 05.10 / 05.03)\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine.impacts import quarter_index\r
+\r
+ACT = "Actualized Price"\r
+OVR = "Overrides"\r
+CPE = "CPE"\r
+PCP = "Previous Cycle Price"\r
+PCWAP = "PC Weighted Average Price"\r
+PQA = "PQ Actualized Price"\r
+PCODE = "Previous Code Price"\r
+MISSING = "Missing Price"\r
+PREQ = "Pre. Quarter Price"\r
+IDXPREQ = "Index Applied on Pre. Quarter Price"\r
+ROLLOVER = "Price Rollover"\r
+SOURCES = [ACT, OVR, CPE, PCP, PCWAP, PQA, PCODE, IDXPREQ, PREQ, MISSING]\r
+\r
+PACK, FF, FOOD, FP = "Packaging", "F&F", "Food Ingredients", "Finished Products"\r
+\r
+OUT = ["key", "quarter", "actualised", "base_quarter", "price_source", "forecast_price_rmpm", "net_index",\r
+       "final_net_index", "embedded_factor", "forecast_price", "cc_volume", "prev_price_oc", "coc_movement", "qoq_movement"]\r
+\r
+\r
+def _n(s: pd.Series) -> np.ndarray:\r
+    return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(float)\r
+\r
+\r
+def _b(s: pd.Series) -> np.ndarray:\r
+    return s.fillna(False).astype(bool).to_numpy()\r
+\r
+\r
+def forecast_cycle(grid: pd.DataFrame, heavy: bool) -> pd.DataFrame:\r
+    g = grid.copy()\r
+    g["qi"] = g["quarter"].map(quarter_index)\r
+    g = g.sort_values(["qi", "key"]).reset_index(drop=True)\r
+    quarters = sorted(g["qi"].unique())\r
+    act_q = sorted(g.loc[_b(g["actualised"]), "qi"].unique())\r
+    fc_q = [q for q in quarters if q not in act_q]\r
+    base_qi = fc_q[0] if fc_q else None\r
+\r
+    keys = sorted(g["key"].unique())\r
+    kpos = {k: i for i, k in enumerate(keys)}\r
+    n = len(keys)\r
+    prev_fp = np.zeros(n)                     # PREVIOUS(Forecast Price)\r
+    prev_src = np.array([""] * n, dtype=object)\r
+    prev_l4q = np.zeros(n)                    # previous quarter's latest-4Q actual price\r
+    out = []\r
+\r
+    for qi in quarters:\r
+        d = g[g["qi"] == qi].copy()\r
+        idx = d["key"].map(kpos).to_numpy()\r
+        pfp, psrc, pl4q = prev_fp[idx], prev_src[idx], prev_l4q[idx]\r
+\r
+        act = _b(d["actualised"])\r
+        cat = d["category"].astype(str).to_numpy()\r
+        pack = cat == PACK\r
+        top = d["gli_tier"].astype(str).to_numpy() == "Top"\r
+        tail = ~top\r
+        new = d["gli_status"].astype(str).to_numpy() == "New"\r
+        cm = _b(d["has_cost_model"])\r
+        cpe, ovr = _n(d["cpe_price_oc"]), _n(d["override_price_oc"])\r
+        wap = np.where(top & new, _n(d["wap_0503_oc"]), _n(d["wap_1601_oc"]))   # 04.02 Weighted Average Price\r
+        pqa = _n(d["latest4q_price_oc"])                                       # PQ Actualized (carried forward)\r
+        prev_price = _n(d["prev_price_oc"])\r
+        is_base = qi == base_qi\r
+\r
+        # ---------- step 1: price source ----------\r
+        if heavy:\r
+            if is_base:\r
+                rule = np.select(\r
+                    [cpe != 0, prev_price != 0,\r
+                     pack & tail & new & (wap != 0), pack & tail & ~new & (pqa != 0),\r
+                     pack & top & new & cm & (wap != 0), pack & top & ~new & (pqa != 0),\r
+                     pl4q != 0],\r
+                    [CPE, PCP, PCWAP, PQA, PCODE, PQA, PQA], default=MISSING)\r
+            else:\r
+                rule = np.select(\r
+                    [(cpe != 0) & ~pack, (prev_price != 0) & ~np.isin(cat, [PACK, FF, FOOD]), psrc == MISSING, cm],\r
+                    [CPE, PCP, MISSING, IDXPREQ], default=PREQ)\r
+            src = np.where(act, ACT, np.where(ovr != 0, OVR, rule))\r
+        else:\r
+            # non-heavy cycle: the previous cycle's source (05.03) for every quarter, actualised ones included\r
+            src = d["prev_source"].fillna("").astype(str).to_numpy()\r
+\r
+        # ---------- step 2: base price (Forecast Price RMPM), original currency ----------\r
+        if heavy:\r
+            rmpm = np.select(\r
+                [src == ACT, src == OVR, src == CPE, np.isin(src, [PCODE, PCWAP]), src == PQA, np.isin(src, [PREQ, IDXPREQ]), src == PCP],\r
+                [_n(d["actual_price_oc"]), ovr, cpe, wap, pl4q, pfp, prev_price], default=0.0)\r
+        else:\r
+            rmpm = prev_price                    # 05.10 snapshot price, every quarter\r
+\r
+        # ---------- step 3: index uplift ----------\r
+        net = np.where(cm, _n(d["final_index"]), 0.0)\r
+        pack_ok = (is_base & np.isin(src, [PCP, PQA])) | (is_base & top & (src == PCODE)) | \\\r
+                  (is_base & tail & (src == PCWAP)) | (~is_base & (src == IDXPREQ))\r
+        # Actualized is not in the zero list: actualised quarters carry the index too (display only:\r
+        # impacts use actual prices there, and PREVIOUS(Forecast Price) starts from the base quarter)\r
+        fni = np.where(np.isin(src, [CPE, OVR, ROLLOVER, MISSING]), 0.0, np.where(~pack, net, np.where(pack_ok, net, 0.0)))\r
+\r
+        # ---------- step 4: final forecast price ----------\r
+        f = _n(d["emb_factor_coc"])\r
+        emb = np.where(_b(d["oc_eq_lc"]) & (f != 1), 1.0 - f, 1.0)\r
+        up = rmpm * (1 + fni)\r
+        tail_pack_case = pack & tail & ((is_base & np.isin(src, [PCP, PQA, PCWAP])) | (~is_base & (src == IDXPREQ)))\r
+        fp = np.select(\r
+            [np.isin(src, [OVR, CPE]),\r
+             np.isin(cat, [FF, FOOD]) & is_base,\r
+             ~pack & np.isin(src, [PCP, PQA, PREQ, IDXPREQ]),\r
+             tail_pack_case],\r
+            [rmpm, rmpm, up / emb, up / emb], default=up)\r
+\r
+        vol = np.where(act, _n(d["actual_volume"]), _n(d["forecast_volume"]))\r
+        coc = np.divide(fp, prev_price, out=np.zeros_like(fp), where=prev_price != 0) - np.where(prev_price != 0, 1, 0)\r
+        qoq = np.divide(fp, pfp, out=np.zeros_like(fp), where=pfp != 0) - np.where(pfp != 0, 1, 0)\r
+\r
+        out.append(pd.DataFrame({\r
+            "key": d["key"].to_numpy(), "quarter": d["quarter"].to_numpy(), "actualised": act, "base_quarter": is_base,\r
+            "price_source": src, "forecast_price_rmpm": rmpm, "net_index": net, "final_net_index": fni,\r
+            "embedded_factor": emb, "forecast_price": fp, "cc_volume": vol, "prev_price_oc": prev_price,\r
+            "coc_movement": coc, "qoq_movement": qoq,\r
+        }))\r
+        prev_fp[idx], prev_src[idx], prev_l4q[idx] = fp, src, _n(d["latest4q_price_oc"])\r
+\r
+    return pd.concat(out, ignore_index=True)[OUT]\r
+`,p=`"""Exchange rates (Anaplan 00.05 Exchange Rate / Exchage Rate @ 5Key).\r
+\r
+Rates are stored per cycle x currency x quarter as *units of currency per 1 EUR* (END EUR, AVG EUR) and per\r
+1 USD (END USD, AVG USD), as in 00.05. Everything else is derived:\r
+\r
+    End Rate to LC  = 1 if OC = LC else END EUR[LC] / END EUR[OC]       (OC price -> LC price)\r
+    OC to EUR       = End Rate to LC / AVG EUR[LC]                       (OC price -> EUR price)\r
+    Final End rate  = END EUR if the currency region is EU, else END USD (14.10 / 14.14 / 16.01)\r
+\r
+Pure: DataFrames in, DataFrames out.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+RATE_COLS = ["avg_eur", "end_eur", "avg_usd", "end_usd"]\r
+\r
+\r
+def _div(a, b):\r
+    a, b = np.asarray(a, float), np.asarray(b, float)\r
+    out = np.zeros_like(a)\r
+    np.divide(a, b, out=out, where=b != 0)\r
+    return out\r
+\r
+\r
+def key_rates(keys: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:\r
+    """Per key x quarter for ONE cycle's rates. keys: key, oc, lc. fx: currency, quarter, avg_eur, end_eur, ...\r
+    Returns key, quarter, end_rate_to_lc, oc_to_eur, avg_eur_lc."""\r
+    r = fx[["currency", "quarter", "avg_eur", "end_eur"]]\r
+    k = keys[["key", "oc", "lc"]]\r
+    quarters = pd.DataFrame({"quarter": pd.Series(sorted(r["quarter"].astype(str).unique()), dtype=object)})\r
+    oc = r[["currency", "quarter", "end_eur"]].rename(columns={"currency": "oc", "end_eur": "end_eur_oc"})\r
+    lc = r.rename(columns={"currency": "lc", "end_eur": "end_eur_lc", "avg_eur": "avg_eur_lc"})\r
+    g = (k.merge(quarters, how="cross")\r
+          .merge(oc, on=["oc", "quarter"], how="left")\r
+          .merge(lc, on=["lc", "quarter"], how="left"))\r
+    same = (g["oc"] == g["lc"]).to_numpy()\r
+    erl = np.where(same, 1.0, _div(g["end_eur_lc"].fillna(0), g["end_eur_oc"].fillna(0)))\r
+    g["end_rate_to_lc"] = erl\r
+    g["oc_to_eur"] = _div(erl, g["avg_eur_lc"].fillna(0))\r
+    g["avg_eur_lc"] = g["avg_eur_lc"].fillna(0.0)\r
+    return g[["key", "quarter", "end_rate_to_lc", "oc_to_eur", "avg_eur_lc"]]\r
+\r
+`,m=`"""GLI identification and Top/Tail classification (Anaplan 04.03, 04.04, 04.05, 03.01, 03.02), for one cycle.\r
+\r
+Works on Country-GLI (country + material code). Months are ordinals (year*12 + month); the inputs here are\r
+quarterly, so a quarter's volume counts from its first month.\r
+\r
+GLI type (04.03):\r
+    Actual introductory month   = first month with actual volume in the previous year, else in the current year\r
+    Forecast introductory month = first month with forecast volume (this cycle) in the current year, else next year\r
+    Previous-cycle month        = Previous Heavy Cycle Month, if the previous cycle had volume (current or next year)\r
+    Final timestamp             = earlier of (actual, else forecast) and previous-cycle month\r
+    Start month                 = Final timestamp, capped at the current month\r
+    GLI Type (COC)              = New if  new_gli_after < Start month <= current month;  Existing if a start\r
+                                  month exists; blank otherwise\r
+    GLI Type YOY (per quarter)  = New from the start quarter to start quarter + 3\r
+Top / Tail (04.03, 04.05, 03.01, 03.02), within Country x Network:\r
+    Segregated spend (EUR) = Feb/May-type cycles: previous year's actual spend;\r
+                             Aug/Oct-type: current-year Q1+Q2 actuals + Q3+Q4 of the segregation cycle's snapshot\r
+    Cumulative value       = running total in descending spend order (0 for a GLI that is New-YOY in the base quarter)\r
+    Top if New-YOY in the base quarter, OR cumulative value < total x Percentage(network), OR it is the first GLI\r
+    past that line, OR it has no segregated spend but has forecast volume.  Tail otherwise.  An override wins.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine.impacts import quarter_index\r
+\r
+\r
+def q_start_month(qi: int) -> int:\r
+    return (qi // 4) * 12 + (qi % 4) * 3\r
+\r
+\r
+def q_of_month(m: int) -> int:\r
+    return (m // 12) * 4 + (m % 12) // 3\r
+\r
+\r
+def classify(*, keys: pd.DataFrame, actuals: pd.DataFrame, forecast_volume: pd.DataFrame, prev_snap: pd.DataFrame | None,\r
+             seg_snap: pd.DataFrame | None, quarters: list[str], base_quarter: str | None, current_month: int,\r
+             prev_heavy_month: int | None, new_gli_after: int, segregation_basis: str,\r
+             percentage: dict[str, float], overrides: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:\r
+    """Returns (per key: key, country_gli, gli_status, gli_tier, segregated_spend, cumulative_value, gli_start_quarter)\r
+    and (per key x quarter: key, quarter, gli_type_yoy)."""\r
+    k = keys[["key", "country", "material_code", "category"]].copy()\r
+    k["cg"] = k["country"].astype(str) + "-" + k["material_code"].astype(str)\r
+    cy = current_month // 12\r
+    year = lambda qi: qi // 4  # noqa: E731\r
+\r
+    def months_with(df: pd.DataFrame, col: str) -> pd.DataFrame:\r
+        d = df[pd.to_numeric(df[col], errors="coerce").fillna(0) != 0][["key", "quarter"]].merge(k[["key", "cg"]], on="key")\r
+        d["qi"] = d["quarter"].map(quarter_index)\r
+        return d\r
+\r
+    act = months_with(actuals, "actual_volume")\r
+    fc = months_with(forecast_volume, "forecast_volume")\r
+    pv = months_with(prev_snap, "volume") if prev_snap is not None and len(prev_snap) else pd.DataFrame(columns=["cg", "qi"])\r
+\r
+    def first_in(d: pd.DataFrame, years: list[int]) -> dict[str, int]:\r
+        out = {}\r
+        for y in years:                       # first year that has any volume wins\r
+            s = d[d["qi"].map(year) == y].groupby("cg")["qi"].min()\r
+            for cg, qi in s.items():\r
+                out.setdefault(cg, q_start_month(int(qi)))\r
+        return out\r
+\r
+    a_intro = first_in(act, [cy - 1, cy])\r
+    f_intro = first_in(fc, [cy, cy + 1])\r
+    p_has = set(pv[pv["qi"].map(year).isin([cy, cy + 1])]["cg"]) if len(pv) else set()\r
+\r
+    g = pd.DataFrame({"cg": sorted(k["cg"].unique())})\r
+    g = g.merge(k.drop_duplicates("cg")[["cg", "country", "category"]], on="cg")\r
+    starts, types, sq = [], [], []\r
+    for cg in g["cg"]:\r
+        af = a_intro.get(cg, f_intro.get(cg))\r
+        pc = prev_heavy_month if (cg in p_has and prev_heavy_month is not None) else None\r
+        final = min(af, pc) if af is not None and pc is not None else (af if af is not None else pc)\r
+        start = None if final is None else min(final, current_month)\r
+        starts.append(start)\r
+        types.append("" if start is None else ("New" if new_gli_after < start <= current_month else "Existing"))\r
+        sq.append(None if start is None else q_of_month(start))\r
+    g["start"], g["gli_status"], g["start_qi"] = starts, types, sq\r
+\r
+    # ---------- GLI Type YOY per quarter ----------\r
+    qis = [quarter_index(q) for q in quarters]\r
+    yoy = g[["cg", "start_qi"]].merge(pd.DataFrame({"quarter": quarters, "qi": qis}), how="cross")\r
+    yoy["gli_type_yoy"] = yoy["start_qi"].notna() & (yoy["qi"] >= yoy["start_qi"].fillna(1e9)) & (yoy["qi"] <= yoy["start_qi"].fillna(-1e9) + 3)\r
+    new_at_base = set(yoy[(yoy["quarter"] == base_quarter) & yoy["gli_type_yoy"]]["cg"]) if base_quarter else set()\r
+\r
+    # ---------- segregated spend (04.05) ----------\r
+    a = actuals.merge(k[["key", "cg"]], on="key")\r
+    a["qi"] = a["quarter"].map(quarter_index)\r
+    a["eur"] = pd.to_numeric(a["actual_spend_eur"], errors="coerce").fillna(0.0)\r
+    if segregation_basis == "previous_year":\r
+        seg = a[a["qi"].map(year) == cy - 1].groupby("cg")["eur"].sum()\r
+    elif segregation_basis == "h1_actual_h2_snapshot":\r
+        h1 = a[(a["qi"].map(year) == cy) & (a["qi"] % 4 < 2)].groupby("cg")["eur"].sum()\r
+        h2 = pd.Series(dtype=float)\r
+        if seg_snap is not None and len(seg_snap):\r
+            s = seg_snap.merge(k[["key", "cg"]], on="key")\r
+            s["qi"] = s["quarter"].map(quarter_index)\r
+            h2 = s[(s["qi"].map(year) == cy) & (s["qi"] % 4 >= 2)].groupby("cg")["spend_eur"].sum()\r
+        seg = h1.add(h2, fill_value=0.0)\r
+    else:\r
+        seg = pd.Series(dtype=float)\r
+    g["seg"] = g["cg"].map(seg).fillna(0.0)\r
+\r
+    fv = forecast_volume.merge(k[["key", "cg"]], on="key")\r
+    fv = fv[fv["quarter"].map(quarter_index).map(year).isin([cy, cy + 1])]\r
+    has_fc = set(fv[pd.to_numeric(fv["forecast_volume"], errors="coerce").fillna(0) != 0]["cg"])\r
+\r
+    # ---------- cumulative ranking within country x network ----------\r
+    g["rank"] = g.groupby(["country", "category"])["seg"].rank(ascending=False, method="min")\r
+    g = g.sort_values(["country", "category", "rank", "cg"])\r
+    g["cum"] = g.groupby(["country", "category"])["seg"].cumsum()\r
+    g.loc[g["cg"].isin(new_at_base), "cum"] = 0.0\r
+    mx = g.groupby(["country", "category"])["cum"].transform("max")\r
+    g["cum_pct"] = np.divide(g["cum"], mx, out=np.zeros(len(g)), where=mx.to_numpy() != 0)\r
+    pct = g["category"].map(percentage).fillna(0.0)\r
+    thr = g.groupby(["country", "category"])["seg"].transform("sum") * pct\r
+    border = (g["cum_pct"] > pct) & (g["seg"] != 0)\r
+    g["border_rank"] = np.where(border, g["cum_pct"].where(border).groupby([g["country"], g["category"]]).rank(method="min"), 0)\r
+    top = g["cg"].isin(new_at_base) | (g["cum"] < thr) | (g["border_rank"] == 1) | ((g["seg"] == 0) & g["cg"].isin(has_fc))\r
+    g["gli_tier"] = np.where(top, "Top", "Tail")\r
+    if overrides is not None and len(overrides):\r
+        o = overrides.assign(cg=overrides["country"].astype(str) + "-" + overrides["material_code"].astype(str))\r
+        o = dict(zip(o["cg"], o["classification"].astype(str).str.title()))\r
+        g["gli_tier"] = [o.get(cg, t) if o.get(cg, "") in ("Top", "Tail") else t for cg, t in zip(g["cg"], g["gli_tier"])]\r
+\r
+    per_key = k[["key", "cg"]].merge(g[["cg", "gli_status", "gli_tier", "seg", "cum", "start_qi"]], on="cg", how="left")\r
+    per_key["gli_start_quarter"] = per_key["start_qi"].map(lambda v: "" if pd.isna(v) else f"FY{int(v) // 4}-Q{int(v) % 4 + 1}")\r
+    per_key = per_key.rename(columns={"cg": "country_gli", "seg": "segregated_spend", "cum": "cumulative_value"}).drop(columns="start_qi")\r
+    per_kq = k[["key", "cg"]].merge(yoy[["cg", "quarter", "gli_type_yoy"]], on="cg")[["key", "quarter", "gli_type_yoy"]]\r
+    return per_key, per_kq\r
+`,h=`"""Cost impact engine: COC, YOY and QOQ impacts, replicating the Anaplan impact modules.\r
+\r
+Source of the logic: the Anaplan model's impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ),\r
+as documented in docs/anaplan_logic.md. Anaplan behaviour is replicated exactly, including the\r
+quirks listed in that document, so results can be matched to Anaplan line by line.\r
+\r
+Sign convention (as in Anaplan): a POSITIVE impact is a SAVING (cost went down).\r
+    base_spend - (price + volume) == current_spend      when no gating applies\r
+    price == nmci + direct_fx + embedded_fx              always\r
+\r
+Pure functions: DataFrames in, DataFrames out, no I/O.\r
+\r
+Input: one row per cycle x key x quarter with these columns\r
+    cycle            str    forecast cycle name\r
+    key              str    the 5-key (any unique line identifier)\r
+    currency         str    original currency (optional; FX for the comparison period is looked up\r
+                            by currency x quarter, falling back to key x quarter if absent)\r
+    quarter          str    'FY27-Q1' style label (also accepts '2027-Q1' / '2027Q1')\r
+    actualised       bool   quarter is actualised in this cycle\r
+    last_actualised  bool   the most recent actualised quarter\r
+    actual_price     float  actual price, display currency (00.03)\r
+    actual_volume    float  actual volume (00.03)\r
+    actual_spend     float  actual spend, display currency (00.03)\r
+    forecast_price   float  final forecast price, original currency (04.02)\r
+    forecast_volume  float  forecast volume (00.04)\r
+    display_fx       float  OC to EUR (00.05: End Rate to LC / AVG EUR[LC])\r
+    fx               float  End Rate to LC (00.05 'Display Currency Exchange Rate.' for EUR), used for direct currency\r
+    avg_eur_rate_lc  float  AVG EUR of the local currency (QOQ direct currency only)\r
+    oc_eq_lc         bool   original currency equals local currency\r
+    emb_factor_coc   float  06.03 COC embedded factor\r
+    emb_factor_yoy   float  06.03 YOY embedded factor\r
+    emb_factor_qoq   float  06.03 QOQ embedded factor\r
+    price_validation int    1 = outlier without approval -> current price and spend set to 0\r
+    churn_coc        bool   COC GLI code churn applies (flag on, not excluded, type COC, within deviation band)\r
+    churn_yoy        bool   YOY GLI code churn applies (04.04 GLI Type - YOY, within deviation band)\r
+    wap_price        float  weighted average price, display currency (16.01)\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import re\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+IMPACTS = ["price", "volume", "direct_fx", "embedded_fx", "nmci"]\r
+OUT_COLS = [\r
+    "key", "quarter",\r
+    "base_price", "base_volume", "base_spend",\r
+    "cur_price", "cur_volume", "cur_spend",\r
+    *IMPACTS, "unexplained", "excluded_spend",\r
+]\r
+\r
+_Q = re.compile(r"^(?:FY)?(\\d{2,4})-?Q([1-4])$", re.I)\r
+\r
+\r
+def quarter_index(label: str) -> int:\r
+    """Ordinal for a quarter label, so PREVIOUS and 'same quarter last year' are arithmetic."""\r
+    m = _Q.match(str(label).strip())\r
+    if not m:\r
+        raise ValueError(f"Quarter label not understood: {label!r} (expected e.g. 'FY27-Q1')")\r
+    return int(m.group(1)) * 4 + int(m.group(2)) - 1\r
+\r
+\r
+def quarter_label(qi: int) -> str:\r
+    return f"FY{qi // 4}-Q{qi % 4 + 1}"\r
+\r
+\r
+def month_ord(m: str) -> int:\r
+    """Month 'YYYY-MM' as an ordinal (months since year 2000)."""\r
+    y, mm = str(m).split("-")[:2]\r
+    return (int(y) % 100) * 12 + int(mm) - 1\r
+\r
+\r
+def _num(s: pd.Series) -> np.ndarray:\r
+    return pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=float)\r
+\r
+\r
+def _flag(s: pd.Series) -> np.ndarray:\r
+    return s.fillna(False).astype(bool).to_numpy()\r
+\r
+\r
+def _div(a: np.ndarray, b: np.ndarray) -> np.ndarray:\r
+    out = np.zeros_like(a, dtype=float)\r
+    np.divide(a, b, out=out, where=b != 0)\r
+    return out\r
+\r
+\r
+def current_values(rows: pd.DataFrame) -> pd.DataFrame:\r
+    """Current price / volume / spend (display currency), shared by all three modules.\r
+\r
+    Price  = 0 if Price Validation <> 0; actual price if actualised; else forecast price x display FX\r
+    Volume = actual volume if actualised, else forecast volume (04.02 CC Volume; never zeroed)\r
+    Spend  = 0 if Price Validation <> 0; actual spend if actualised; else volume x price\r
+    \`excluded_spend\` keeps the spend a validated line would have had (not an Anaplan line item; for reporting).\r
+    """\r
+    df = rows.copy()\r
+    act = _flag(df["actualised"])\r
+    pv = _num(df["price_validation"]) != 0\r
+    fp = _num(df["forecast_price"]) * _num(df["display_fx"])\r
+    price = np.where(act, _num(df["actual_price"]), fp)\r
+    df["cur_volume"] = np.where(act, _num(df["actual_volume"]), _num(df["forecast_volume"]))\r
+    spend = np.where(act, _num(df["actual_spend"]), df["cur_volume"] * price)\r
+    df["cur_price"] = np.where(pv, 0.0, price)\r
+    df["cur_spend"] = np.where(pv, 0.0, spend)\r
+    df["excluded_spend"] = np.where(pv, spend, 0.0)\r
+    df["qi"] = df["quarter"].map(quarter_index)\r
+    return df\r
+\r
+\r
+def _fx_lookup(cur: pd.DataFrame, src: pd.DataFrame, shift: int, name: str) -> np.ndarray:\r
+    """FX of the comparison period. FX belongs to a currency, so look it up by currency x quarter\r
+    when a currency column exists (a new key in a known currency still gets its rate).\r
+    Missing rate (start of the timeline) -> current rate, i.e. no FX movement."""\r
+    by = "currency" if "currency" in cur.columns and "currency" in src.columns else "key"\r
+    fx = src[[by, "qi", "fx"]].drop_duplicates([by, "qi"]).copy()\r
+    fx["qi"] += shift\r
+    m = cur[[by, "qi", "fx"]].merge(fx.rename(columns={"fx": name}), on=[by, "qi"], how="left")\r
+    return np.where(m[name].isna(), _num(m["fx"]), _num(m[name]))\r
+\r
+\r
+def _finish(df, pp, pv, ps, price, volume, direct, embedded) -> pd.DataFrame:\r
+    """Price Validation <> 0 zeroes Price, Direct, Embedded and NMCI (not Volume: in every module the\r
+    Volume impact is computed from the zeroed current spend/price instead)."""\r
+    ok = _num(df["price_validation"]) == 0\r
+    df["base_price"], df["base_volume"], df["base_spend"] = pp, pv, ps\r
+    df["price"] = np.where(ok, price, 0.0)\r
+    df["volume"] = volume\r
+    df["direct_fx"] = np.where(ok, direct, 0.0)\r
+    df["embedded_fx"] = np.where(ok, embedded, 0.0)\r
+    df["nmci"] = df["price"] - (df["direct_fx"] + df["embedded_fx"])\r
+    df["unexplained"] = df["base_spend"] - df["price"] - df["volume"] - df["cur_spend"]\r
+    return df[OUT_COLS].sort_values(["key", "quarter"], key=lambda s: s.map(quarter_index) if s.name == "quarter" else s).reset_index(drop=True)\r
+\r
+\r
+def plain(df: pd.DataFrame) -> pd.DataFrame:\r
+    """Category columns (how the pipeline stores repeated text) back to plain text for the calculations."""\r
+    cat = [c for c in df.columns if isinstance(df[c].dtype, pd.CategoricalDtype)]\r
+    return df.astype({c: object for c in cat}) if cat else df\r
+\r
+\r
+def coc(current: pd.DataFrame, previous: pd.DataFrame, *, pre_validation: bool = False) -> pd.DataFrame:\r
+    """07.02 COC impact: current cycle vs previous cycle, same key and quarter.\r
+\r
+    pre_validation=True gives the 'a' line items used by price validation (Forecast Pricea, NMCIa):\r
+    no Price Validation, and the impact formulas without the code churn branch (the base price still\r
+    uses the weighted-average price for churn keys, as Previous Cycle Price does)."""\r
+    current = plain(current)\r
+    previous = plain(previous)\r
+    if pre_validation:\r
+        current = current.assign(price_validation=0)\r
+    cur = current_values(current)\r
+    prv_all = current_values(previous.assign(price_validation=0))\r
+    prv = prv_all[["key", "qi", "forecast_price", "display_fx", "cur_volume"]]\r
+    prv = prv.rename(columns={"forecast_price": "snap_fp", "display_fx": "snap_dfx", "cur_volume": "snap_vol"})\r
+    df = cur.merge(prv, on=["key", "qi"], how="left")\r
+    df["prev_fx"] = _fx_lookup(cur, prv_all, 0, "prev_fx")\r
+\r
+    act = _flag(df["actualised"])\r
+    last = _flag(df["last_actualised"])\r
+    churn_q = _flag(df["churn_coc"]) & ~act             # WAP base price and churn volume: forecast quarters only\r
+    churn = np.zeros(len(df), bool) if pre_validation else churn_q\r
+    use_snap = ~act | last                              # snapshot for last actualised + forecast quarters\r
+    snap_price = _num(df["snap_fp"]) * _num(df["snap_dfx"])\r
+    snap_vol = _num(df["snap_vol"])\r
+\r
+    pp = np.where(churn_q, _num(df["wap_price"]), np.where(use_snap, snap_price, _num(df["actual_price"])))\r
+    pv = np.where(use_snap, snap_vol, _num(df["actual_volume"]))\r
+    ps = np.where(use_snap, pp * pv, _num(df["actual_spend"]))\r
+    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()\r
+\r
+    gate = np.where(churn, (pp == 0) | (cp == 0), (ps == 0) | (cs == 0))\r
+    price = np.where(gate, 0.0, (pp - cp) * cv)\r
+    either_zero = (ps == 0) | (cs == 0)\r
+    volume = np.where(churn, -cs - price, np.where(either_zero, ps - cs, (pv - cv) * pp))\r
+\r
+    oc_lc = _flag(df["oc_eq_lc"])\r
+    fx, prev_fx = _num(df["fx"]), _num(df["prev_fx"])\r
+    direct = np.where(gate | oc_lc, 0.0, _div(cs, fx) * (prev_fx - fx))\r
+    embedded = np.where(gate | ~oc_lc, 0.0, cs * _num(df["emb_factor_coc"]) * -1.0)\r
+\r
+    return _finish(df, pp, pv, ps, price, volume, direct, embedded)\r
+\r
+\r
+def yoy(cycle_rows: pd.DataFrame) -> pd.DataFrame:\r
+    """07.01 YOY impact: each quarter vs the same quarter one year earlier, same cycle."""\r
+    cycle_rows = plain(cycle_rows)\r
+    cur = current_values(cycle_rows)\r
+    py = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend", "wap_price"]].copy()\r
+    py["qi"] += 4\r
+    py = py.rename(columns={"cur_price": "py_price", "cur_volume": "py_vol", "cur_spend": "py_spend", "wap_price": "py_wap"})\r
+    df = cur.merge(py, on=["key", "qi"], how="left")\r
+    df["py_fx"] = _fx_lookup(cur, cur, 4, "py_fx")\r
+\r
+    churn = _flag(df["churn_yoy"])\r
+    pyv, py_cp, py_cs = _num(df["py_vol"]), _num(df["py_price"]), _num(df["py_spend"])\r
+    pp = np.where(churn, _num(df["py_wap"]), py_cp)\r
+    ps = np.where(churn, pp * pyv, py_cs)\r
+    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()\r
+\r
+    price = np.where(np.where(churn, (pp == 0) | (cp == 0), (ps == 0) | (cs == 0)), 0.0, (pp - cp) * cv)\r
+    either_zero = (ps == 0) | (cs == 0)\r
+    volume = np.where(churn, -(cs - price), np.where(either_zero, ps - cs, (pyv - cv) * pp))\r
+\r
+    # currency gates look at the PY quarter's own current price / spend, not the churn (WAP) base\r
+    fx_gate = np.where(churn, (py_cp == 0) | (cp == 0), (py_cs == 0) | (cs == 0))\r
+    oc_lc = _flag(df["oc_eq_lc"])\r
+    fx = _num(df["fx"])\r
+    direct = np.where(fx_gate | oc_lc, 0.0, _div(cs, fx) * (_num(df["py_fx"]) - fx))\r
+    embedded = np.where(fx_gate | ~oc_lc, 0.0, cs * _num(df["emb_factor_yoy"]))   # no -1 in 07.01\r
+\r
+    return _finish(df, pp, pyv, ps, price, volume, direct, embedded)\r
+\r
+\r
+def qoq(cycle_rows: pd.DataFrame) -> pd.DataFrame:\r
+    """07.03 QOQ impact: each quarter vs PREVIOUS quarter, same cycle."""\r
+    cycle_rows = plain(cycle_rows)\r
+    cur = current_values(cycle_rows)\r
+    pq = cur[["key", "qi", "cur_price", "cur_volume", "cur_spend"]].copy()\r
+    pq["qi"] += 1\r
+    pq = pq.rename(columns={"cur_price": "pq_price", "cur_volume": "pq_vol", "cur_spend": "pq_spend"})\r
+    df = cur.merge(pq, on=["key", "qi"], how="left")\r
+    df["pq_fx"] = _fx_lookup(cur, cur, 1, "pq_fx")\r
+\r
+    pp, pv, ps = _num(df["pq_price"]), _num(df["pq_vol"]), _num(df["pq_spend"])\r
+    cp, cv, cs = df["cur_price"].to_numpy(), df["cur_volume"].to_numpy(), df["cur_spend"].to_numpy()\r
+\r
+    gate = (ps == 0) | (cs == 0)\r
+    price = np.where(gate, 0.0, (pp - cp) * cv)\r
+    volume = (pv - cv) * pp                              # no zero-spend fallback in 07.03\r
+\r
+    oc_lc = _flag(df["oc_eq_lc"])\r
+    fx = _num(df["fx"])\r
+    cs_oc = _div(cs, _num(df["display_fx"]))             # current spend in original currency\r
+    direct = np.where(gate | oc_lc, 0.0, _div(cs_oc * (_num(df["pq_fx"]) - fx), _num(df["avg_eur_rate_lc"])))\r
+    embedded = np.where(gate | ~oc_lc, 0.0, cs_oc * _num(df["emb_factor_qoq"]) * _num(df["display_fx"]))   # x OC to EUR\r
+\r
+    return _finish(df, pp, pv, ps, price, volume, direct, embedded)\r
+\r
+\r
+def summarise(lines: pd.DataFrame) -> dict:\r
+    """Totals and waterfall steps (saving-positive, as in Anaplan).\r
+\r
+    Waterfall: Base spend, then each impact subtracted (a saving lowers cost), then\r
+    'Unexplained' (code churn, new keys in QOQ, actual spend != price x volume),\r
+    landing on Current spend. Price is not a step: it equals NMCI + Direct FX + Embedded FX.\r
+    """\r
+    t = {c: float(lines[c].sum()) for c in ["base_spend", "cur_spend", *IMPACTS, "unexplained"]}\r
+    steps = [\r
+        {"step": "Base", "value": t["base_spend"], "total": True},\r
+        {"step": "Volume", "value": -t["volume"]},\r
+        {"step": "NMCI", "value": -t["nmci"]},\r
+        {"step": "Direct FX", "value": -t["direct_fx"]},\r
+        {"step": "Embedded FX", "value": -t["embedded_fx"]},\r
+        {"step": "Unexplained", "value": -t["unexplained"]},\r
+        {"step": "Current", "value": t["cur_spend"], "total": True},\r
+    ]\r
+    return {"totals": t, "steps": steps}\r
+`,g=`"""NMCI breakdown: splits the NMCI of each key x quarter into its causes, replicating the 'Feedstock Impacts'\r
+line items of the Anaplan impact modules (07.02 COC, 07.01 YOY, 07.03 QOQ) and the factor modules behind them\r
+(14.26 Index % at 5 Key, 14.27 Index cumulative factors, 14.28 Base Actualization Impact).\r
+\r
+Sign convention as everywhere: positive = saving. Every part is gated by "base spend = 0 or current spend = 0 -> 0",\r
+and Others = NMCI - the sum of the named parts, so the parts always add up to NMCI.\r
+\r
+Index parts per key x quarter, given as data with the cost model index (table cost_model_index):\r
+    fs       feedstock part     cc  conversion part     forex  currency part     final  the whole index\r
+Cost models are not built in this app for now, so there is no gross / net / override split: a part that is not given\r
+is 0, and whatever the parts do not explain lands in Others.\r
+\r
+COC (07.02), against the previous cycle (its index parts are the 05.03 snapshot), BQ = base quarter:\r
+    Actualization           t < BQ:  (Pp - Pc) x Vc - Direct - Embedded\r
+    Contract Actualization  t = BQ and CPE flag (CPE at BQ <> 0 and price source = Overrides): same formula\r
+    Baseline                t > BQ, or t = BQ without a CPE base quarter:\r
+                            (Pp_OC[FBQ] - Pc_OC[FBQ]) x PCF[t] x Vc x OC-to-EUR (previous cycle)\r
+    Feedstock / conversion  t <> BQ:  CF[t] x Vc x Pc[FBQ] (minus the parts before it, see below)\r
+    Forex in NMCI           t > BQ:   CF_forex[t] x Vc x Pc[FBQ] - Embedded\r
+  FBQ ('Find Base Quarters' / 14.27 Base Quarter) = BQ if the base quarter has a CPE source or an override price;\r
+      else Previous Year Q3 if the price in the previous quarter is 0; else the previous quarter.\r
+  d = quarters from FBQ to t.  PCF (previous-cycle index cumulative factor) = prod over FBQ+1..t of\r
+      (1 + previous cycle's Final Index), 0 if d <= 0.\r
+  CF (d = 1..5) = prod over FBQ+1..t of (1 + previous cycle's part) - prod of (1 + this cycle's part); 0 otherwise.\r
+      Conversion factors are ROUNDed to 2 decimals when d = 1 (as in the blueprint).\r
+  Feedstock = CF_fs x ..;  Conversion = CF_cc x .. .\r
+\r
+YOY (07.01), against the same quarter last year:\r
+    Base Actualization = C1 + C2 + C3 + C4 (14.28): the gap between each of the last four quarters' price and the\r
+        price the quarter before would have reached with the index and FX movement, carried forward to t:\r
+        R(k) = (1 + Final Index[t-k]) x ERL[t-k] / ERL[t-k-1]   (ERL = End Rate to LC)\r
+        C(m), a = t - m (m = 3, 2, 1, 0 for C1..C4): 0 if spend[a] = 0 (C1-C3);\r
+            spend[a-1] <> 0:  (P[a-1] x R(m) - P[a]) x R(m-1) .. R(0) x V[t]\r
+            else spend[a-2] <> 0:  (P[a-2] x R(m+1) x R(m) - P[a]) x R(m-1) .. R(0) x V[t];  else 0\r
+    Feedstock / conversion / forex = -1 x PY price x Y[t] x Vc (forex minus Embedded)\r
+        with Y = prod over t-3..t of (1 + this cycle's part) - 1.\r
+\r
+QOQ (07.03), against the previous quarter:\r
+    Actualization           t < BQ:  (Pq-1 - Pq) x Vq - Direct - Embedded\r
+    Contract Actualization  t = BQ and CPE flag\r
+    Feedstock = -Pq-1 x fs[t] x Vq;  Conversion = -Pq-1 x cc[t] x Vq;  Forex = -Pq-1 x forex[t] x Vq - Embedded\r
+\r
+Pure functions: DataFrames in, DataFrame out.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine.impacts import plain, quarter_index\r
+\r
+PARTS = ["actualization", "contract_actualization", "baseline", "base_actualization", "feedstock", "conversion", "forex",\r
+         "others"]\r
+COLS = [f"nmci_{p}" for p in PARTS]\r
+IDX = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]\r
+OVERRIDES = "Overrides"\r
+CPE = "CPE"\r
+\r
+\r
+class _Grid:\r
+    """Key x quarter matrices on a contiguous quarter axis, so OFFSET / PREVIOUS are array shifts (0 outside)."""\r
+\r
+    def __init__(self, keys: list[str], qis: list[int]):\r
+        self.keys = keys\r
+        self.q0, self.nq = min(qis), max(qis) - min(qis) + 1\r
+        self.kpos = {k: i for i, k in enumerate(keys)}\r
+        self.t = np.arange(self.q0, self.q0 + self.nq)[None, :].repeat(len(keys), 0)\r
+\r
+    def mat(self, df: pd.DataFrame, col: str, fill=0.0) -> np.ndarray:\r
+        a = np.full((len(self.keys), self.nq), fill, dtype=object if isinstance(fill, str) else float)\r
+        d = df[df["key"].isin(self.kpos)]\r
+        r = d["key"].map(self.kpos).to_numpy()\r
+        c = d["quarter"].map(quarter_index).to_numpy() - self.q0\r
+        ok = (c >= 0) & (c < self.nq)\r
+        vals = d[col].to_numpy()\r
+        if not isinstance(fill, str):\r
+            vals = pd.to_numeric(d[col], errors="coerce").fillna(0.0).to_numpy(float)\r
+        a[r[ok], c[ok]] = vals[ok]\r
+        return a\r
+\r
+    def at(self, a: np.ndarray, qi: np.ndarray) -> np.ndarray:\r
+        """a[key, qi[key]] broadcast over quarters (qi: one quarter ordinal per key); 0 outside the axis."""\r
+        c = qi - self.q0\r
+        ok = (c >= 0) & (c < self.nq)\r
+        v = np.zeros(len(self.keys), dtype=a.dtype)\r
+        v[ok] = a[np.arange(len(self.keys))[ok], c[ok]]\r
+        return v[:, None].repeat(self.nq, 1)\r
+\r
+    def flat(self, mats: dict[str, np.ndarray], lines: pd.DataFrame) -> pd.DataFrame:\r
+        r = lines["key"].map(self.kpos).to_numpy()\r
+        c = lines["quarter"].map(quarter_index).to_numpy() - self.q0\r
+        out = lines[["key", "quarter"]].copy()\r
+        for n, m in mats.items():\r
+            out[n] = m[r, c]\r
+        return out\r
+\r
+\r
+def shift(a: np.ndarray, k: int) -> np.ndarray:\r
+    """Value k quarters earlier (OFFSET(x, -k)); 0 before the start of the timeline."""\r
+    if k == 0:\r
+        return a\r
+    out = np.zeros_like(a)\r
+    out[:, k:] = a[:, :-k]\r
+    return out\r
+\r
+\r
+def _z(cond, v):\r
+    return np.where(cond, 0.0, v)\r
+\r
+\r
+def _setup(lines: pd.DataFrame, rows: pd.DataFrame):\r
+    keys = sorted(set(lines["key"]))\r
+    qis = sorted({quarter_index(q) for q in pd.concat([lines["quarter"], rows["quarter"]])})\r
+    G = _Grid(keys, qis)\r
+    L = {c: G.mat(lines, c) for c in ["base_price", "base_spend", "cur_price", "cur_volume", "cur_spend", "nmci",\r
+                                       "direct_fx", "embedded_fx"]}\r
+    gate = (L["base_spend"] == 0) | (L["cur_spend"] == 0)\r
+    return G, L, gate\r
+\r
+\r
+def _base_quarter(rows: pd.DataFrame) -> int | None:\r
+    fc = rows.loc[~rows["actualised"].astype(bool), "quarter"]\r
+    return min(map(quarter_index, fc)) if len(fc) else None\r
+\r
+\r
+def _cpe(G: _Grid, rows: pd.DataFrame, bq: int):\r
+    """CPE flag (CPE at BQ <> 0 and source = Overrides) and CPE Base Quarter (override at BQ <> 0 or source at BQ = CPE)."""\r
+    src = G.mat(rows, "price_source", fill="")\r
+    cpe_bq = G.at(G.mat(rows, "cpe_price_oc"), np.full(len(G.keys), bq))\r
+    ovr_bq = G.at(G.mat(rows, "override_price_oc"), np.full(len(G.keys), bq))\r
+    src_bq = G.at(src, np.full(len(G.keys), bq))\r
+    flag = (cpe_bq != 0) & (src == OVERRIDES)\r
+    cpe_base = (ovr_bq != 0) | (src_bq == CPE)\r
+    return flag, cpe_base\r
+\r
+\r
+def _finish(G, L, gate, parts: dict[str, np.ndarray], lines: pd.DataFrame) -> pd.DataFrame:\r
+    m = {f"nmci_{p}": _z(gate, parts.get(p, 0.0) * np.ones_like(L["nmci"])) for p in PARTS if p != "others"}\r
+    m["nmci_others"] = L["nmci"] - sum(m.values())\r
+    return G.flat(m, lines)\r
+\r
+\r
+# ---------------------------------------------------------------- COC (07.02) ----------------------------------------\r
+\r
+def coc(lines: pd.DataFrame, current: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:\r
+    """lines: impacts.coc output. current / previous: the two cycles' pipeline rows."""\r
+    current = plain(current)\r
+    previous = plain(previous)\r
+    G, L, gate = _setup(lines, current)\r
+    bq = _base_quarter(current)\r
+    if bq is None:\r
+        return _finish(G, L, gate, {}, lines)\r
+    t = G.t\r
+    flag, cpe_base = _cpe(G, current, bq)\r
+    pyq3 = quarter_index(str(current["pyq3"].dropna().iloc[0])) if "pyq3" in current and current["pyq3"].notna().any() else bq - 5\r
+    pq = bq - 1\r
+\r
+    # current price in OC (0 under price validation, as 07.02 Current Cycle Price)\r
+    pv = G.mat(current, "price_validation")\r
+    cur_oc = _z(pv != 0, G.mat(current, "price_oc"))\r
+    fbq_k = np.where(cpe_base[:, 0], bq, np.where(G.at(cur_oc, np.full(len(G.keys), pq))[:, 0] == 0, pyq3, pq))\r
+    fbq = fbq_k[:, None].repeat(G.nq, 1)\r
+    d = t - fbq\r
+\r
+    # previous cycle price in OC at FBQ (07.02 Previous Cycle Price, original currency)\r
+    act = G.mat(current, "actualised") != 0\r
+    last = t == pq\r
+    churn = (G.mat(current, "churn_coc") != 0) & ~act\r
+    prev_oc = np.where(churn, G.mat(current, "wap_oc"),\r
+                       np.where(act & ~last, G.mat(current, "actual_price_oc"), G.mat(previous, "forecast_price")))\r
+    pp_oc_f, pc_oc_f = G.at(prev_oc, fbq_k), G.at(cur_oc, fbq_k)\r
+    pc_f = G.at(L["cur_price"], fbq_k)                     # Current Cycle Price (EUR) at FBQ\r
+\r
+    def cum(a: np.ndarray) -> np.ndarray:                  # prod over FBQ+1..t of (1 + a)\r
+        return np.cumprod(np.where(t > fbq, 1 + a, 1.0), axis=1)\r
+\r
+    pni = G.mat(previous, "idx_final")\r
+    pcf = _z(d <= 0, cum(pni))\r
+\r
+    def cf(part: str, round1: bool = False) -> np.ndarray:\r
+        v = cum(G.mat(previous, part)) - cum(G.mat(current, part))\r
+        if round1:\r
+            v = np.where(d == 1, np.round(v, 2), v)\r
+        return _z((d <= 0) | (d > 5), v)\r
+\r
+    vc = L["cur_volume"]\r
+    base = vc * pc_f\r
+    nmci_fx = (L["base_price"] - L["cur_price"]) * vc - L["direct_fx"] - L["embedded_fx"]\r
+    at_bq = t == bq\r
+    p = {}\r
+    p["actualization"] = np.where(t < bq, nmci_fx, 0.0)\r
+    p["contract_actualization"] = np.where(at_bq & flag, nmci_fx, 0.0)\r
+    p["baseline"] = np.where((t > bq) | (at_bq & ~cpe_base), (pp_oc_f - pc_oc_f) * pcf * vc * G.mat(current, "oc_to_eur_prev"), 0.0)\r
+    p["feedstock"] = _z(at_bq, cf("idx_fs") * base)\r
+    p["conversion"] = _z(at_bq, cf("idx_cc", True) * base)\r
+    p["forex"] = np.where(t > bq, cf("idx_forex") * base - L["embedded_fx"], 0.0)\r
+    return _finish(G, L, gate, p, lines)\r
+\r
+\r
+# ---------------------------------------------------------------- YOY (07.01) ----------------------------------------\r
+\r
+def yoy(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:\r
+    """lines: impacts.yoy output. rows: the cycle's pipeline rows."""\r
+    rows = plain(rows)\r
+    G, L, gate = _setup(lines, rows)\r
+    P, V, S = L["cur_price"], L["cur_volume"], L["cur_price"] * L["cur_volume"]\r
+    idx, erl = G.mat(rows, "idx_final"), G.mat(rows, "fx")\r
+\r
+    def R(k: int) -> np.ndarray:                            # growth from t-k-1 to t-k\r
+        e1, e0 = shift(erl, k), shift(erl, k + 1)\r
+        return (1 + shift(idx, k)) * np.divide(e1, e0, out=np.zeros_like(e1), where=e0 != 0)\r
+\r
+    def C(m: int) -> np.ndarray:\r
+        a = m\r
+        carry = np.ones_like(P)\r
+        for k in range(m):\r
+            carry = carry * R(k)\r
+        one = (shift(P, a + 1) * R(m) - shift(P, a)) * carry * V\r
+        two = (shift(P, a + 2) * R(m + 1) * R(m) - shift(P, a)) * carry * V\r
+        v = np.where(shift(S, a + 1) != 0, one, np.where(shift(S, a + 2) != 0, two, 0.0))\r
+        return v if m == 0 else np.where(shift(S, a) == 0, 0.0, v)\r
+\r
+    def y(part: str) -> np.ndarray:\r
+        x = G.mat(rows, part)\r
+        return ((1 + shift(x, 3)) * (1 + shift(x, 2)) * (1 + shift(x, 1)) * (1 + x) - 1)\r
+\r
+    base = -1 * L["base_price"] * V\r
+    p = {"base_actualization": C(3) + C(2) + C(1) + C(0)}\r
+    p["feedstock"] = base * y("idx_fs")\r
+    p["conversion"] = base * y("idx_cc")\r
+    p["forex"] = base * y("idx_forex") - L["embedded_fx"]\r
+    return _finish(G, L, gate, p, lines)\r
+\r
+\r
+# ---------------------------------------------------------------- QOQ (07.03) ----------------------------------------\r
+\r
+def qoq(lines: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:\r
+    """lines: impacts.qoq output. rows: the cycle's pipeline rows."""\r
+    rows = plain(rows)\r
+    G, L, gate = _setup(lines, rows)\r
+    bq = _base_quarter(rows)\r
+    t = G.t\r
+    flag = _cpe(G, rows, bq)[0] & (t == bq) if bq is not None else np.zeros_like(t, bool)\r
+    bq = bq if bq is not None else 10**9\r
+    pq, vq = L["base_price"], L["cur_volume"]\r
+    nmci_fx = (pq - L["cur_price"]) * vq - L["direct_fx"] - L["embedded_fx"]\r
+    ix = {c: G.mat(rows, c) for c in IDX}\r
+    p = {}\r
+    p["actualization"] = np.where((t < bq) & ~flag, nmci_fx, 0.0)\r
+    p["contract_actualization"] = np.where((t == bq) & flag, nmci_fx, 0.0)\r
+    p["feedstock"] = -pq * ix["idx_fs"] * vq\r
+    p["conversion"] = -pq * ix["idx_cc"] * vq\r
+    p["forex"] = -pq * ix["idx_forex"] * vq - L["embedded_fx"]\r
+    return _finish(G, L, gate, p, lines)\r
+`,_=`"""Full model run from raw data only: nothing is taken from Anaplan.\r
+\r
+Per cycle, in order (each cycle uses the previous cycle's snapshot, 05.10 / 05.11 / 05.03):\r
+    00.05 exchange rates        engine/fx.py\r
+    04.03 GLI type, Top / Tail  engine/gli.py\r
+    cost model index            given per cycle x key x quarter (table cost_model_index), not calculated here\r
+    06.02 embedded factors      engine/embedded.py\r
+    16.01 / 05.03 weighted-average prices   engine/wap.py\r
+    04.02 Forecast Engine       engine/forecast.py\r
+    code churn + price validation (here), then impact-ready rows for 07.01 - 07.03 (engine/impacts.py)\r
+\r
+Pure: a dict of DataFrames in, a DataFrame out. Tables and columns: INPUTS (required) and OPTIONAL.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+from engine import embedded, fx as fxm, gli, impacts, wap as wapm\r
+from engine.forecast import FP, forecast_cycle\r
+from engine.impacts import month_ord, quarter_index, quarter_label\r
+\r
+INPUTS: dict[str, list[str]] = {\r
+    # parameters (01.01 / 01.02 per cycle)\r
+    "cycles": ["cycle", "cycle_month", "actualised_quarters", "heavy", "consider_gli_code_churn", "snapshot_only",\r
+               "apply_price_validation", "model_logic"],\r
+    "currencies": ["currency", "eu_segment"],\r
+    "fx": ["cycle", "currency", "quarter", "avg_eur", "end_eur", "avg_usd", "end_usd"],\r
+    # master data\r
+    "keys": ["key", "material_code", "material", "category", "site", "country", "country_code", "uom", "payment_term",\r
+             "oc", "lc", "supplier", "supplier_code", "market", "pam_key", "creation_date", "purchase_commodity",\r
+             "muc", "gli_excluded"],\r
+    "gli_parameters": ["category", "percentage"],\r
+    # transactions\r
+    "actuals": ["key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"],\r
+    "forecast_volume": ["cycle", "key", "quarter", "forecast_volume"],\r
+    "cpe_prices": ["cycle", "key", "quarter", "cpe_price_oc"],\r
+    "overrides": ["cycle", "key", "quarter", "override_price_oc"],\r
+    "snapshot_first_cycle": ["key", "quarter", "price_oc", "volume", "source", "gli_type"],\r
+    # cost model index: the quarter's price movement from the cost model, given as data (not calculated here).\r
+    # A key with a row in the cycle counts as having a cost model. feedstock / conversion / forex are the index's\r
+    # parts for the NMCI breakdown (blank = 0; what they don't cover shows as Others).\r
+    "cost_model_index": ["cycle", "key", "quarter", "index", "feedstock", "conversion", "forex"],\r
+    # embedded exposure (06.02)\r
+    "embedded_exposure": ["cycle", "embedded_key", "currency", "quarter", "exposure_pct"],\r
+    # validation (03.10 - 03.12, 02.10 / 02.11)\r
+    "validation_limits": ["table", "country", "group", "coc_min", "coc_max", "nmci_min", "nmci_max"],\r
+    "deviation_bands": ["category", "min_dev", "max_dev"],\r
+}\r
+OPTIONAL: dict[str, list[str]] = {\r
+    "approvals": ["cycle", "key", "quarter", "approved"],   # legacy: the planning app no longer uses approvals\r
+    "gli_overrides": ["cycle", "country", "material_code", "classification"],\r
+}\r
+ATTRS = ["material", "category", "site", "country", "supplier", "payment_term", "uom", "org_currency", "local_currency"]\r
+IDX_PARTS = ["idx_fs", "idx_cc", "idx_forex", "idx_final"]\r
+INDEX_PARTS = {"feedstock": "idx_fs", "conversion": "idx_cc", "forex": "idx_forex", "index": "idx_final"}\r
+BREAKDOWN_IN = ["price_oc", "actual_price_oc", "cpe_price_oc", "override_price_oc", "oc_to_eur_prev", "pyq3", *IDX_PARTS]\r
+TRACE = ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "forecast_price",\r
+         "prev_price_oc", "coc_movement", "qoq_movement", "nmci_pre_validation", "coc_outlier", "nmci_outlier", "approved",\r
+         "gli_tier", "gli_status", "wap_oc", "latest4q_price_oc"]\r
+\r
+\r
+NUMERIC = {"actual_volume", "actual_spend_oc", "actual_spend_eur", "forecast_volume", "cpe_price_oc", "override_price_oc",\r
+           "price_oc", "volume", "avg_eur", "end_eur", "avg_usd", "end_usd", "index", "feedstock", "conversion", "forex",\r
+           "exposure_pct", "percentage", "coc_min", "coc_max", "nmci_min", "nmci_max", "min_dev", "max_dev",\r
+           "actualised_quarters"}\r
+\r
+\r
+def _coerce(df: pd.DataFrame) -> pd.DataFrame:\r
+    """Numeric columns to numbers (blank = 0), so tables read as text work as well as typed ones."""\r
+    df = df.copy()\r
+    for c in df.columns:\r
+        if c in NUMERIC:\r
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)\r
+    return df\r
+\r
+\r
+def _bool(s: pd.Series) -> pd.Series:\r
+    if s.dtype == bool:\r
+        return s\r
+    return s.astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y", "t"])\r
+\r
+\r
+def _num(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:\r
+    df[cols] = df[cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)\r
+    return df\r
+\r
+\r
+def latest4q(actuals: pd.DataFrame, quarters: list[str], n_act: int) -> pd.DataFrame:\r
+    """00.03 'CC - Latest 4 Q Price' for one cycle:\r
+        IF Last 4 Actuals AND OC Price <> 0 THEN OC Price ELSE PREVIOUS('CC - Latest 4 Q Price')\r
+    i.e. the most recent non-zero actual OC price within the cycle's last 4 actualised quarters,\r
+    carried forward into the forecast quarters (0 before that window)."""\r
+    window = set(quarters[max(0, n_act - 4):n_act])\r
+    a = actuals[["key", "quarter", "actual_price_oc"]].copy()\r
+    a["actual_price_oc"] = pd.to_numeric(a["actual_price_oc"], errors="coerce").fillna(0.0)\r
+    grid = pd.MultiIndex.from_product([sorted(a["key"].unique()), quarters], names=["key", "quarter"]).to_frame(index=False)\r
+    g = grid.merge(a, on=["key", "quarter"], how="left")\r
+    g["qi"] = g["quarter"].map(quarter_index)\r
+    g = g.sort_values(["key", "qi"])\r
+    v = g["actual_price_oc"].where(g["quarter"].isin(window) & (g["actual_price_oc"].fillna(0) != 0))\r
+    g["latest4q_price_oc"] = v.groupby(g["key"]).ffill().fillna(0.0)\r
+    return g[["key", "quarter", "latest4q_price_oc"]]\r
+\r
+\r
+def _previous_year_q3(cyc: pd.Series) -> str:\r
+    """01.01 'Previous Year Q3' (an entered parameter in Anaplan). Default: Q3 of the year before the cycle month."""\r
+    v = str(cyc.get("previous_year_q3", "") or "").strip()\r
+    if v and v.lower() != "nan":\r
+        return v\r
+    return f"FY{int(str(cyc['cycle_month'])[2:4]) - 1}-Q3"\r
+\r
+\r
+def _segregation_basis(cyc: pd.Series) -> str:\r
+    v = str(cyc.get("segregation_basis", "") or "").strip()\r
+    if v and v.lower() != "nan":\r
+        return v\r
+    m = int(str(cyc["cycle_month"]).split("-")[1])\r
+    return "previous_year" if m in (2, 5) else ("h1_actual_h2_snapshot" if m in (8, 10) else "none")\r
+\r
+\r
+def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:\r
+    """Run every cycle. Returns impact-ready rows (impacts.py input columns) plus attributes and TRACE columns."""\r
+    t = {n: _coerce(df) for n, df in t.items()}\r
+    cycles = t["cycles"].copy().reset_index(drop=True)\r
+    for c in ("heavy", "consider_gli_code_churn", "snapshot_only", "apply_price_validation", "model_logic"):\r
+        cycles[c] = _bool(cycles[c])\r
+\r
+    keys = t["keys"].copy()\r
+    keys["gli_excluded"] = _bool(keys["gli_excluded"])\r
+    keys["oc_eq_lc"] = keys["oc"] == keys["lc"]\r
+    keys["org_currency"], keys["local_currency"] = keys["oc"], keys["lc"]\r
+    keys["embedded_key"] = embedded.embedded_key(keys)\r
+\r
+    act_all = _num(t["actuals"].copy(), ["actual_volume", "actual_spend_oc", "actual_spend_eur"])\r
+    act_all["actual_price_oc"] = np.divide(act_all["actual_spend_oc"], act_all["actual_volume"],\r
+                                           out=np.zeros(len(act_all)), where=act_all["actual_volume"].to_numpy() != 0)\r
+    act_all["actual_price_eur"] = np.divide(act_all["actual_spend_eur"], act_all["actual_volume"],\r
+                                            out=np.zeros(len(act_all)), where=act_all["actual_volume"].to_numpy() != 0)\r
+    quarters = sorted(set(act_all["quarter"]) | set(t["forecast_volume"]["quarter"]) | set(t["snapshot_first_cycle"]["quarter"]),\r
+                      key=quarter_index)\r
+    fx_all = _num(t["fx"].copy(), ["avg_eur", "end_eur", "avg_usd", "end_usd"])\r
+    approvals = t.get("approvals", pd.DataFrame(columns=OPTIONAL["approvals"])).copy()\r
+    approvals["approved"] = _bool(approvals["approved"])\r
+    limits = t["validation_limits"].copy()\r
+    limits["table"] = limits["table"].map(lambda v: f"{float(v):05.2f}" if str(v).replace(".", "", 1).isdigit() else str(v))\r
+    limits["group"] = limits["group"].astype(str)\r
+    limits["applicable"] = _bool(limits["applicable"]) if "applicable" in limits else True\r
+    bands = t["deviation_bands"].copy()\r
+    bands["category"] = bands["category"].astype(str)\r
+    bands = bands.set_index("category")\r
+    pct = dict(zip(t["gli_parameters"]["category"], pd.to_numeric(t["gli_parameters"]["percentage"], errors="coerce").fillna(0.0)))\r
+    opt = {n: t.get(n, pd.DataFrame(columns=c)) for n, c in OPTIONAL.items()}\r
+\r
+    def by_cycle(df: pd.DataFrame, name: str) -> pd.DataFrame:\r
+        return df[df["cycle"] == name].drop(columns="cycle")\r
+\r
+    cmi = t["cost_model_index"].copy()\r
+    for c in INDEX_PARTS:\r
+        cmi[c] = pd.to_numeric(cmi[c], errors="coerce").fillna(0.0) if c in cmi else 0.0\r
+\r
+    def cycle_index(name: str) -> pd.DataFrame:\r
+        """The cost model index per key x quarter for one cycle, with its NMCI-breakdown parts as idx_* columns."""\r
+        i = by_cycle(cmi, name)[["key", "quarter", *INDEX_PARTS]].drop_duplicates(["key", "quarter"], keep="last")\r
+        return i.rename(columns=INDEX_PARTS).assign(final_index=lambda d: d["idx_final"])\r
+\r
+    # ---------- the first cycle's snapshot ----------\r
+    first = cycles.iloc[0]\r
+    snaps: dict[str, pd.DataFrame] = {}\r
+    s0 = t["snapshot_first_cycle"].copy()\r
+    s0 = _num(s0, ["price_oc", "volume"])\r
+    s0["gli_type"] = s0["gli_type"].fillna("Existing").astype(str).replace("nan", "Existing")\r
+    kr0 = fxm.key_rates(keys, by_cycle(fx_all, first["cycle"]))\r
+    s0 = s0.merge(kr0, on=["key", "quarter"], how="left").fillna({"oc_to_eur": 0.0, "end_rate_to_lc": 0.0, "avg_eur_lc": 0.0})\r
+    s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]\r
+    snaps[first["cycle"]] = s0\r
+    prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))\r
+    first_rows = prev_rows\r
+    out = []\r
+    # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory\r
+    cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),\r
+            "cycle": pd.Index(cycles["cycle"].astype(str).unique()),\r
+            **{c: pd.Index(keys[c].fillna("").astype(str).unique()) for c in ATTRS + ["market"] if c in keys}}\r
+\r
+    for i, cyc in cycles.iterrows():\r
+        name = cyc["cycle"]\r
+        if i == 0 and bool(cyc["snapshot_only"]):\r
+            continue\r
+        prev = cycles.iloc[i - 1]\r
+        snap = snaps[prev["cycle"]]\r
+        n_act = int(cyc["actualised_quarters"])\r
+        actualised = set(quarters[:n_act])\r
+        base_q = quarters[n_act] if n_act < len(quarters) else None\r
+        act = act_all[act_all["quarter"].isin(actualised)]\r
+        fx_c, fx_p = by_cycle(fx_all, name), by_cycle(fx_all, prev["cycle"])\r
+        kr, kr_p = fxm.key_rates(keys, fx_c), fxm.key_rates(keys, fx_p)\r
+        fv = by_cycle(t["forecast_volume"], name)\r
+\r
+        # ---------- 04.03 GLI type and Top / Tail ----------\r
+        heavy_before = [month_ord(c["cycle_month"]) for _, c in cycles.iloc[:i].iterrows() if bool(c["heavy"])]\r
+        prev_heavy = heavy_before[-1] if heavy_before else None\r
+        nga = str(cyc.get("new_gli_after", "") or "")\r
+        new_after = month_ord(nga) if nga and nga.lower() != "nan" else (prev_heavy if prev_heavy is not None else -10**6)\r
+        seg_cycle = str(cyc.get("segregation_cycle", "") or "")\r
+        g_key, g_kq = gli.classify(\r
+            keys=keys, actuals=act, forecast_volume=fv, prev_snap=snap, seg_snap=snaps.get(seg_cycle),\r
+            quarters=quarters, base_quarter=base_q, current_month=month_ord(cyc["cycle_month"]), prev_heavy_month=prev_heavy,\r
+            new_gli_after=new_after, segregation_basis=_segregation_basis(cyc), percentage=pct,\r
+            overrides=by_cycle(opt["gli_overrides"], name) if len(opt["gli_overrides"]) else None)\r
+\r
+        # ---------- cost model index, 06.02 embedded factors, 16.01 / 05.03 weighted-average prices ----------\r
+        idx = cycle_index(name)\r
+        if not bool(cyc["model_logic"]):         # 04.02 Net Index = 0 when Model Logic is off\r
+            idx["final_index"] = 0.0\r
+        emb = embedded.factors(by_cycle(t["embedded_exposure"], name), keys[["embedded_key", "lc"]], fx_c, fx_p)\r
+        w16 = wapm.wap_1601(keys, act, actualised, snap, quarters, kr_p)\r
+        w05 = wapm.top_avg_0503(keys, snap)\r
+\r
+        # ---------- 04.02 grid ----------\r
+        base = keys[["key"]].merge(pd.DataFrame({"quarter": quarters}), how="cross")\r
+        base["actualised"] = base["quarter"].isin(actualised)\r
+        g = (base.merge(keys, on="key", how="left")\r
+             .merge(g_key[["key", "gli_status", "gli_tier"]], on="key", how="left")\r
+             .merge(g_kq, on=["key", "quarter"], how="left")\r
+             .merge(act[["key", "quarter", "actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")\r
+             .merge(latest4q(act, quarters, n_act), on=["key", "quarter"], how="left")\r
+             .merge(fv, on=["key", "quarter"], how="left")\r
+             .merge(by_cycle(t["cpe_prices"], name), on=["key", "quarter"], how="left")\r
+             .merge(by_cycle(t["overrides"], name), on=["key", "quarter"], how="left")\r
+             .merge(w16, on=["key", "quarter"], how="left")\r
+             .merge(w05.rename(columns={"top_avg_oc": "wap_0503_oc"}), on=["key", "quarter"], how="left")\r
+             .merge(idx[["key", "quarter", "final_index", *IDX_PARTS]], on=["key", "quarter"], how="left")\r
+             .merge(emb.rename(columns={"coc_oc": "emb_factor_coc_oc", "coc_eur": "emb_factor_coc", "yoy": "emb_factor_yoy",\r
+                                        "qoq": "emb_factor_qoq"}), on=["embedded_key", "quarter"], how="left")\r
+             .merge(snap[["key", "quarter", "price_oc", "volume", "source"]].rename(\r
+                 columns={"price_oc": "prev_price_oc", "volume": "prev_volume", "source": "prev_source"}), on=["key", "quarter"], how="left")\r
+             .merge(kr, on=["key", "quarter"], how="left")\r
+             .merge(kr_p[["key", "quarter", "oc_to_eur"]].rename(columns={"oc_to_eur": "oc_to_eur_prev"}), on=["key", "quarter"], how="left"))\r
+        num = ["actual_price_oc", "actual_price_eur", "actual_volume", "actual_spend_eur", "latest4q_price_oc", "forecast_volume",\r
+               "cpe_price_oc", "override_price_oc", "wap_oc", "wap_eur", "wap_0503_oc", "final_index",\r
+               "emb_factor_coc_oc", "emb_factor_coc", "emb_factor_yoy", "emb_factor_qoq", "prev_price_oc", "prev_volume",\r
+               "end_rate_to_lc", "oc_to_eur", "avg_eur_lc", "oc_to_eur_prev", *IDX_PARTS]\r
+        g = _num(g, num)\r
+        g["gli_status"] = g["gli_status"].fillna("").astype(str)\r
+        g["gli_tier"] = g["gli_tier"].fillna("Tail").astype(str)\r
+        g["gli_type_yoy"] = g["gli_type_yoy"].fillna(False).astype(bool)\r
+        g["wap_1601_oc"] = g["wap_oc"]\r
+        g["has_cost_model"] = g["key"].isin(set(idx["key"]))\r
+\r
+        eng = forecast_cycle(g.assign(emb_factor_coc=g["emb_factor_coc_oc"]), heavy=bool(cyc["heavy"]))\r
+        g = g.drop(columns=["actualised"]).merge(eng.drop(columns=["prev_price_oc"]), on=["key", "quarter"], how="left")\r
+        g["pyq3"] = _previous_year_q3(cyc)\r
+        rows = _impact_rows(g, name, n_act, quarters)\r
+\r
+        # ---------- code churn (07.02 / 07.01) ----------\r
+        # Applicable: Consider GLI Code Churn on, GLI not excluded, GLI Type New (COC) / New-YOY in the quarter (YOY).\r
+        # Churn applies when NOT a deviation: Deviation % outside the 03.10 Min/Max band (one global band; a\r
+        # per-category row is used if given, else 'All'). COC Deviation % = current price / (16.01 WAP in OC x\r
+        # previous-cycle OC to EUR) - 1; YOY = current price / 16.01 WAP of the same quarter last year - 1; 0 if either is 0.\r
+        cp_ = rows["_cur_price"].to_numpy(float)\r
+        ref_coc = (g["wap_oc"] * g["oc_to_eur_prev"]).to_numpy(float)\r
+        wy = rows[["key", "quarter"]].merge(\r
+            g[["key", "quarter", "wap_eur"]].assign(quarter=lambda d: d["quarter"].map(lambda q: quarter_label(quarter_index(q) + 4))),\r
+            on=["key", "quarter"], how="left")["wap_eur"].fillna(0.0).to_numpy(float)\r
+\r
+        def deviation(ref):\r
+            return np.where((ref != 0) & (cp_ != 0), np.divide(cp_, ref, out=np.zeros_like(cp_), where=ref != 0) - 1, 0.0)\r
+\r
+        glob = bands.loc["All"] if "All" in bands.index else None\r
+        lo = rows["category"].map(bands["min_dev"]).fillna(glob["min_dev"] if glob is not None else -np.inf).to_numpy(float)\r
+        hi = rows["category"].map(bands["max_dev"]).fillna(glob["max_dev"] if glob is not None else np.inf).to_numpy(float)\r
+        inside = lambda d: ~((d < lo) | (d > hi))  # noqa: E731\r
+        on = bool(cyc["consider_gli_code_churn"]) & ~rows["gli_excluded"].to_numpy(bool)\r
+        rows["churn_coc"] = on & (rows["gli_status"] == "New").to_numpy() & inside(deviation(ref_coc))\r
+        rows["churn_yoy"] = on & rows["gli_type_yoy"].to_numpy(bool) & inside(deviation(wy))\r
+\r
+        # ---------- price validation (04.02) ----------\r
+        rows["price_validation"] = 0\r
+        pre = impacts.coc(rows, prev_rows, pre_validation=True)[["key", "quarter", "nmci"]].rename(columns={"nmci": "nmci_pre_validation"})\r
+        rows = rows.merge(pre, on=["key", "quarter"], how="left")\r
+        rows = rows.merge(by_cycle(approvals, name), on=["key", "quarter"], how="left")\r
+        rows["approved"] = rows["approved"].fillna(False).astype(bool)\r
+        lim_grp = np.where(rows["category"] == FP, rows["market"].fillna(""), rows["category"])\r
+        lim_tbl = np.where(rows["category"] == FP, "03.12", "03.11")\r
+        L = pd.DataFrame({"table": lim_tbl, "country": rows["country"], "group": lim_grp}).merge(limits, on=["table", "country", "group"], how="left")\r
+        # 02.01 Price Validation Applicability: cycle switch on AND (Finished Products: 02.11 Country x Market flag;\r
+        # otherwise: 02.10 Country-PC flag AND Top GLI). Then forecast quarter; approval OR within the band -> 0, else 1.\r
+        # CoC Movement % is 0 when there is no previous-cycle price, and is still tested against the band.\r
+        is_fp = (rows["category"] == FP).to_numpy()\r
+        flag = L["applicable"].fillna(True).astype(bool).to_numpy()\r
+        applic = bool(cyc["apply_price_validation"]) & np.where(is_fp, flag, flag & (rows["gli_tier"] == "Top").to_numpy())\r
+        rows["pv_applicable"] = applic\r
+        fc = applic & ~rows["actualised"].to_numpy() & ~rows["approved"].to_numpy()\r
+        cm_ = rows["coc_movement"].to_numpy()\r
+        coc_out = fc & ((cm_ < L["coc_min"].fillna(-np.inf).to_numpy()) | (cm_ > L["coc_max"].fillna(np.inf).to_numpy()))\r
+        nm = rows["nmci_pre_validation"].fillna(0).to_numpy()\r
+        nmci_out = fc & ((nm < L["nmci_min"].fillna(-np.inf).to_numpy()) | (nm > L["nmci_max"].fillna(np.inf).to_numpy()))\r
+        rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out\r
+        rows["price_validation"] = (coc_out | nmci_out).astype(int)\r
+\r
+        out.append(_compact(rows.assign(snapshot_cycle=False), cats))   # stored compactly; the next cycle works on the plain rows\r
+        prev_rows = rows\r
+        # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------\r
+        snaps[name] = pd.DataFrame({\r
+            "key": g["key"], "quarter": g["quarter"], "price_oc": g["forecast_price"], "volume": g["cc_volume"],\r
+            "source": g["price_source"], "gli_type": g["gli_status"],\r
+            "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})\r
+\r
+    if bool(first["snapshot_only"]) and out:\r
+        # the snapshot cycle itself, as a base for cycle on cycle only (it has no impacts of its own)\r
+        attrs = [c for c in ATTRS + ["market"] if c in keys.columns]\r
+        s = first_rows.merge(keys[["key", *attrs]], on="key", how="left").assign(cycle=first["cycle"], snapshot_cycle=True)\r
+        out.insert(0, _compact(s, cats))\r
+    res = pd.concat(out, ignore_index=True)\r
+    res = res.drop(columns=[c for c in res.columns if c.startswith("_")])\r
+    for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too\r
+        if not isinstance(res[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(res[c]):\r
+            res[c] = res[c].astype("category")\r
+    return res\r
+\r
+\r
+def _compact(df: pd.DataFrame, cats: dict[str, pd.Index]) -> pd.DataFrame:\r
+    """Text columns with a fixed set of values as categories (the same categories in every cycle, so they stay\r
+    categories when the cycles are put together)."""\r
+    df = df.copy(deep=False)\r
+    for c, values in cats.items():\r
+        if c in df.columns and not isinstance(df[c].dtype, pd.CategoricalDtype) and pd.api.types.is_string_dtype(df[c]):\r
+            v = df[c].fillna("").astype(str)\r
+            extra = pd.Index(v.unique()).difference(values)\r
+            df[c] = pd.Categorical(v, categories=values.append(extra) if len(extra) else values)\r
+    return df\r
+\r
+\r
+def _impact_rows(g: pd.DataFrame, cycle: str, n_act: int, quarters: list[str]) -> pd.DataFrame:\r
+    act = g["actualised"].astype(bool)\r
+    r = pd.DataFrame({\r
+        "cycle": cycle, "key": g["key"], "quarter": g["quarter"], "actualised": act,\r
+        "last_actualised": g["quarter"] == (quarters[n_act - 1] if n_act else None),\r
+        "actual_price": np.where(act, g["actual_price_eur"], 0.0),\r
+        "actual_volume": np.where(act, g["actual_volume"], 0.0),\r
+        "actual_spend": np.where(act, g["actual_spend_eur"], 0.0),\r
+        "forecast_price": g["forecast_price"], "forecast_volume": g["forecast_volume"],\r
+        "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"], "oc_eq_lc": g["oc_eq_lc"],\r
+        "emb_factor_coc": g["emb_factor_coc"], "emb_factor_yoy": g["emb_factor_yoy"], "emb_factor_qoq": g["emb_factor_qoq"],\r
+        "wap_price": g["wap_eur"],\r
+    })\r
+    for c in ATTRS + ["market", "gli_tier", "gli_status", "gli_type_yoy", "gli_excluded"]:\r
+        if c in g:\r
+            r[c] = g[c].to_numpy()\r
+    for c in ["price_source", "forecast_price_rmpm", "net_index", "final_net_index", "embedded_factor", "prev_price_oc",\r
+              "coc_movement", "qoq_movement", "wap_oc", "latest4q_price_oc"]:\r
+        r[c] = g[c].to_numpy()\r
+    r["price_oc"] = np.where(act, g["actual_price_oc"], g["forecast_price"])     # current price, original currency\r
+    for c in BREAKDOWN_IN[1:]:\r
+        r[c] = g[c].to_numpy()\r
+    r["_cur_price"] = np.where(act, r["actual_price"], r["forecast_price"] * r["display_fx"])\r
+    return r\r
+\r
+\r
+def _snapshot_rows(snap: pd.DataFrame, cyc: pd.Series, keys: pd.DataFrame, act: pd.DataFrame, quarters: list[str],\r
+                   idx: pd.DataFrame) -> pd.DataFrame:\r
+    """Impact-input rows for the snapshot cycle, so the first real cycle has a COC base (and an index snapshot)."""\r
+    n_act = int(cyc["actualised_quarters"])\r
+    g = (snap.merge(keys[["key", "oc_eq_lc"]], on="key", how="left")\r
+         .merge(idx[["key", "quarter", *IDX_PARTS]], on=["key", "quarter"], how="left").fillna({c: 0.0 for c in IDX_PARTS})\r
+         .merge(act[["key", "quarter", "actual_price_eur", "actual_volume", "actual_spend_eur"]], on=["key", "quarter"], how="left")\r
+         ).fillna({"actual_price_eur": 0, "actual_volume": 0, "actual_spend_eur": 0})\r
+    a = g["quarter"].map(lambda q: quarters.index(q) < n_act)\r
+    return pd.DataFrame({\r
+        "key": g["key"], "quarter": g["quarter"], "actualised": a, "last_actualised": g["quarter"] == quarters[n_act - 1],\r
+        "actual_price": np.where(a, g["actual_price_eur"], 0), "actual_volume": np.where(a, g["actual_volume"], 0),\r
+        "actual_spend": np.where(a, g["actual_spend_eur"], 0), "forecast_price": g["price_oc"],\r
+        "forecast_volume": g["volume"], "display_fx": g["oc_to_eur"], "fx": g["end_rate_to_lc"], "avg_eur_rate_lc": g["avg_eur_lc"],\r
+        "oc_eq_lc": g["oc_eq_lc"], "emb_factor_coc": 0.0, "emb_factor_yoy": 0.0, "emb_factor_qoq": 0.0, "price_validation": 0,\r
+        "churn_coc": False, "churn_yoy": False, "wap_price": 0.0, "price_oc": g["price_oc"],\r
+        **{c: g[c] for c in IDX_PARTS},\r
+    })\r
+`,v=`"""Weighted-average prices (Anaplan 16.01 Weighted Average Price, 05.03 Avg Price at PAM 5 Key Top), for one cycle.\r
+\r
+Both work on the PAM 5 key (the Interspec / Basepack key): keys that share it are pooled, which is how a new\r
+material code inherits the price history of the code it replaces (code churn).\r
+\r
+16.01, per PAM key x quarter:\r
+    Spend in OC = actualised quarter (this cycle): sum of actual OC spend, else sum of the previous cycle's\r
+                  snapshot spend (05.10 price x 05.11 volume)\r
+    Volume      = sum of actual volume with non-zero spend; if that is 0, the previous cycle's snapshot volume\r
+                  (lines with a price)\r
+    WAP in OC   = Spend in OC / Volume\r
+    WAP (EUR)   = actual EUR spend / Volume if non-zero, else WAP in OC x OC to EUR of the previous cycle\r
+05.03, per PAM key x quarter, from the previous cycle's snapshot:\r
+    New keys (previous-cycle GLI type New):  sum of price x volume / sum of volume\r
+    otherwise: the price of the most recently created key in the PAM key (among keys with a price)\r
+04.02 Weighted Average Price = 05.03 for Top + New keys, else 16.01 WAP in OC.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import numpy as np\r
+import pandas as pd\r
+\r
+\r
+def _div(a, b):\r
+    a, b = np.asarray(a, float), np.asarray(b, float)\r
+    out = np.zeros_like(a)\r
+    np.divide(a, b, out=out, where=b != 0)\r
+    return out\r
+\r
+\r
+def wap_1601(keys: pd.DataFrame, actuals: pd.DataFrame, actualised: set[str], snap: pd.DataFrame,\r
+             quarters: list[str], oc_to_eur_prev: pd.DataFrame) -> pd.DataFrame:\r
+    """keys: key, pam_key. actuals (this cycle's actualised quarters only): key, quarter, actual_volume,\r
+    actual_spend_oc, actual_spend_eur. snap (previous cycle): key, quarter, price_oc, volume.\r
+    oc_to_eur_prev: key, quarter, oc_to_eur (previous cycle). Returns key, quarter, wap_oc, wap_eur."""\r
+    grid = keys[["key", "pam_key"]].merge(pd.DataFrame({"quarter": quarters}), how="cross")\r
+    g = (grid.merge(actuals[["key", "quarter", "actual_volume", "actual_spend_oc", "actual_spend_eur"]], on=["key", "quarter"], how="left")\r
+             .merge(snap[["key", "quarter", "price_oc", "volume"]], on=["key", "quarter"], how="left")).fillna(0.0)\r
+    g["act_q"] = g["quarter"].isin(actualised)\r
+    g["snap_spend"] = g["price_oc"] * g["volume"]\r
+    g["nz_vol"] = np.where(g["actual_spend_oc"] != 0, g["actual_volume"], 0.0)\r
+    g["snap_nz_vol"] = np.where(g["price_oc"] != 0, g["volume"], 0.0)\r
+    p = g.groupby(["pam_key", "quarter"]).agg(act_spend=("actual_spend_oc", "sum"), snap_spend=("snap_spend", "sum"),\r
+                                               nz=("nz_vol", "sum"), snz=("snap_nz_vol", "sum"), eur=("actual_spend_eur", "sum"),\r
+                                               act_q=("act_q", "first")).reset_index()\r
+    spend = np.where(p["act_q"], p["act_spend"], p["snap_spend"])\r
+    vol = np.where(p["nz"] != 0, p["nz"], p["snz"])\r
+    p["wap_oc"] = _div(spend, vol)\r
+    p["wap_eur_raw"] = _div(p["eur"], vol)\r
+    out = grid.merge(p[["pam_key", "quarter", "wap_oc", "wap_eur_raw"]], on=["pam_key", "quarter"], how="left")\r
+    out = out.merge(oc_to_eur_prev[["key", "quarter", "oc_to_eur"]], on=["key", "quarter"], how="left").fillna(0.0)\r
+    out["wap_eur"] = np.where(out["wap_eur_raw"] != 0, out["wap_eur_raw"], out["wap_oc"] * out["oc_to_eur"])\r
+    return out[["key", "quarter", "wap_oc", "wap_eur"]]\r
+\r
+\r
+def top_avg_0503(keys: pd.DataFrame, snap: pd.DataFrame) -> pd.DataFrame:\r
+    """keys: key, pam_key, creation_date. snap (previous cycle): key, quarter, price_oc, volume, gli_type.\r
+    Returns key, quarter, top_avg_oc (the PAM key's value, repeated on each key)."""\r
+    k = keys[["key", "pam_key", "creation_date"]].copy()\r
+    k["cd"] = pd.to_datetime(k["creation_date"], errors="coerce")\r
+    s = snap[["key", "quarter", "price_oc", "volume", "gli_type"]].merge(k[["key", "pam_key", "cd"]], on="key", how="inner")\r
+    # Rank by creation date among the PAM key's codes that HAVE a previous-cycle price in the quarter (assumption:\r
+    # a new code with no price yet must not hide the price of the code it replaces).\r
+    priced = s["price_oc"] != 0\r
+    s["rank"] = s["cd"].where(priced).groupby([s["pam_key"], s["quarter"]]).rank(ascending=False, method="first")\r
+    new = s["gli_type"].astype(str).eq("New")\r
+    s["top_new"] = np.where(new, s["price_oc"] * s["volume"], 0.0)\r
+    s["top_exist"] = np.where(s["rank"] == 1, s["price_oc"], 0.0)\r
+    s["vol_exist"] = np.where((s["top_exist"] != 0) & s["gli_type"].astype(str).eq("Existing"), 1.0, 0.0)\r
+    s["vol_top"] = np.where(new & (s["top_new"] != 0), s["volume"], 0.0)\r
+    p = s.groupby(["pam_key", "quarter"])[["top_new", "top_exist", "vol_exist", "vol_top"]].sum().reset_index()\r
+    p["top_avg_oc"] = np.where(p["top_new"] != 0, _div(p["top_new"], p["vol_top"]), _div(p["top_exist"], p["vol_exist"]))\r
+    return k[["key", "pam_key"]].merge(p[["pam_key", "quarter", "top_avg_oc"]], on="pam_key", how="inner")[["key", "quarter", "top_avg_oc"]]\r
 `,y=`key,quarter,actual_volume,actual_spend_oc,actual_spend_eur\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q1,10622.74,786634.01,938235.71\r
 PKG-1001-GB03-TH-N90-GBP,FY25-Q2,12294.33,888277.65,1051478.67\r
