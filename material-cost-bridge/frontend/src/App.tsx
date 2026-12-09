@@ -105,6 +105,7 @@ export default function App() {
 
         {DEMO && eng.state !== "ready" && <EngineBanner s={eng} />}
         {!DEMO && <UpdateBanner />}
+        {!DEMO && <RecalcBanner onDone={() => setRev((r) => r + 1)} />}
 
         {tab === "reports" ? <BridgePage rev={rev} /> : (
           <main className={cx("mx-auto px-4 sm:px-6", tab === "input" ? "max-w-[1920px] py-3" : "max-w-[1440px] py-6")}>
@@ -176,6 +177,34 @@ function UpdateBanner() {
     <div className="flex flex-wrap items-center gap-3 border-b border-line bg-fav-soft px-6 py-2.5 text-[13px] text-fav-text">
       <span>A new version of the app is ready.</span>
       <button className="rounded-md bg-ink px-3 py-1 text-[12.5px] font-medium text-surface" onClick={() => location.reload()}>Refresh</button>
+    </div>
+  );
+}
+
+/** After a data load or a saved change the figures are recalculated in the background (minutes on a large data set);
+ *  the screens keep showing the previous figures meanwhile and reload by themselves when the new ones are ready. */
+function RecalcBanner({ onDone }: { onDone: () => void }) {
+  const [updating, setUpdating] = useState(false);
+  useEffect(() => {
+    let was = false;
+    const check = () => fetch("/api/status").then((r) => r.ok ? r.json() : null).then((v) => {
+      if (!v) return;
+      const now = !!v.updating;
+      if (was && !now) onDone();
+      was = now;
+      setUpdating(now);
+    }).catch(() => { /* the app is restarting */ });
+    check();
+    const id = setInterval(check, 5000);
+    return () => clearInterval(id);
+  }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+  if (!updating) return null;
+  return (
+    <div className="border-b border-line bg-surface-2 text-ink-2">
+      <div className="mx-auto flex max-w-[1440px] items-center gap-2.5 px-4 py-2 text-[13px] sm:px-6">
+        <Loader2 className="size-4 shrink-0 animate-spin" />
+        <span><b className="font-semibold">Updating the figures with the latest data.</b> Until then, Home and Reports show the figures from before the last change; they refresh by themselves.</span>
+      </div>
     </div>
   );
 }

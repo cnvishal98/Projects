@@ -120,6 +120,7 @@ class Cockpit:
         self._cache: dict[tuple, dict] = {}
         self._cycles: tuple | None = None
         self._lock = threading.RLock()
+        self._cycles_lock = threading.Lock()   # the cycle list never waits for a calculation (which holds _lock)
         with db.tx() as s:
             s.ex("CREATE TABLE IF NOT EXISTS md_bi_override (cycle text, key text, quarter text, price_oc double precision, "
                  "reason text, by_user text, at text)")
@@ -138,7 +139,7 @@ class Cockpit:
 
     def cycles(self) -> list[str]:
         stamp = self._stamp()
-        with self._lock:
+        with self._cycles_lock:
             if self._cycles is None or self._cycles[0] != stamp:
                 self._cycles = (stamp, self.db.cycles())
             return self._cycles[1]

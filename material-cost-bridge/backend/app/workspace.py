@@ -192,7 +192,7 @@ def _action(fn):
             except Exception:
                 # an unexpected failure (for example the database went away): drop what is in memory, re-read storage
                 self.tables = self._read()
-                self._ds = None
+                self._invalidate()
                 raise
     return run
 
@@ -209,7 +209,15 @@ class Workspace:
         self._master = master
         self._mstamp: tuple | None = None
         self._mtables: dict[str, pd.DataFrame] | None = None
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()        # changes: one at a time
+        # The calculation has its own locks, so screens that only need the cycle list or settings never wait for a
+        # recalculation (one takes minutes on a large data set).
+        self._mlock = threading.RLock()       # building the calculation's inputs from the Data screen
+        self._calc_lock = threading.Lock()    # one calculation at a time (time and memory)
+        self._bg_lock = threading.Lock()
+        self._bg: threading.Thread | None = None
+        self._gen = 0                         # goes up whenever the inputs change
+        self._ds_gen = -1                     # the inputs the last finished result was calculated from
         with store.atomic():
             self._seed(seed_files, source, seed_state)
 
@@ -276,7 +284,12 @@ class Workspace:
         df = df.reset_index(drop=True)
         self.tables[name] = df
         self.store.write_table(name, df)
-        self._ds, self._mstamp = None, None
+        self._mstamp = None
+        self._invalidate()
+
+    def _invalidate(self) -> None:
+        """The inputs changed: the last result is out of date (it is still shown while the new one is calculated)."""
+        self._gen += 1
 
     def _check_role(self, role: str, owners: set[str]) -> None:
         if not ENFORCE_ROLES:          # roles are switched off until there is a sign-in; everyone may do everything
@@ -312,10 +325,11 @@ class Workspace:
             st = from_master.stamp(db)
         except Exception:  # noqa: BLE001  (no Data screen database)
             return self.tables
-        with self._lock:
+        with self._mlock:
             if st != self._mstamp:
                 self._mtables = from_master.build(db, {n: self.tables[n] for n in from_master.SETTINGS})
-                self._mstamp, self._ds = st, None
+                self._mstamp = st
+                self._invalidate()
                 if self._mtables is not None:
                     self._add_states([c for c in self._mtables["cycles"]["cycle"]])
         return self._mtables if self._mtables is not None else self.tables
@@ -341,12 +355,46 @@ class Workspace:
         if changed:
             self.store.write_doc("cycle_state_md", cs)
 
-    def dataset(self) -> service.Dataset:
-        with self._lock:             # one calculation at a time (a large one takes a while and a lot of memory)
-            t = self.model_tables()  # may reset the cached result
-            if self._ds is None:
-                self._ds = self._run(tables=t)
-            return self._ds
+    def dataset(self, wait: bool = True) -> service.Dataset:
+        """The calculated figures. With wait=False (the screens) an out-of-date result is returned at once while the new
+        one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a
+        change that breaks the calculation is refused."""
+        self.model_tables()          # notices a Data screen load or a saved override
+        ds = self._ds
+        if ds is not None and self._ds_gen == self._gen:
+            return ds
+        if ds is not None and not wait:
+            self._recalc_in_background()
+            return ds
+        return self._calculate()
+
+    @property
+    def updating(self) -> bool:
+        """True while the figures shown are older than the data (a recalculation is running or due)."""
+        return self._ds is not None and self._ds_gen != self._gen
+
+    def _calculate(self) -> service.Dataset:
+        with self._calc_lock:
+            t = self.model_tables()
+            gen = self._gen
+            if self._ds is not None and self._ds_gen == gen:     # done meanwhile by another request
+                return self._ds
+            ds = self._run(tables=t)
+            self._ds, self._ds_gen = ds, gen    # a change made during the run leaves it out of date: recalculated next time
+            return ds
+
+    def _recalc_in_background(self) -> None:
+        with self._bg_lock:
+            if self._bg is not None and self._bg.is_alive():
+                return
+
+            def run():
+                try:
+                    self._calculate()
+                except Exception as e:  # noqa: BLE001  (the previous figures stay; the next change shows the error)
+                    print(f"recalculation failed: {e}", flush=True)
+            self._bg = threading.Thread(target=run, daemon=True, name="recalculation")
+            self._bg.start()
 
     def _run(self, extra: str | None = None, tables: dict | None = None) -> service.Dataset:
         cs = self.cycle_state
@@ -517,7 +565,7 @@ class Workspace:
 
     def _recalc_check(self) -> None:
         """Recalculate now so a change that breaks the model is refused, not stored."""
-        self._ds = None
+        self._invalidate()
         self.dataset()
 
     # ----- planner edits -----
@@ -649,7 +697,7 @@ class Workspace:
             frozen[cycle] = ds.rows[ds.rows["cycle"] == cycle].to_csv(index=False)
             self.store.write_doc(self._doc("frozen"), frozen)
         self._set_state(cycle, to, user, note)
-        self._ds = None
+        self._invalidate()
         self._audit(user, role, "cycle", cycle=cycle, detail=f"{label}: {STATE_LABEL[frm]} → {STATE_LABEL[to]}",
                     reason=note or None)
         return {"ok": True, "state": to}

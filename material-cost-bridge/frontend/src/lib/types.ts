@@ -18,6 +18,7 @@ export interface Meta {
   quarters: string[];
   dimensions: Record<Dim, string[]>;
   actualised: Record<string, string[]>;
+  updating?: boolean;   // figures are being recalculated after a change
 }
 
 /** One engine result line: key x quarter. Impacts use the Anaplan sign (positive = saving). */

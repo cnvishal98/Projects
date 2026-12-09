@@ -85,7 +85,7 @@ def ws() -> Workspace:
 
 
 def ds() -> service.Dataset:
-    return state["report"] or ws().dataset()
+    return state["report"] or ws().dataset(wait=False)   # never wait for a recalculation once there is a result
 
 
 def guard(fn, *a, **kw):
@@ -111,9 +111,18 @@ def health():
 
 # ---------- bridge report ----------
 
+@app.get("/api/status")
+def status():
+    """Cheap, never waits: whether the figures shown are being recalculated after a change."""
+    return {"updating": state["report"] is None and ws().updating}
+
+
 @app.get("/api/meta")
 def meta():
-    return guard(lambda: ds().meta())
+    d = ds()
+    out = guard(d.meta)
+    out["updating"] = state["report"] is None and ws().updating   # figures shown are being recalculated
+    return out
 
 
 @app.post("/api/agg")

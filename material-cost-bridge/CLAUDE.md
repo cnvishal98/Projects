@@ -35,7 +35,7 @@ quarters and the previous cycle) for the price trace panel. Uploads: `POST .../u
 override template at `/api/download/cockpit/{cycle}/template`. "New lines" is called "No recent actual volume". Missing data is
 None (shown "–"), a loaded zero is 0. Performance (110k keys): rows keep only what the KPIs, filters and flags need, per-quarter
 detail is built in `_detail` for shown rows; flags, figures and sorted results are cached per filter set and cleared for changed
-keys (`_changed`); GC is paused while building and the result frozen; the latest cycle is calculated at start-up. KPIs (for the current filters): forecast spend (price × forecast
+keys (`_changed`); GC is paused while building and the result frozen; the latest cycle is calculated at start-up. Screens never wait for a recalculation (owner's machine: requests queued for minutes behind it): the workspace has separate locks for changes, building inputs and the calculation; after a change `dataset(wait=False)` returns the previous figures and recalculates in the background, `GET /api/status` says `updating` and a banner shows until the screens reload by themselves; changes still use `wait=True` so a breaking change is refused. KPIs (for the current filters): forecast spend (price × forecast
 volume × OC→EUR at 5 Key), price coverage (quarters with demand that have a price), price impact vs the latest actual price, override
 impact, reviewed / pending. Missing prices split by forecast demand; exposure ranked (own price, else same GLI's median EUR price). The owner wants it built in phases; the old commodity QoQ grid is off the screen (cost models
 are to be removed). The owner wants no Anaplan wording

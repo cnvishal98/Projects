@@ -174,3 +174,32 @@ def test_clear_keeps_the_data_screen_database(tmp_path):
     (tmp_path / "master.sqlite").write_bytes(b"loaded data")
     s.clear()
     assert (tmp_path / "master.sqlite").exists() and not s.tables
+
+
+def test_screens_do_not_wait_for_a_recalculation(w):
+    """While a slow recalculation runs, the cycle list answers at once and the screens get the previous figures;
+    the new figures replace them when the run is done."""
+    import threading
+    import time
+
+    first = w.dataset()
+    real, started, release = w._run, threading.Event(), threading.Event()
+
+    def slow(*a, **kw):
+        started.set()
+        release.wait(10)
+        return real(*a, **kw)
+
+    w._run = slow
+    w._invalidate()                       # as after a data load or a saved override
+    assert w.updating
+    assert w.dataset(wait=False) is first  # previous figures at once, recalculation started in the background
+    assert started.wait(5)
+    t = time.perf_counter()
+    w.info()
+    w.cycle_state
+    assert time.perf_counter() - t < 2    # not held up by the running calculation
+    release.set()
+    w._bg.join(10)
+    assert not w.updating
+    assert w.dataset(wait=False) is not first
