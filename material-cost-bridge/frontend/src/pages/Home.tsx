@@ -113,21 +113,21 @@ export default function HomePage() {
             return (
               <li key={s.id} className="contents">
                 <button onClick={() => go(s.id)}
-                  className="card group flex flex-col gap-2 p-4 text-left transition-colors hover:border-ink/40">
+                  className="card group flex flex-col gap-2 p-4 text-left transition-all duration-200 ease-out hover:-translate-y-1 hover:border-fav/40 hover:shadow-pop active:translate-y-0 active:scale-[0.99] focus-visible:-translate-y-1 focus-visible:shadow-pop motion-reduce:transform-none">
                   <span className="flex items-center gap-2.5">
-                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-ink text-[13px] font-semibold text-surface">{s.n}</span>
+                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-ink text-[13px] font-semibold text-surface transition-colors duration-200 group-hover:bg-fav">{s.n}</span>
                     <span className="min-w-0">
                       <span className="block text-[15px] font-semibold leading-tight">{s.title}</span>
                       <span className="block text-[12px] text-muted">{s.who}</span>
                     </span>
-                    <I className="ml-auto size-4 text-muted" />
+                    <I className="ml-auto size-4 text-muted transition-all duration-200 group-hover:scale-110 group-hover:text-fav" />
                   </span>
                   <span className="text-[13px] leading-snug text-ink-2">{s.what}</span>
                   <span className="mt-auto flex items-center justify-between gap-2 pt-1">
                     <span className={cx("flex items-center gap-1 text-[12.5px]", st.tone === "done" ? "text-fav-text" : st.tone === "warn" ? "text-warn-text" : "text-ink-2")}>
                       {st.tone === "done" ? <CircleCheck className="size-3.5" /> : st.tone === "warn" ? <TriangleAlert className="size-3.5" /> : <CircleDashed className="size-3.5" />}{st.text}
                     </span>
-                    <span className="inline-flex items-center gap-1 text-[13px] font-medium group-hover:underline">Open <ArrowRight className="size-3.5" /></span>
+                    <span className="inline-flex items-center gap-1 text-[13px] font-medium group-hover:text-fav-text">Open <ArrowRight className="size-3.5 transition-transform duration-200 group-hover:translate-x-1" /></span>
                   </span>
                 </button>
                 {i < STEPS.length - 1 && <ArrowRight aria-hidden className="hidden size-5 self-center text-line-strong md:block" />}
@@ -138,6 +138,13 @@ export default function HomePage() {
       </nav>
 
       {error && <p className="card px-4 py-3 text-[13px] text-warn-text">{error}</p>}
+
+      {/* the four answers */}
+      {data && lines ? (
+        <Answers lines={lines} baseName={`${data.base ?? "previous quarters"} · ${year}`} curName={`${c.cycle} · ${year}`}
+          onMaterial={(m) => toInput({ q: m.split(" ")[0] })} onAllMaterials={() => toInput()} onDriver={() => go("reports")} attentionLabel="Open Buyer input" />
+      ) : !error && <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <div key={i} className="card skeleton h-[220px]" />)}</div>}
+
 
       {/* what to do now */}
       <section className="card p-5">
@@ -164,12 +171,6 @@ export default function HomePage() {
           ))}
         </ol>
       </section>
-
-      {/* the four answers */}
-      {data && lines ? (
-        <Answers lines={lines} baseName={`${data.base ?? "previous quarters"} · ${year}`} curName={`${c.cycle} · ${year}`}
-          onMaterial={(m) => toInput({ q: m.split(" ")[0] })} onAllMaterials={() => toInput()} onDriver={() => go("reports")} attentionLabel="Open Buyer input" />
-      ) : !error && <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <div key={i} className="card skeleton h-[220px]" />)}</div>}
 
       {/* how to read the numbers */}
       <details className="card group p-5">
