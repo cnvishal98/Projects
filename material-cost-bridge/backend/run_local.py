@@ -134,6 +134,23 @@ class App:
                 self.proc.kill()
 
 
+def data_note() -> str:
+    """Where loaded data is kept and how much is there, so a start-up log shows when data went missing."""
+    import sqlite3
+    if os.environ.get("MCB_DATABASE_URL") or (HERE / ".env").exists() and "MCB_DATABASE_URL" in (HERE / ".env").read_text(encoding="utf-8", errors="ignore"):
+        return "Loaded data is kept in the PostgreSQL database set in backend/.env."
+    db = Path(os.environ.get("MCB_WORKSPACE", HERE / ".workspace")) / "master.sqlite"
+    if not db.exists():
+        return f"No data loaded yet. Loaded data will be kept in {db}"
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        n, last = con.execute("SELECT COUNT(*), MAX(loaded_at) FROM md_tables WHERE rows > 0").fetchone()
+        con.close()
+    except Exception as e:  # noqa: BLE001
+        return f"Loaded data is kept in {db} (could not read it: {type(e).__name__})."
+    return f"Loaded data is kept in {db}: {n} tables with rows, last load {last or 'none'}."
+
+
 def wait_until_up(seconds: int = 120) -> bool:
     for _ in range(seconds * 2):
         try:
@@ -159,6 +176,10 @@ def main() -> None:
         except Exception as e:
             say(f"Could not check for updates ({type(e).__name__}); starting the version on this computer.")
 
+    say(data_note())
+    if "\\temp\\" in str(ROOT).lower() or "/tmp/" in str(ROOT).lower():
+        say("WARNING: the app is running from a temporary folder (opened inside the zip?). Windows deletes this copy, and "
+            "the loaded data with it. Extract the zip to a normal folder (for example Documents) and start it from there.")
     app = App()
     app.start()
     if wait_until_up():
