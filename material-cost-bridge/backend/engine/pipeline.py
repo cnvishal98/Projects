@@ -176,6 +176,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]
     snaps[first["cycle"]] = s0
     prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
+    first_rows = prev_rows
     out = []
     # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory
     cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),
@@ -298,7 +299,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out
         rows["price_validation"] = (coc_out | nmci_out).astype(int)
 
-        out.append(_compact(rows, cats))   # stored compactly; the next cycle works on the plain rows
+        out.append(_compact(rows.assign(snapshot_cycle=False), cats))   # stored compactly; the next cycle works on the plain rows
         prev_rows = rows
         # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------
         snaps[name] = pd.DataFrame({
@@ -306,6 +307,11 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             "source": g["price_source"], "gli_type": g["gli_status"],
             "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})
 
+    if bool(first["snapshot_only"]) and out:
+        # the snapshot cycle itself, as a base for cycle on cycle only (it has no impacts of its own)
+        attrs = [c for c in ATTRS + ["market"] if c in keys.columns]
+        s = first_rows.merge(keys[["key", *attrs]], on="key", how="left").assign(cycle=first["cycle"], snapshot_cycle=True)
+        out.insert(0, _compact(s, cats))
     res = pd.concat(out, ignore_index=True)
     res = res.drop(columns=[c for c in res.columns if c.startswith("_")])
     for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too

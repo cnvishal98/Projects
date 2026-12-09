@@ -12,7 +12,7 @@ c = TestClient(app)
 
 def test_meta():
     m = c.get("/api/meta").json()
-    assert m["is_demo"] and m["model_run"] and m["cycles"] == ["Feb-26", "Aug-26", "Oct-26"]
+    assert m["is_demo"] and m["model_run"] and m["cycles"] == ["Nov-25", "Feb-26", "Aug-26", "Oct-26"] and m["snapshot_cycles"] == ["Nov-25"]
     assert m["quarters"][0] == "FY25-Q1" and "Packaging" in m["dimensions"]["category"]
     assert m["actualised"]["Oct-26"][-1] == "FY26-Q3"
 

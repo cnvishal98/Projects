@@ -62,7 +62,9 @@ export default function BridgePage({ rev = 0, buyer = "" }: { rev?: number; buye
 
   // keep selections valid for the loaded dataset
   const cycles = meta?.cycles ?? [];
-  const current = cycles.includes(st.current) ? st.current : cycles.at(-1) ?? "";
+  const snaps = meta?.snapshot_cycles ?? [];
+  const pickable = cycles.filter((c) => !snaps.includes(c));   // a snapshot is only ever the base
+  const current = pickable.includes(st.current) ? st.current : pickable.at(-1) ?? "";
   // cycle on cycle is always against the previous cycle (owner): no choice of base
   const base = cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "";
   const cocUnavailable = st.mode === "coc" && !base;
@@ -116,11 +118,11 @@ export default function BridgePage({ rev = 0, buyer = "" }: { rev?: number; buye
               options={(["coc", "yoy", "qoq"] as Mode[]).map((m) => ({ value: m, label: MODE_LABEL[m] }))} />
           </Field>
           <Field label="Cycle">
-            <Select ariaLabel="Cycle" value={current} onChange={(v) => set({ current: v })} options={cycles.map((c) => ({ value: c, label: c }))} disabled={!cycles.length} />
+            <Select ariaLabel="Cycle" value={current} onChange={(v) => set({ current: v })} options={pickable.map((c) => ({ value: c, label: c }))} disabled={!pickable.length} />
           </Field>
           {st.mode === "coc" && (
             <Field label="Against">
-              <span className="flex h-9 items-center text-[13px] text-ink-2">{base ? <>Previous cycle, <b className="ml-1 font-medium text-ink">{base}</b></> : "No previous cycle"}</span>
+              <span className="flex h-9 items-center text-[13px] text-ink-2">{base ? <>Previous cycle, <b className="ml-1 font-medium text-ink">{base}</b>{snaps.includes(base) && <span className="ml-1 text-muted">(loaded snapshot)</span>}</> : "No previous cycle"}</span>
             </Field>
           )}
           {report !== "outlook" && (

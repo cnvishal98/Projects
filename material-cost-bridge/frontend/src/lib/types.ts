@@ -15,6 +15,7 @@ export interface Meta {
   row_count: number;
   key_count: number;
   cycles: string[];
+  snapshot_cycles?: string[];   // loaded previous cycle snapshots: a base for cycle on cycle only
   quarters: string[];
   dimensions: Record<Dim, string[]>;
   actualised: Record<string, string[]>;

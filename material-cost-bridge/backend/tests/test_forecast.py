@@ -128,7 +128,8 @@ def bev():
 
 
 def test_pipeline_cycles_and_validation(bev):
-    assert list(bev["cycle"].unique()) == ["Feb-26", "Aug-26", "Oct-26"]
+    assert list(bev["cycle"].unique()) == ["Nov-25", "Feb-26", "Aug-26", "Oct-26"]   # the snapshot cycle: a base only
+    assert bev.loc[bev["cycle"] == "Nov-25", "snapshot_cycle"].all() and not bev.loc[bev["cycle"] != "Nov-25", "snapshot_cycle"].any()
     v = bev[bev.price_validation == 1]
     assert len(v) and not v["actualised"].any() and not v["approved"].any()
     assert ((v["coc_outlier"]) | (v["nmci_outlier"])).all()
@@ -173,4 +174,5 @@ def test_model_logic_off_means_no_index():
     t = _tables()
     t["cycles"]["model_logic"] = False
     r = pipeline.run(t)
+    r = r[~r["snapshot_cycle"]]
     assert (r["net_index"] == 0).all() and (r["final_net_index"] == 0).all()

@@ -2554,7 +2554,7 @@ def to_xlsx_bytes(db: MasterDB, name: str, cycle: str | None = None) -> bytes:
 
 - The calculation runs in a separate worker process (\`calculate\`): Python runs one thing at a time inside a process, so a
   calculation of several minutes in the app's own process made every screen wait behind it. The worker is started once and
-  reused; it stops by itself when the app stops. MCB_CALC_PROCESS=0 runs it in the app's process (tests).
+  fresh for each calculation, so its memory (gigabytes on a large data set) is given back; it stops when the app stops. MCB_CALC_PROCESS=0 runs it in the app's process (tests).
 - Results are saved to disk (\`Saved\`): the calculated figures and the comparisons the screens asked for, each under a
   fingerprint of the inputs and of the calculation code. At start-up the saved figures are shown at once; when the inputs or
   the code changed since, they are recalculated in the background (the screens say so) and saved again.
@@ -2576,7 +2576,7 @@ import pandas as pd
 _pool = None
 _pool_lock = threading.Lock()
 KEEP_FRAMES = 6
-CODE = [Path(__file__).resolve().parents[1] / p for p in ("engine", "app/service.py", "app/from_master.py", "app/workspace.py")]
+CODE = [Path(__file__).resolve().parents[1] / p for p in ("engine", "app/service.py", "app/from_master.py")]
 
 
 # ---------- the worker process ----------
@@ -2612,8 +2612,9 @@ def calculate(files: dict[str, bytes]) -> pd.DataFrame:
     import multiprocessing as mp
     with _pool_lock:
         if _pool is None:
-            _pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"),
-                                        initializer=_watch_parent, initargs=(os.getpid(),))
+            _pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"), max_tasks_per_child=1,
+                                        initializer=_watch_parent, initargs=(os.getpid(),))   # a new worker each time:
+                                                                                              # its memory is given back
         pool = _pool
     try:
         return pool.submit(_run_model, files).result()
@@ -2942,7 +2943,14 @@ def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
         else:
             df[c] = df[c].fillna("Unassigned").astype(str)
     for c in TRACE_STR:
-        df[c] = df[c].fillna("").astype(str) if c in df.columns else ""
+        if c not in df.columns:
+            df[c] = ""
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):
+            if df[c].isna().any():          # rows of a snapshot cycle have no trail
+                col = df[c] if "" in df[c].cat.categories else df[c].cat.add_categories("")
+                df[c] = col.fillna("")
+        else:
+            df[c] = df[c].fillna("").astype(str)
     for c in TRACE_NUM:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0) if c in df.columns else 0.0
     for c in TRACE_BOOL:
@@ -2967,6 +2975,14 @@ class Dataset:
         return sorted(seen, key=lambda c: _cycle_sort_key(c, seen.index(c)))
 
     @property
+    def snapshot_cycles(self) -> list[str]:
+        """Loaded previous cycle snapshots: a base for cycle on cycle, never the current cycle (they have no impacts)."""
+        if "snapshot_cycle" not in self.rows.columns:
+            return []
+        s = self.rows["snapshot_cycle"].fillna(False).astype(bool)
+        return [c for c in self.cycles if c in set(self.rows.loc[s, "cycle"].astype(str))]
+
+    @property
     def quarters(self) -> list[str]:
         return sorted(self.rows["quarter"].unique(), key=impacts.quarter_index)
 
@@ -2980,6 +2996,7 @@ class Dataset:
             "row_count": int(len(r)),
             "key_count": int(r["key"].nunique()),
             "cycles": self.cycles,
+            "snapshot_cycles": self.snapshot_cycles,
             "quarters": self.quarters,
             "dimensions": {a: sorted(r[a].unique().tolist()) for a in ATTRS},
             "actualised": {c: sorted(r[(r.cycle == c) & r.actualised]["quarter"].unique(), key=impacts.quarter_index)
@@ -2989,6 +3006,9 @@ class Dataset:
     def frame(self, mode: str, current: str, base: str | None) -> pd.DataFrame:
         """The comparison's lines (key x quarter) as a table, kept until the data changes."""
         k = (id(self), self.loaded_at, mode, current, base if mode == "coc" else None)
+        used = self.__dict__.setdefault("used", [])      # redone in the background after the next recalculation
+        if k[2:] not in used:
+            used.append(k[2:])
         if k in _cache:
             return _cache[k]
         with _frame_locks.setdefault(k, threading.Lock()):     # several screens asking at once: calculated once
@@ -3133,6 +3153,8 @@ def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame
     cycles = ds.cycles
     if current not in cycles:
         raise DataError(f"Unknown cycle '{current}'.")
+    if current in ds.snapshot_cycles:
+        raise DataError(f"{current} is a previous cycle snapshot: it can only be the base of a comparison.")
     cur = _plain(ds.rows[ds.rows.cycle == current])
     if mode == "coc":
         if not base or base not in cycles:
@@ -3414,6 +3436,7 @@ class Workspace:
         self._ds_gen = -1                     # the inputs the last finished result was calculated from
         self.saved: results.Saved | None = None   # results kept on disk between restarts (set by the app, not in tests)
         self._tried_saved = False
+        self._saved_lock = threading.Lock()
         with store.atomic():
             self._seed(seed_files, source, seed_state)
 
@@ -3555,16 +3578,20 @@ class Workspace:
         """The calculated figures. With wait=False (the screens) an out-of-date result is returned at once while the new
         one is calculated in the background; only the very first calculation is waited for. Changes use wait=True, so a
         change that breaks the calculation is refused."""
-        self.model_tables()          # notices a Data screen load or a saved override
         if self._ds is None and not self._tried_saved and self.saved is not None:
-            self._tried_saved = True     # after a restart: show the saved figures at once (checked against the inputs below)
-            d = self.saved.figures()
-            if d is not None:
-                ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")), model_run=True)
-                ds.fingerprint, ds.saved = d["fp"], self.saved
-                with self._calc_lock:
-                    if self._ds is None:
+            with self._saved_lock:       # after a restart: show the saved figures at once (checked against the inputs later)
+                if not self._tried_saved:
+                    d = self.saved.figures()
+                    if d is not None and self._ds is None:
+                        ds = service.Dataset(d["rows"], source=d.get("source", ""), is_demo=bool(d.get("is_demo")),
+                                             model_run=True)
+                        ds.fingerprint, ds.saved = d["fp"], self.saved
                         self._ds, self._ds_gen = ds, -1
+                    self._tried_saved = True
+        if not wait and self._ds is not None and self._ds_gen == -1:
+            self._recalc_in_background()     # saved figures not checked yet: shown now, checked (and if needed recalculated)
+            return self._ds
+        self.model_tables()          # notices a Data screen load or a saved override
         ds = self._ds
         if ds is not None and self._ds_gen == self._gen:
             return ds
@@ -3619,7 +3646,12 @@ class Workspace:
 
             def run():
                 try:
-                    self._calculate()
+                    old = self._ds
+                    new = self._calculate()
+                    if old is not None and new is not old:   # the comparisons the screens used, ready before they ask again
+                        for key in list(getattr(old, "used", []))[-4:]:
+                            if key[1] in new.cycles and (key[2] is None or key[2] in new.cycles):
+                                new.frame(*key)
                 except Exception as e:  # noqa: BLE001  (the previous figures stay; the next change shows the error)
                     print(f"recalculation failed: {e}", flush=True)
             self._bg = threading.Thread(target=run, daemon=True, name="recalculation")
@@ -3639,6 +3671,7 @@ class Workspace:
         m = self.store.read_doc("meta", {})
         if src is not self.tables:
             from app import from_master
+            rows = rows[rows["cycle"].astype(str) != from_master.OPENING].reset_index(drop=True)   # made up: not shown
             try:                                 # who buys each key: screens can be limited to one buyer's keys
                 b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)
                 rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")
@@ -5056,6 +5089,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     s0["spend_eur"] = s0["price_oc"] * s0["oc_to_eur"] * s0["volume"]
     snaps[first["cycle"]] = s0
     prev_rows = _snapshot_rows(s0, first, keys, act_all, quarters, cycle_index(first["cycle"]))
+    first_rows = prev_rows
     out = []
     # repeated text (key, quarter, attributes) is stored as categories: a large dataset needs a fraction of the memory
     cats = {"key": pd.Index(keys["key"].astype(str).unique()), "quarter": pd.Index(quarters),
@@ -5178,7 +5212,7 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
         rows["coc_outlier"], rows["nmci_outlier"] = coc_out, nmci_out
         rows["price_validation"] = (coc_out | nmci_out).astype(int)
 
-        out.append(_compact(rows, cats))   # stored compactly; the next cycle works on the plain rows
+        out.append(_compact(rows.assign(snapshot_cycle=False), cats))   # stored compactly; the next cycle works on the plain rows
         prev_rows = rows
         # ---------- this cycle's snapshot (05.10 price, 05.11 volume, 05.03 source, GLI type) ----------
         snaps[name] = pd.DataFrame({
@@ -5186,6 +5220,11 @@ def run(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
             "source": g["price_source"], "gli_type": g["gli_status"],
             "spend_eur": g["forecast_price"] * g["oc_to_eur"] * g["cc_volume"]})
 
+    if bool(first["snapshot_only"]) and out:
+        # the snapshot cycle itself, as a base for cycle on cycle only (it has no impacts of its own)
+        attrs = [c for c in ATTRS + ["market"] if c in keys.columns]
+        s = first_rows.merge(keys[["key", *attrs]], on="key", how="left").assign(cycle=first["cycle"], snapshot_cycle=True)
+        out.insert(0, _compact(s, cats))
     res = pd.concat(out, ignore_index=True)
     res = res.drop(columns=[c for c in res.columns if c.startswith("_")])
     for c in res.columns:      # the other repeated text (price source, GLI tier, ...) as categories too

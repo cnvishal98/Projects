@@ -72,7 +72,7 @@ def test_inputs_have_every_table_and_column(built):
 def test_calculation_runs_and_reconciles(built):
     _, t = built
     rows = pipeline.run(t)
-    assert set(rows["cycle"]) == {"Feb-26", "Aug-26", "Oct-26"}      # the opening snapshot is not shown
+    assert set(rows["cycle"]) == {from_master.OPENING, "Feb-26", "Aug-26", "Oct-26"}   # the app hides the made-up opening
     out = pd.DataFrame(Dataset(rows, source="test", is_demo=False, model_run=True).lines("coc", "Oct-26", "Aug-26"))
     parts = out[["volume", "direct_fx", "embedded_fx", "nmci", "unexplained"]].sum(axis=1)   # price = nmci + embedded + the rest, in unexplained
     assert ((out["cur_spend"] - out["base_spend"] + parts).abs() < 0.01).all()   # saving = positive
@@ -181,4 +181,23 @@ def test_loaded_snapshot_becomes_the_opening(tmp_path):
     s = t["snapshot_first_cycle"]
     fc = s[s["source"] == "Previous Cycle Price"]
     assert fc[["key", "quarter", "price_oc", "volume"]].values.tolist() == [[k, q, 123.0, 10.0]]
-    assert set(pipeline.run(t)["cycle"]) == {"Feb-26", "Aug-26", "Oct-26"}
+    assert set(pipeline.run(t)["cycle"]) == {"Nov-25", "Feb-26", "Aug-26", "Oct-26"}
+
+
+def test_reports_compare_with_a_loaded_snapshot(tmp_path):
+    """A loaded snapshot is a base for cycle on cycle in Reports (not a current cycle); the made-up opening is not shown."""
+    from app.workspace import MemoryStore, Workspace
+    db = demo_master(tmp_path)
+    w = Workspace(MemoryStore(), master=lambda: db)
+    assert "Opening" not in w.dataset().cycles
+    k, q = from_master.build(db, settings())["forecast_volume"].iloc[0][["key", "quarter"]]
+    db.write("snapshot", [("Nov-25", k, q, 123.0, 10.0)], "test", "full", "Nov-25")
+    d = w.dataset()
+    assert d.cycles[0] == "Nov-25" and d.snapshot_cycles == ["Nov-25"] and d.meta()["snapshot_cycles"] == ["Nov-25"]
+    out = pd.DataFrame(d.lines("coc", "Feb-26", "Nov-25"))
+    parts = out[["volume", "direct_fx", "embedded_fx", "nmci", "unexplained"]].sum(axis=1)
+    assert ((out["cur_spend"] - out["base_spend"] + parts).abs() < 0.01).all()
+    hit = out[(out["key"] == k) & (out["quarter"] == q)]
+    assert len(hit) == 1 and hit["base_volume"].iloc[0] == 10.0
+    with pytest.raises(Exception, match="snapshot"):
+        d.frame("qoq", "Nov-25", None)

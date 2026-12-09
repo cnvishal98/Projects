@@ -455,6 +455,7 @@ class Workspace:
         m = self.store.read_doc("meta", {})
         if src is not self.tables:
             from app import from_master
+            rows = rows[rows["cycle"].astype(str) != from_master.OPENING].reset_index(drop=True)   # made up: not shown
             try:                                 # who buys each key: screens can be limited to one buyer's keys
                 b = rows["key"].astype(str).map(from_master.buyers(self._master())).astype(object)
                 rows["buyer"] = b.where(b.notna(), "Unassigned").astype("category")

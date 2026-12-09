@@ -177,7 +177,14 @@ def _normalise(rows: pd.DataFrame) -> pd.DataFrame:
         else:
             df[c] = df[c].fillna("Unassigned").astype(str)
     for c in TRACE_STR:
-        df[c] = df[c].fillna("").astype(str) if c in df.columns else ""
+        if c not in df.columns:
+            df[c] = ""
+        elif isinstance(df[c].dtype, pd.CategoricalDtype):
+            if df[c].isna().any():          # rows of a snapshot cycle have no trail
+                col = df[c] if "" in df[c].cat.categories else df[c].cat.add_categories("")
+                df[c] = col.fillna("")
+        else:
+            df[c] = df[c].fillna("").astype(str)
     for c in TRACE_NUM:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0) if c in df.columns else 0.0
     for c in TRACE_BOOL:
@@ -202,6 +209,14 @@ class Dataset:
         return sorted(seen, key=lambda c: _cycle_sort_key(c, seen.index(c)))
 
     @property
+    def snapshot_cycles(self) -> list[str]:
+        """Loaded previous cycle snapshots: a base for cycle on cycle, never the current cycle (they have no impacts)."""
+        if "snapshot_cycle" not in self.rows.columns:
+            return []
+        s = self.rows["snapshot_cycle"].fillna(False).astype(bool)
+        return [c for c in self.cycles if c in set(self.rows.loc[s, "cycle"].astype(str))]
+
+    @property
     def quarters(self) -> list[str]:
         return sorted(self.rows["quarter"].unique(), key=impacts.quarter_index)
 
@@ -215,6 +230,7 @@ class Dataset:
             "row_count": int(len(r)),
             "key_count": int(r["key"].nunique()),
             "cycles": self.cycles,
+            "snapshot_cycles": self.snapshot_cycles,
             "quarters": self.quarters,
             "dimensions": {a: sorted(r[a].unique().tolist()) for a in ATTRS},
             "actualised": {c: sorted(r[(r.cycle == c) & r.actualised]["quarter"].unique(), key=impacts.quarter_index)
@@ -371,6 +387,8 @@ def _run(ds: Dataset, mode: str, current: str, base: str | None) -> pd.DataFrame
     cycles = ds.cycles
     if current not in cycles:
         raise DataError(f"Unknown cycle '{current}'.")
+    if current in ds.snapshot_cycles:
+        raise DataError(f"{current} is a previous cycle snapshot: it can only be the base of a comparison.")
     cur = _plain(ds.rows[ds.rows.cycle == current])
     if mode == "coc":
         if not base or base not in cycles:
