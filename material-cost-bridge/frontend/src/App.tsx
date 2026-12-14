@@ -1,5 +1,6 @@
 import { ArrowRight, ChevronLeft, Cpu, Database, History, Loader2, LogOut, Monitor, Moon, Sun, UserRound } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Assistant } from "./components/Assistant";
 import { Button, cx } from "./components/ui";
 import { Toasts, type Toast } from "./components/plan-ui";
 import { plan, source } from "./lib/data";
@@ -165,6 +166,7 @@ function PlanApp({ email, onSignOut }: { email: string | null; onSignOut: () => 
           </main>
         )}
         <Toasts items={toasts} onClose={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
+        {!DEMO && !info?.no_data && <Assistant tab={tab} buyer={actor.buyer ?? ""} cycle={cycle} />}
       </div>
     </Ctx.Provider>
   );

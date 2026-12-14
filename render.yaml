@@ -24,3 +24,6 @@ services:
         sync: false            # paste in Render: Supabase → Project Settings → API Keys → the publishable (anon) key
       - key: MCB_SESSION_SECRET
         generateValue: true    # Render makes a random secret that signs the sign-in cookie
+      # assistant (backend/app/assistant.py): on once an Anthropic API key is set
+      - key: ANTHROPIC_API_KEY
+        sync: false            # paste in Render: console.anthropic.com → API keys

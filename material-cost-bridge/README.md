@@ -23,6 +23,16 @@ Each thing is shown in one place only. A step bar at the top of every screen lea
 | **3 Reports** | FP&A, procurement leadership | Kept simple: one view at a time (cost bridge with the biggest movers; by category, country, supplier down to the 5 Key; NMCI breakdown; forecast by quarter), compare cycle on cycle, year on year or quarter on quarter, three filters, one download |
 | **Audit log** | Everyone | Who changed what, from and to, when and why |
 
+**Assistant** (the **Ask** button, bottom right, on every screen): ask about the figures in plain words ("why did
+Packaging go up against Aug-26?") and get the answer with **likely real-world reasons** (commodity markets, currencies,
+demand) and the web pages they come from. Every figure comes from the app (the same totals as Reports, for the
+comparison, period and filters on screen and the buyer you work as); the reasons come from a web search and are
+labelled as likely causes, not proven ones. It uses Claude through the Anthropic API (`backend/app/assistant.py`) and
+is off until a key is set: put `ANTHROPIC_API_KEY=...` in `backend/.env` (see `backend/.env.example`) or in the host's
+settings (Render: the `ANTHROPIC_API_KEY` variable), then restart. It is billed per use by Anthropic. Questions and the
+totals the answers need go to Anthropic; web searches carry only commodity, country, currency and period. Not in the
+static demo.
+
 Steps are opened from the flow on Home (no tab bar); locking and closing a cycle are hidden for now.
 
 Home and Reports run on the Data screen's tables (and saved buyer overrides) once a cycle there has forecast volume and exchange rates; until then they show the demo. Settings not on the Data screen yet (GLI %, price limits, deviation bands, embedded exposure, cost model index) still come from Calculation inputs, so NMCI and embedded currency are 0 for keys they don't cover.

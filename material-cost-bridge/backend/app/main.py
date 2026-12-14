@@ -22,10 +22,10 @@ from typing import Any, Literal
 from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import auth, excel, service
+from app import assistant, auth, excel, service
 from app.workspace import Denied, FileStore, MemoryStore, Workspace
 
 app = FastAPI(title="Material Cost Bridge API", version="0.2.0")
@@ -313,6 +313,30 @@ def flags(cycle: str):
 @app.post("/api/cycles/{cycle}/action")
 def act(cycle: str, body: dict = Body(...), x_user: str = Header("unknown"), x_role: str = Header("viewer")):
     return guard(ws().act, cycle, body.get("action", ""), x_user, x_role, body.get("note", ""))
+
+
+# ---------- assistant (app/assistant.py): questions about the figures, with likely real-world reasons ----------
+@app.get("/api/chat")
+def chat_status():
+    """Whether the assistant is on (an Anthropic API key is set) and the static demo cannot use it."""
+    return {"enabled": assistant.enabled(), "model": assistant.MODEL}
+
+
+@app.post("/api/chat")
+def chat(body: dict = Body(...), x_buyer: str | None = Header(default=None)):
+    """One question; the answer streams back as server-sent events (see assistant.chat). context: what the screen
+    shows (screen, mode, current, base, period, quarters, filters); buyer: 'Working as' (only that buyer's keys)."""
+    if not assistant.enabled():
+        raise HTTPException(status_code=503, detail="The assistant is off: set ANTHROPIC_API_KEY in backend/.env (or the host's settings) and restart.")
+    text = str(body.get("message") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Ask a question.")
+    if len(text) > 4000:
+        raise HTTPException(status_code=400, detail="Please keep the question under 4,000 characters.")
+    ctx = body.get("context") if isinstance(body.get("context"), dict) else {}
+    buyer = str(body.get("buyer") or x_buyer or "").strip()
+    return StreamingResponse(assistant.chat(text, body.get("conversation"), ctx, buyer, ds),
+                             media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/version")

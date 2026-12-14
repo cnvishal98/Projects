@@ -60,6 +60,18 @@ screen and "start new cycle" are removed (owner: new cycle comes later). **Cost 
 row counts as having a cost model. Agreed for later (owner will say when): speed and memory: profile a 100k-key run, save results (Parquet) and reuse them, recalculate only changed keys, float32 for prices / volumes / rates (money in float64), read Data screen tables straight into frames; DuckDB / Polars after that. Still to do (owner's next scope): master / transaction data as a toggle on top
 instead of the side panel, no checks shown before the cycle; buyer input at 5 Key level is in phase 1 (see above).
 
+**Assistant (Dec 2026, phase 1 built):** chat panel (`frontend/src/components/Assistant.tsx`, "Ask" button on every
+screen but the static demo) on `POST /api/chat` (`backend/app/assistant.py`, server-sent events: status, text, sources,
+done, error). Claude via the Anthropic SDK (model `MCB_CHAT_MODEL`, default claude-opus-5-5, effort `MCB_CHAT_EFFORT`
+medium, server-side refusal fallback on), manual tool loop with data tools that read `Dataset.agg` (get_options,
+get_bridge, get_breakdown, get_key_detail; drivers reported as effect on spend, + = cost increase) plus Anthropic's web
+search for real-world reasons (cited, given as likely causes; searches carry no supplier names, keys or amounts). The
+screen's view goes with each question (Reports sets it in `lib/chatContext.ts`); "Working as" a buyer limits every tool
+to that buyer's keys. Conversations live in memory (latest 100). Off until ANTHROPIC_API_KEY is set (`GET /api/chat`
+says). Owner: the data used is modified (masked), so sending it to the AI is fine. Tests use a fake client
+(`tests/test_assistant.py`). Next (phase 2): commodity → market map per material, "Why?" buttons on Reports movers and
+Home drivers, saved explanations; phase 3: suggested questions on Home, explanations in the Reports download.
+
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
 agreed bridge logic (`agg()` and `bridge()` functions), a waterfall chart, a drill-down table and CSV
 upload. Treat it as the **reference implementation**: the production engine must give identical

@@ -10,6 +10,7 @@ import { Button, CardHeader, Field, MultiSelect, Segmented, Select, cx } from ".
 import { Waterfall } from "../components/Waterfall";
 import type { AggReq, AggResult } from "../lib/agg";
 import { baseLabel, movers, periodOptions, sum } from "../lib/aggregate";
+import { setChatView } from "../lib/chatContext";
 import { source } from "../lib/data";
 import { DIM_LABEL, METRIC_LABEL, MODE_LABEL, NO_FILTERS, type Dim, type Filters, type Meta, type Metric, type Mode } from "../lib/types";
 
@@ -97,6 +98,14 @@ export default function BridgePage({ rev = 0, buyer = "" }: { rev?: number; buye
   const outlookBase = st.mode === "coc" ? base : (cycles.slice(0, Math.max(0, cycles.indexOf(current))).at(-1) ?? "");
   const outlook = useAgg(meta && current && outlookBase && report === "outlook"
     ? { mode: "coc", current, base: outlookBase, filters, by: ["quarter"], rev } : null, onErr);
+
+  // the assistant answers about this view (the comparison, period and filters on screen)
+  useEffect(() => {
+    if (!current || !period) return setChatView(null);
+    const f = Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length));
+    setChatView({ mode: st.mode, current, base: st.mode === "coc" ? base || null : null, period: period.label, quarters: period.quarters, filters: f });
+  }, [st.mode, current, base, period, filters]);
+  useEffect(() => () => setChatView(null), []);
 
   const sums = useMemo(() => sum(total?.rows ?? []), [total]);
   const moverItems = useMemo(() => (moversRes ? movers(moversRes.rows, st.moverDim, st.focus).slice(0, 8) : []), [moversRes, st.moverDim, st.focus]);
