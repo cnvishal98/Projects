@@ -175,3 +175,24 @@ def test_chat_off_without_a_key(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     assert c.get("/api/chat").json()["enabled"] is False
     assert c.post("/api/chat", json={"message": "Hi"}).status_code == 503
+
+
+def test_chat_asks_for_real_world_reasons_once(fake, monkeypatch):
+    from app import assistant
+    monkeypatch.setattr(assistant, "COMPANY", "Example Drinks plc")
+    fc = fake([
+        ([NS(type="tool_use", id="t1", name="get_bridge", input={})], "tool_use"),
+        ([NS(type="tool_use", id="t2", name="get_breakdown", input={"by": ["category"]})], "tool_use"),
+        ([NS(type="server_tool_use", id="s1", name="web_search", input={"query": "PET resin prices Europe 2026"}),
+          NS(type="web_search_tool_result", tool_use_id="s1", content=NS(error_code="unavailable")),
+          NS(type="text", text="Done.", citations=None)], "end_turn"),
+    ])
+    ev = _events(c.post("/api/chat", json={"message": "Why did cost go up?", "context": CTX}))
+    assert ev[-1]["type"] == "done"
+    first = fc.calls[1][-1]["content"]           # results of the first data call: the reminder follows them
+    assert first[-1]["type"] == "text" and "search the web" in first[-1]["text"]
+    second = fc.calls[2][-1]["content"]          # only once per question
+    assert all(b["type"] == "tool_result" for b in second)
+    ctx = fc.calls[0][0]["content"][0]["text"]
+    assert "Sector: FMCG" in ctx and "Company: Example Drinks plc" in ctx
+    assert {"type": "status", "text": "Web search failed (unavailable)"} in ev

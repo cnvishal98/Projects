@@ -69,7 +69,9 @@ search for real-world reasons (cited, given as likely causes; searches carry no 
 screen's view goes with each question (Reports sets it in `lib/chatContext.ts`); "Working as" a buyer limits every tool
 to that buyer's keys. Conversations live in memory (latest 100). Off until ANTHROPIC_API_KEY is set (`GET /api/chat`
 says). Owner: the data used is modified (masked), so sending it to the AI is fine. Tests use a fake client
-(`tests/test_assistant.py`). Every answer that reports a change explains why in the same answer (owner: no separate "Why?" buttons).
+(`tests/test_assistant.py`). Every answer that reports a change explains why in the same answer (owner: no separate "Why?" buttons), with
+real-world events from the market, the FMCG sector / peers and the company (MCB_COMPANY, optional), not restated drivers
+(owner: answers only repeated the data); a reminder follows the first data tool result of a question until it searches.
 Next: commodity → market map per material, saved explanations; later: suggested questions on Home, explanations in the Reports download.
 
 `prototype/index.html` is a single-file vanilla-JS prototype with sample (made-up) data. It holds the
